@@ -4221,9 +4221,16 @@ decode_BLACKFIN_machine_flags (char *out, unsigned e_flags)
 }
 
 static char *
-decode_CUDA_machine_flags (char *out, unsigned int e_flags)
+decode_CUDA_machine_flags (char *out, unsigned int e_flags,
+			   unsigned int osabi)
 {
-  unsigned int sm = (e_flags & EF_CUDA_SASS_MACH) >> EF_CUDA_SASS_MACH_SHIFT;
+  unsigned int sm;
+
+  /* ABI 8 (OSABI 0x41) moved the SASS SM number to bits 8..15.  */
+  if (osabi == ELFOSABI_CUDA_ABI8)
+    sm = (e_flags & EF_CUDA_SASS_MACH_V2) >> EF_CUDA_SASS_MACH_V2_SHIFT;
+  else
+    sm = (e_flags & EF_CUDA_SASS_MACH) >> EF_CUDA_SASS_MACH_SHIFT;
 
   if (sm != 0)
     out += sprintf (out, ", sm_%u", sm);
@@ -5506,7 +5513,8 @@ get_machine_flags (Filedata * filedata, unsigned e_flags, unsigned e_machine)
 	  break;
 
 	case EM_CUDA:
-	  out = decode_CUDA_machine_flags (out, e_flags);
+	  out = decode_CUDA_machine_flags
+	    (out, e_flags, filedata->file_header.e_ident[EI_OSABI]);
 	  break;
 
 	case EM_CYGNUS_FRV:
@@ -5704,6 +5712,7 @@ get_osabi_name (Filedata * filedata, unsigned int osabi)
     case ELFOSABI_CLOUDABI:	return "Nuxi CloudABI";
     case ELFOSABI_OPENVOS:	return "Stratus Technologies OpenVOS";
     case ELFOSABI_CUDA:         return "CUDA";
+    case ELFOSABI_CUDA_ABI8:    return "CUDA (ABI 8)";
     default:
       if (osabi >= 64)
 	switch (filedata->file_header.e_machine)

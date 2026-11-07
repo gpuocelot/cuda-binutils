@@ -54,6 +54,18 @@ cuda_table_for_mach (unsigned int mach)
     return &cuda_sass_tu10x_table;
   if (mach >= 80 && mach <= 99)
     return &cuda_sass_ga10x_table;
+
+  /* Blackwell.  sm_100/101 share the SM100a table, sm_103/110 the SM103a
+     one; sm_120 and sm_121a have their own.  */
+  if (mach == 100 || mach == 101)
+    return &cuda_sass_blackwell_sm100a_table;
+  if (mach == 103 || mach == 110)
+    return &cuda_sass_blackwell_sm103a_table;
+  if (mach == 120)
+    return &cuda_sass_blackwell_sm120_table;
+  if (mach == 121)
+    return &cuda_sass_blackwell_sm121a_table;
+
   return NULL;
 }
 
@@ -230,6 +242,9 @@ cuda_name_is (const struct cuda_sass_operand *op, const char *name)
 {
   size_t len = strlen (name);
 
+  if (op->name == NULL)
+    return false;
+
   /* Field names carry a _LO/_HI suffix.  */
   return (strncmp (op->name, name, len) == 0
 	  && (op->name[len] == '\0'
@@ -243,7 +258,7 @@ cuda_print_predicate (disassemble_info *info,
 		      unsigned long long lw, unsigned long long hw)
 {
   unsigned int v = cuda_field_value (op, lw, hw);
-  bool uniform = strncmp (op->name, "UP", 2) == 0;
+  bool uniform = op->name != NULL && strncmp (op->name, "UP", 2) == 0;
 
   if (v == 7)
     (*info->fprintf_func) (info->stream, "%s", uniform ? "UPT" : "PT");

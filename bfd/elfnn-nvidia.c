@@ -196,10 +196,23 @@ elfNN_cuda_reloc_name_lookup (bfd *abfd ATTRIBUTE_UNUSED,
 static bool
 elfNN_cuda_object_p (bfd *abfd)
 {
-  unsigned long mach = elf_elfheader (abfd)->e_flags & EF_CUDA_SASS_MACH;
+  unsigned int abi = elf_elfheader (abfd)->e_ident[EI_OSABI];
+  unsigned int flags = elf_elfheader (abfd)->e_flags;
+  unsigned long mach;
+
+  /* Two OS/ABI values occur in the wild: 0x33 (CUDA ABI 7 and earlier)
+     and 0x41 (ABI 8, CUDA 12.9+).  Reject other OS/ABI values so that a
+     random EM_CUDA file is not claimed by this target.  */
+  if (abi != ELFOSABI_CUDA && abi != ELFOSABI_CUDA_ABI8)
+    return false;
+
+  if (abi == ELFOSABI_CUDA_ABI8)
+    mach = (flags & EF_CUDA_SASS_MACH_V2) >> EF_CUDA_SASS_MACH_V2_SHIFT;
+  else
+    mach = flags & EF_CUDA_SASS_MACH;
 
   if (mach == 0)
-    mach = ((elf_elfheader (abfd)->e_flags & EF_CUDA_VIRTUAL_MACH)
+    mach = ((flags & EF_CUDA_VIRTUAL_MACH)
 	    >> EF_CUDA_VIRTUAL_MACH_SHIFT);
 
   if (mach != 0)
@@ -970,11 +983,12 @@ elfNN_cuda_final_write_processing (bfd *abfd)
 #define ELF_ARCH		bfd_arch_cuda
 #define ELF_MACHINE_CODE	EM_CUDA
 
-/* A cubin is the only ELF object that uses the CUDA OS/ABI, so match it
-   exactly.  Without this the generic elfNN-little target would also
-   pass bfd_check_format_matches and might win.  */
+/* Cubins use ELFOSABI_CUDA (0x33) or ELFOSABI_CUDA_ABI8 (0x41).
+   elf_backend_object_p rejects every other value, so this target cannot
+   steal unrelated EM_CUDA files; ELF_OSABI_EXACT must stay 0 because a
+   backend can only name one OS/ABI for the match-priority computation.  */
 #define ELF_OSABI		ELFOSABI_CUDA
-#define ELF_OSABI_EXACT		1
+#define ELF_OSABI_EXACT		0
 
 /* There is no real memory image; the value only has to be large enough
    for section alignment computations.  */

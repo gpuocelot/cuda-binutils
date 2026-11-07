@@ -113,4 +113,10 @@ extern const struct cuda_sass_table cuda_sass_gv10x_table;
 extern const struct cuda_sass_table cuda_sass_tu10x_table;
 extern const struct cuda_sass_table cuda_sass_ga10x_table;
 
+/* Blackwell tables, generated from the MIT blackwell-isa JSON.  */
+extern const struct cuda_sass_table cuda_sass_blackwell_sm100a_table;
+extern const struct cuda_sass_table cuda_sass_blackwell_sm103a_table;
+extern const struct cuda_sass_table cuda_sass_blackwell_sm120_table;
+extern const struct cuda_sass_table cuda_sass_blackwell_sm121a_table;
+
 #endif /* CUDA_SASS_H */

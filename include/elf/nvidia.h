@@ -26,7 +26,13 @@
 /* A cubin is an ELF relocatable or executable object using
    EM_CUDA (190), ELFOSABI_CUDA (51) and little-endian data.
    The on-disk layout is described here; sections whose format is
-   CUDA-specific use the processor-specific section type range.  */
+   CUDA-specific use the processor-specific section type range.
+
+   Objects produced by CUDA 12.9 and later use OS/ABI value 0x41 (65)
+   with EI_ABIVERSION 8, and move the SASS SM number from e_flags bits
+   0..7 to bits 8..15 (see EF_CUDA_SASS_MACH_V2).  */
+
+#define ELFOSABI_CUDA_ABI8	0x41 /* CUDA ABI 8 (CUDA 12.9+).  */
 
 /* Processor-specific section types.  */
 #define SHT_CUDA_INFO		0x70000000 /* .nv.info[.<entry>] */
@@ -53,6 +59,9 @@
 /* e_flags.  */
 #define EF_CUDA_SASS_MACH	0x000000ff /* SASS SM version.  */
 #define EF_CUDA_SASS_MACH_SHIFT	0
+/* CUDA 12.9 (OSABI 0x41) places the SM number in bits 8..15.  */
+#define EF_CUDA_SASS_MACH_V2	0x0000ff00
+#define EF_CUDA_SASS_MACH_V2_SHIFT 8
 #define EF_CUDA_VIRTUAL_MACH	0x00ff0000 /* Virtual (PTX) SM version.  */
 #define EF_CUDA_VIRTUAL_MACH_SHIFT 16
 #define EF_CUDA_TEXMODE_UNIFIED		0x00000100

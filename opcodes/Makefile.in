@@ -504,6 +504,10 @@ TARGET64_LIBOPCODES_CFILES = \
 	bpf-dis.c \
 	bpf-opc.c \
 	cuda-dis.c \
+	cuda-sass-blackwell-sm100a.c \
+	cuda-sass-blackwell-sm103a.c \
+	cuda-sass-blackwell-sm120.c \
+	cuda-sass-blackwell-sm121a.c \
 	cuda-sass-ga10x.c \
 	cuda-sass-gm10x.c \
 	cuda-sass-gv10x.c \
