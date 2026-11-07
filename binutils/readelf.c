@@ -6249,9 +6249,7 @@ get_cuda_section_type_name (unsigned int sh_type)
     case SHT_CUDA_RESOLVED_RELA: return "CUDA_RESOLVED_RELA";
     case SHT_CUDA_METADATA:	 return "CUDA_METADATA";
     case SHT_CUDA_PGO_INFO:	 return "CUDA_PGO_INFO";
-    /* Name of the processor-specific section type used by the section
-       named .nv.rel.action; no public name is known.  */
-    case SHT_CUDA_ACTION_RELOC:	 return "CUDA_ACTION_RELOC";
+    case SHT_CUDA_RELOCINFO:	 return "CUDA_RELOCINFO";
     default:			 return NULL;
     }
 }

@@ -36,10 +36,11 @@
 #define SHT_CUDA_METADATA	0x70000004 /* .nv.metadata[.<entry>] */
 #define SHT_CUDA_PGO_INFO	0x70000005 /* .nv.pgoinfo.<target> */
 
-/* Always the section named .nv.rel.action.  The format of the section
-   contents is not publicly documented; tools display it as opaque
-   data.  The number is used by ptxas but has no published name.  */
-#define SHT_CUDA_ACTION_RELOC	0x7000000b
+/* Always the section named .nv.rel.action: a per-toolkit relocation
+   action template, added by nvlink and not rewritten by it.  Each record
+   is { u16 kind, u8 src_start, u8 num_bits, u16 dst_start, u16 reserved };
+   tools display the section as opaque data.  */
+#define SHT_CUDA_RELOCINFO	0x7000000b
 
 /* Processor-specific program header types.  */
 #define PT_CUDA_LOAD_ENTRY	0x60000000 /* Per-entry loadable segment;
@@ -166,9 +167,36 @@ START_RELOC_NUMBERS (elf_cuda_reloc_type)
   RELOC_NUMBER (R_CUDA_UNUSED_CLEAR32,		72)
   RELOC_NUMBER (R_CUDA_UNUSED_CLEAR64,		73)
   RELOC_NUMBER (R_CUDA_ABS24_40,		74)
-  /* Present in the relocation tables of recent ptxas output (used for
-     calls to functions); its operation is not documented.  */
-  RELOC_NUMBER (R_CUDA_75,			75)
+  /* A 55-bit absolute address of the symbol shifted right by two: the
+     low 8 bits are placed in instruction bits 16..23 and the next 45
+     bits in bits 34..78.  Used for CALL on sm_90 and later.  */
+  RELOC_NUMBER (R_CUDA_ABS55_16_34,		75)
+  RELOC_NUMBER (R_CUDA_8_0,			76)
+  RELOC_NUMBER (R_CUDA_8_8,			77)
+  RELOC_NUMBER (R_CUDA_8_16,			78)
+  RELOC_NUMBER (R_CUDA_8_24,			79)
+  RELOC_NUMBER (R_CUDA_8_32,			80)
+  RELOC_NUMBER (R_CUDA_8_40,			81)
+  RELOC_NUMBER (R_CUDA_8_48,			82)
+  RELOC_NUMBER (R_CUDA_8_56,			83)
+  RELOC_NUMBER (R_CUDA_G8_0,			84)
+  RELOC_NUMBER (R_CUDA_G8_8,			85)
+  RELOC_NUMBER (R_CUDA_G8_16,			86)
+  RELOC_NUMBER (R_CUDA_G8_24,			87)
+  RELOC_NUMBER (R_CUDA_G8_32,			88)
+  RELOC_NUMBER (R_CUDA_G8_40,			89)
+  RELOC_NUMBER (R_CUDA_G8_48,			90)
+  RELOC_NUMBER (R_CUDA_G8_56,			91)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC_8_0,		92)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC_8_8,		93)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC_8_16,		94)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC_8_24,		95)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC_8_32,		96)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC_8_40,		97)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC_8_48,		98)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC_8_56,		99)
+  RELOC_NUMBER (R_CUDA_ABS20_44,		100)
+  RELOC_NUMBER (R_CUDA_SAMP_HEADER_INDEX_0,	101)
 END_RELOC_NUMBERS (R_CUDA_max)
 
 #endif /* _ELF_NVIDIA_H */
