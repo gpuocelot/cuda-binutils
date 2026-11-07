@@ -126,3 +126,35 @@ if {[regexp {\*UND\*.*_Z9dev_scalei} $text]} then {
 } else {
   fail $name
 }
+
+# A host archive of relocatable device objects is a CUDA input as well.
+set archive "$srcdir/$subdir/libdev.a"
+
+set name "archive lists images from both members"
+set text [rdc_text "$CUOBJDUMP -l $archive"]
+if {[regexp -all {Fatbin elf code} $text] == 2
+    && [string match "*arch = sm_80*" $text]} then {
+  pass $name
+} else {
+  fail $name
+}
+
+set name "archive dump walks both members"
+set text [rdc_text "$CUOBJDUMP -f $archive"]
+if {[regexp -all {ELF header:} $text] == 2} then {
+  pass $name
+} else {
+  fail $name
+}
+
+set name "archive extraction includes member names"
+file delete -force tmpdir/nvarchive
+file mkdir tmpdir/nvarchive
+remote_exec host "$CUOBJDUMP -x -o tmpdir/nvarchive $archive" \
+  "" "/dev/null" "/dev/null"
+if {[file exists tmpdir/nvarchive/libdev.a.o.1.sm_80.cubin]
+    && [file exists tmpdir/nvarchive/libdev.b.o.1.sm_80.cubin]} then {
+  pass $name
+} else {
+  fail $name
+}

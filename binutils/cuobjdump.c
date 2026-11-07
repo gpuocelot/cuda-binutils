@@ -77,6 +77,9 @@ struct nv_image
   bfd_byte *data;		/* Payload, owned.  */
   bfd_size_type size;
   unsigned int kind_index;	/* 1-based index among images of this kind.  */
+  char *root;			/* Top-level input, used to deduplicate.  */
+  char *stem;			/* File name stem for extraction.  */
+  bool content_error;		/* Contents exist but cannot be decoded.  */
 };
 
 static struct nv_image *images;
@@ -88,15 +91,46 @@ static const char *arch_filter;
 static const char *output_dir = ".";
 static const char *target_option;
 static bool legacy_fatbin;
+static bool had_error;
+
+/* File name stem of ORIGIN: its base name without the extension.  */
+
+static char *
+stem_of (const char *origin)
+{
+  const char *base = lbasename (origin);
+  char *stem = xstrdup (base);
+  char *dot = strrchr (stem, '.');
+
+  if (dot != NULL && dot != stem)
+    *dot = 0;
+  return stem;
+}
+
+/* Add one image.  ROOT identifies the top-level input and STEM, when
+   non-NULL, overrides the extraction file name stem (used for archive
+   members).  Images that are byte-identical within one top-level input
+   are added once: container scans and .nvFatBinSegment wrappers can
+   name the same blob twice.  */
 
 static void
 add_image (enum nv_image_kind kind, const char *origin, const char *label,
 	   unsigned int sm, unsigned int bits, unsigned int elf_class,
 	   unsigned int code_version, unsigned long long flags,
-	   const bfd_byte *data, bfd_size_type size)
+	   const bfd_byte *data, bfd_size_type size,
+	   const char *root, const char *stem, bool content_error)
 {
   struct nv_image *im;
   bfd_byte *copy;
+  unsigned int i;
+
+  for (i = 0; i < num_images; i++)
+    if (!content_error && !images[i].content_error
+	&& images[i].kind == kind
+	&& images[i].size == size
+	&& strcmp (images[i].root, root) == 0
+	&& (size == 0 || memcmp (images[i].data, data, size) == 0))
+      return;
 
   copy = xmalloc (size > 0 ? size : 1);
   if (size > 0)
@@ -120,9 +154,12 @@ add_image (enum nv_image_kind kind, const char *origin, const char *label,
   im->flags = flags;
   im->data = copy;
   im->size = size;
+  im->root = xstrdup (root);
+  im->stem = (stem != NULL ? xstrdup (stem) : stem_of (origin));
+  im->content_error = content_error;
 
   {
-    unsigned int i, n = 0;
+    unsigned int n = 0;
 
     for (i = 0; i < num_images - 1; i++)
       if (images[i].kind == kind
@@ -312,11 +349,26 @@ valid_fatbin (const bfd_byte *data, bfd_size_type size, bfd_size_type *total)
   return true;
 }
 
+/* Human readable name of a fatbin compression flag.  */
+
+static const char *
+codec_name (unsigned int compression)
+{
+  if (compression & NVIDIA_FATBIN_DEFLATE)
+    return "deflate";
+  if (compression & NVIDIA_FATBIN_LZ4)
+    return "lz4";
+  if (compression & NVIDIA_FATBIN_ZSTD)
+    return "zstd";
+  return "unknown";
+}
+
 /* Collect the images of one fatbin container.  */
 
 static void
 process_fatbin_blob (const bfd_byte *data, bfd_size_type size,
-		     const char *origin, const char *label)
+		     const char *origin, const char *label,
+		     const char *root, const char *stem)
 {
   struct memfile mem;
   bfd *fb;
@@ -349,20 +401,26 @@ process_fatbin_blob (const bfd_byte *data, bfd_size_type size,
       if (!bfd_nvidia_fatbin_entry_info (sec, &info))
 	continue;
 
-      len = info.size;
-      buf = xmalloc (len > 0 ? len : 1);
-      if (len > 0 && !bfd_get_section_contents (fb, sec, buf, 0, len))
-	{
-	  free (buf);
-	  non_fatal (_("%s: cannot read section %s"), origin, sec->name);
-	  continue;
-	}
-
       kind = (info.kind == NVIDIA_FATBIN_KIND_PTX
 	      ? NV_IMAGE_PTX : NV_IMAGE_CUBIN);
       sm = info.sm;
       bits = info.elf_bits;
       flags = info.flags;
+
+      len = info.size;
+      buf = xmalloc (len > 0 ? len : 1);
+      if (len > 0 && !bfd_get_section_contents (fb, sec, buf, 0, len))
+	{
+	  /* The entry is real and stays listable, but its contents cannot
+	     be decoded (for example a zstd compressed payload).  The BFD
+	     backend has already printed the precise reason.  */
+	  free (buf);
+	  non_fatal (_("%s: %s: unsupported fatbin compression %s"),
+		     origin, sec->name, codec_name (info.compression));
+	  add_image (kind, origin, sec->name, sm, bits, 0, 0, flags,
+		     NULL, 0, root, stem, true);
+	  continue;
+	}
 
       memset (&tmp, 0, sizeof (tmp));
       tmp.data = buf;
@@ -394,13 +452,14 @@ process_fatbin_blob (const bfd_byte *data, bfd_size_type size,
 	  && info.payload_size <= size - info.payload_offset)
 	{
 	  add_image (kind, origin, sec->name, sm, bits, elf_class, version,
-		     flags, data + info.payload_offset, info.payload_size);
+		     flags, data + info.payload_offset, info.payload_size,
+		     root, stem, false);
 	  free (buf);
 	  continue;
 	}
 
       add_image (kind, origin, sec->name, sm, bits, elf_class, version,
-		 flags, buf, len);
+		 flags, buf, len, root, stem, false);
       free (buf);
     }
 
@@ -441,7 +500,7 @@ blob_was_seen (asection *sec, bfd_size_type off)
 
 static void
 process_blob_at (bfd *abfd, asection *sec, bfd_size_type off,
-		 const char *origin)
+		 const char *origin, const char *root, const char *stem)
 {
   bfd_byte *contents;
   bfd_size_type size = bfd_section_size (sec);
@@ -458,7 +517,8 @@ process_blob_at (bfd *abfd, asection *sec, bfd_size_type off,
     }
 
   if (off < size && valid_fatbin (contents + off, size - off, &total))
-    process_fatbin_blob (contents + off, total, origin, sec->name);
+    process_fatbin_blob (contents + off, total, origin, sec->name,
+			 root, stem);
 
   free (contents);
 }
@@ -467,7 +527,8 @@ process_blob_at (bfd *abfd, asection *sec, bfd_size_type off,
    .nvFatBinSegment wrappers as a cross-check.  */
 
 static void
-process_host_elf (bfd *abfd, const char *origin)
+process_host_elf (bfd *abfd, const char *origin, const char *root,
+		  const char *stem)
 {
   asection *sec;
   int ptr_size = (bfd_get_arch_size (abfd) == 64 ? 8 : 4);
@@ -503,7 +564,8 @@ process_host_elf (bfd *abfd, const char *origin)
 	  if (!valid_fatbin (contents + off, size - off, &total))
 	    continue;
 	  if (!blob_was_seen (sec, off))
-	    process_fatbin_blob (contents + off, total, origin, sec->name);
+	    process_fatbin_blob (contents + off, total, origin, sec->name,
+				 root, stem);
 	  off += (total > 0 ? total - 4 : 0);
 	}
 
@@ -552,7 +614,8 @@ process_host_elf (bfd *abfd, const char *origin)
 		&& vma - bfd_section_vma (target) < bfd_section_size (target))
 	      {
 		process_blob_at (abfd, target,
-				 vma - bfd_section_vma (target), origin);
+				 vma - bfd_section_vma (target), origin,
+				 root, stem);
 		break;
 	      }
 	}
@@ -775,6 +838,19 @@ dump_sass (const struct nv_image *im)
       return;
     }
 
+  if (bfd_get_mach (abfd) >= 90)
+    {
+      static bool warned;
+
+      if (!warned)
+	{
+	  non_fatal (_("SASS for sm_%u and newer is decoded with the "
+		       "Ampere tables; output is best effort"),
+		     (unsigned int) bfd_get_mach (abfd));
+	  warned = true;
+	}
+    }
+
   symcount = bfd_get_symtab_upper_bound (abfd);
   syms = NULL;
   if (symcount > 0)
@@ -851,21 +927,15 @@ dump_sass (const struct nv_image *im)
 static void
 extract_image (const struct nv_image *im)
 {
-  const char *base = lbasename (im->origin);
-  char *stem;
   char *path;
   const char *ext;
   FILE *f;
-  char *dot;
-
-  stem = xstrdup (base);
-  dot = strrchr (stem, '.');
-  if (dot != NULL && dot != stem)
-    *dot = 0;
 
   ext = (im->kind == NV_IMAGE_CUBIN ? "cubin" : "ptx");
-  path = xmalloc (strlen (output_dir) + strlen (stem) + 64);
-  sprintf (path, "%s/%s.%u.sm_%u.%s", output_dir, stem,
+  path = xmalloc (strlen (output_dir) + strlen (im->stem) + 64);
+  /* Archive members use "<archive>.<member>.<n>.sm_NN.<ext>", so that
+     two members with the same base name do not collide.  */
+  sprintf (path, "%s/%s.%u.sm_%u.%s", output_dir, im->stem,
 	   im->kind_index, im->sm, ext);
 
   f = fopen (path, "wb");
@@ -873,7 +943,6 @@ extract_image (const struct nv_image *im)
     {
       non_fatal (_("%s: cannot create %s"), program_name, path);
       free (path);
-      free (stem);
       return;
     }
 
@@ -883,7 +952,6 @@ extract_image (const struct nv_image *im)
   printf (_("%s: wrote %s\n"), program_name, path);
 
   free (path);
-  free (stem);
 }
 
 static void
@@ -905,6 +973,20 @@ process_image (const struct nv_image *im)
       if ((im->kind == NV_IMAGE_CUBIN && (actions & ACTION_LIST))
 	  || (im->kind == NV_IMAGE_PTX && (actions & ACTION_LIST_PTX)))
 	print_banner (im);
+    }
+
+  /* An image whose payload uses an unsupported codec is listable, but
+     any action that needs its bytes fails closed.  */
+  if (im->content_error
+      && (actions & (ACTION_DUMP_ELF | ACTION_SECTIONS | ACTION_SYMBOLS
+		     | ACTION_RELOCS | ACTION_CONTENTS | ACTION_SASS
+		     | ACTION_EXTRACT | ACTION_DUMP_PTX
+		     | ACTION_EXTRACT_PTX)))
+    {
+      non_fatal (_("%s: %s: image contents are not decodable"),
+		 im->origin, im->label);
+      had_error = true;
+      return;
     }
 
   if (im->kind == NV_IMAGE_PTX)
@@ -1009,6 +1091,127 @@ read_file (const char *name, bfd_byte **data, bfd_size_type *size)
   return true;
 }
 
+/* Read the whole contents of a BFD (used for cubin members of an
+   archive, where the data is not a standalone file).  */
+
+static bool
+read_bfd_bytes (bfd *abfd, bfd_byte **out, bfd_size_type *len)
+{
+  bfd_size_type cap = 65536, size = 0;
+  bfd_byte *buf = xmalloc (cap);
+
+  for (;;)
+    {
+      bfd_size_type got;
+
+      if (size == cap)
+	{
+	  cap *= 2;
+	  buf = xrealloc (buf, cap);
+	}
+      got = bfd_read (buf + size, cap - size, abfd);
+      if (got == 0)
+	break;
+      size += got;
+    }
+
+  if (bfd_get_error () != bfd_error_no_error)
+    {
+      free (buf);
+      return false;
+    }
+
+  *out = buf;
+  *len = size;
+  return true;
+}
+
+/* Process one member of a host archive.  */
+
+static void
+process_archive_member (bfd *member, const char *archive,
+			const char *archive_stem)
+{
+  const char *mname = bfd_get_filename (member);
+  const char *mbase;
+  char *display;
+  char *stem;
+
+  if (mname == NULL)
+    mname = "member";
+  mbase = lbasename (mname);
+  display = xmalloc (strlen (archive) + strlen (mname) + 3);
+  sprintf (display, "%s(%s)", archive, mname);
+
+  /* The member's full base name keeps its extension: for libdev.a the
+     images are written as libdev.a.o.<n>.sm_NN.cubin and
+     libdev.b.o.<n>.sm_NN.cubin.  */
+  stem = xmalloc (strlen (archive_stem) + strlen (mbase) + 2);
+  sprintf (stem, "%s.%s", archive_stem, mbase);
+
+  if (!bfd_check_format (member, bfd_object))
+    {
+      non_fatal (_("%s: skipping non-object archive member %s"),
+		 program_name, display);
+      free (display);
+      free (stem);
+      return;
+    }
+
+  if (bfd_get_arch (member) == bfd_arch_cuda)
+    {
+      bfd_byte *data;
+      bfd_size_type size;
+      struct nv_image im;
+
+      if (!read_bfd_bytes (member, &data, &size))
+	{
+	  non_fatal (_("%s: cannot read archive member %s"),
+		     program_name, display);
+	  had_error = true;
+	}
+      else
+	{
+	  memset (&im, 0, sizeof (im));
+	  im.data = data;
+	  im.size = size;
+	  if (parse_cubin_header (&im))
+	    add_image (NV_IMAGE_CUBIN, display, "cubin", im.sm, im.bits,
+		       im.elf_class, im.code_version, im.flags, data, size,
+		       archive, stem, false);
+	  else
+	    {
+	      non_fatal (_("%s: archive member %s is not a cubin"),
+			 program_name, display);
+	      had_error = true;
+	    }
+	  free (data);
+	}
+    }
+  else
+    process_host_elf (member, display, archive, stem);
+
+  free (display);
+  free (stem);
+}
+
+/* Process a host archive: every member is either a cubin, or a host
+   object with .nv_fatbin / __nv_relfatbin sections.  */
+
+static void
+process_archive (bfd *abfd, const char *name)
+{
+  bfd *member;
+  char *archive_stem = stem_of (name);
+
+  for (member = bfd_openr_next_archived_file (abfd, NULL);
+       member != NULL;
+       member = bfd_openr_next_archived_file (abfd, member))
+    process_archive_member (member, name, archive_stem);
+
+  free (archive_stem);
+}
+
 /* Classify and process one input file.  */
 
 static bool
@@ -1038,7 +1241,8 @@ process_file (const char *name)
       if (parse_cubin_header (&im))
 	{
 	  add_image (NV_IMAGE_CUBIN, name, "cubin", im.sm, im.bits,
-		     im.elf_class, im.code_version, im.flags, data, size);
+		     im.elf_class, im.code_version, im.flags, data, size,
+		     name, NULL, false);
 	  free (data);
 	  return true;
 	}
@@ -1046,7 +1250,7 @@ process_file (const char *name)
 
   if (valid_fatbin (data, size, NULL))
     {
-      process_fatbin_blob (data, size, name, "input");
+      process_fatbin_blob (data, size, name, "input", name, NULL);
       free (data);
       return true;
     }
@@ -1072,6 +1276,13 @@ process_file (const char *name)
       return false;
     }
 
+  if (bfd_check_format (abfd, bfd_archive))
+    {
+      process_archive (abfd, name);
+      bfd_close (abfd);
+      return true;
+    }
+
   if (!bfd_check_format (abfd, bfd_object))
     {
       non_fatal (_("%s: %s: file format not recognized"),
@@ -1080,7 +1291,7 @@ process_file (const char *name)
       return false;
     }
 
-  process_host_elf (abfd, name);
+  process_host_elf (abfd, name, name, NULL);
   bfd_close (abfd);
   return true;
 }
@@ -1269,9 +1480,11 @@ main (int argc, char **argv)
 	free (images[i].origin);
 	free (images[i].label);
 	free (images[i].data);
+	free (images[i].root);
+	free (images[i].stem);
       }
     free (images);
   }
 
-  return 0;
+  return had_error ? 2 : 0;
 }

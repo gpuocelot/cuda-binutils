@@ -3229,12 +3229,17 @@ cuobjdump [@option{-l}] [@option{-f}] [@option{-h}] [@option{-t}]
 @c man begin DESCRIPTION
 @command{cuobjdump} displays information from NVIDIA CUDA binary files.
 It accepts a cubin (an ELF object with @code{e_machine} @code{EM_CUDA}),
-a standalone fatbin container, or a host ELF file or executable that
+a standalone fatbin container, a host ELF file or executable that
 contains @code{.nv_fatbin} or @code{__nv_relfatbin} sections with one or
-more fatbin containers.
+more fatbin containers, or a host archive whose members are such
+objects.  Fatbin images compressed with deflate or LZ4 are decompressed
+transparently; an image compressed with zstd is listed, but reading it
+fails with a diagnostic.
 
 A cubin may be disassembled if the SASS decoder for its SM version is
 available; @command{cuobjdump} otherwise prints the raw instruction words.
+For sm_90 and newer the Ampere tables are used and the output is best
+effort.
 @c man end
 
 @c man begin OPTIONS
@@ -3269,7 +3274,9 @@ Dump the contents of the sections of each image.
 @item -x
 @itemx --extract-elf
 Write each embedded cubin to a separate file named
-@file{@var{file}.@var{n}.sm_@var{NN}.cubin}.
+@file{@var{file}.@var{n}.sm_@var{NN}.cubin}.  For a member of a host
+archive the member name is included, so that images from different
+members do not collide: @file{@var{archive}.@var{member}.@var{n}.sm_@var{NN}.cubin}.
 
 @item --dump-ptx
 Print the embedded PTX text.

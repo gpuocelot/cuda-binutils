@@ -97,3 +97,72 @@ if {[string match "*arch = sm_80*" $text]} then {
 } else {
   fail $testname
 }
+
+# A host archive of relocatable device objects: both members are walked.
+set archive "$srcdir/$subdir/libdev.a"
+set testname "cuobjdump -l lists both archive members"
+set text [cuo_text "${CUOBJDUMP} -l $archive"]
+if {[regexp -all {Fatbin elf code} $text] == 2
+    && [string match "*arch = sm_80*" $text]} then {
+  pass $testname
+} else {
+  fail $testname
+}
+
+set testname "cuobjdump -f walks both archive members"
+set text [cuo_text "${CUOBJDUMP} -f $archive"]
+if {[regexp -all {ELF header:} $text] == 2} then {
+  pass $testname
+} else {
+  fail $testname
+}
+
+# Extraction includes the member name, so members cannot collide.
+set testname "cuobjdump -x names archive members"
+file mkdir tmpdir/nvarch
+remote_exec host "rm -rf tmpdir/nvarch" "" "/dev/null" "/dev/null"
+file mkdir tmpdir/nvarch
+remote_exec host "${CUOBJDUMP} -x -o tmpdir/nvarch $archive" \
+  "" "/dev/null" "/dev/null"
+if {[file exists tmpdir/nvarch/libdev.a.o.1.sm_80.cubin]
+    && [file exists tmpdir/nvarch/libdev.b.o.1.sm_80.cubin]} then {
+  pass $testname
+} else {
+  fail $testname
+}
+
+# A deflate compressed image decodes to the same cubin.
+set deflate "$srcdir/$subdir/deflate.fatbin"
+cuo_check "cuobjdump -l lists a deflate image" \
+  [cuo_text "${CUOBJDUMP} -l $deflate"] \
+  {"*Fatbin elf code*" "*arch = sm_80*"}
+
+set testname "cuobjdump -x decodes deflate payloads"
+file delete -force tmpdir/nvdeflate
+file mkdir tmpdir/nvdeflate
+remote_exec host "${CUOBJDUMP} -x -o tmpdir/nvdeflate $deflate" \
+  "" "/dev/null" "/dev/null"
+set status [lindex [remote_exec host \
+  "cmp -s tmpdir/nvdeflate/deflate.1.sm_80.cubin $cubin"] 0]
+if {$status == 0} then {
+  pass $testname
+} else {
+  fail $testname
+}
+
+# An unsupported codec stays listable but fails closed when read.
+set zstd "$srcdir/$subdir/zstd.fatbin"
+set text [cuo_text "${CUOBJDUMP} -l $zstd"]
+set status [lindex [remote_exec host "${CUOBJDUMP} -l $zstd"] 0]
+if {$status == 0 && [string match "*arch = sm_80*" $text]} then {
+  pass "cuobjdump -l lists a zstd image"
+} else {
+  fail "cuobjdump -l lists a zstd image"
+}
+
+set status [lindex [remote_exec host "${CUOBJDUMP} -f $zstd"] 0]
+if {$status != 0} then {
+  pass "cuobjdump -f fails closed on zstd"
+} else {
+  fail "cuobjdump -f fails closed on zstd"
+}

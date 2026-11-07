@@ -25,6 +25,7 @@
    contained cubins is left to the consumer (cuobjdump).  */
 
 #include "sysdep.h"
+#include <zlib.h>
 #include "bfd.h"
 #include "libbfd.h"
 #include "nvidia-fatbin.h"
@@ -190,6 +191,54 @@ fatbin_lz4_decompress (const bfd_byte *src, bfd_size_type src_len,
   return di;
 }
 
+/* Raw deflate decompression (no zlib header, windowBits -15).  Returns
+   the number of bytes written, or (bfd_size_type) -1 on malformed
+   input.  */
+
+static bfd_size_type
+fatbin_inflate (const bfd_byte *src, bfd_size_type src_len,
+		bfd_byte *dst, bfd_size_type dst_len)
+{
+  z_stream stream;
+  int status;
+
+  memset (&stream, 0, sizeof (stream));
+  if (src_len > (bfd_size_type) ((uInt) -1)
+      || dst_len > (bfd_size_type) ((uInt) -1))
+    return (bfd_size_type) -1;
+
+  stream.next_in = (Bytef *) src;
+  stream.avail_in = (uInt) src_len;
+  stream.next_out = dst;
+  stream.avail_out = (uInt) dst_len;
+
+  status = inflateInit2 (&stream, -15);
+  if (status != Z_OK)
+    return (bfd_size_type) -1;
+
+  status = inflate (&stream, Z_FINISH);
+  inflateEnd (&stream);
+
+  if (status != Z_STREAM_END || stream.total_out != dst_len)
+    return (bfd_size_type) -1;
+
+  return (bfd_size_type) stream.total_out;
+}
+
+/* Name of a compression codec, for diagnostics.  */
+
+static const char *
+fatbin_compression_name (unsigned int compression)
+{
+  switch (compression)
+    {
+    case NVIDIA_FATBIN_DEFLATE: return "deflate";
+    case NVIDIA_FATBIN_LZ4: return "lz4";
+    case NVIDIA_FATBIN_ZSTD: return "zstd";
+    default: return "unknown";
+    }
+}
+
 /* Return the entry that owns SEC, or NULL.  */
 
 static struct fatbin_entry *
@@ -240,13 +289,14 @@ fatbin_get_section_contents (bfd *abfd, sec_ptr section, void *location,
       bfd_byte *compressed;
       bfd_size_type got;
 
-      if (entry->info.compression != NVIDIA_FATBIN_LZ4)
+      if (entry->info.compression != NVIDIA_FATBIN_LZ4
+	  && entry->info.compression != NVIDIA_FATBIN_DEFLATE)
 	{
-	  /* Deflate and zstd are recognised but not supported without
-	     adding dependencies; report them instead of returning data
-	     that is not the image.  */
-	  _bfd_error_handler (_("%pB: unsupported fatbin compression %#x"),
-			      abfd, entry->info.compression);
+	  /* Zstd is recognised but not decoded; report it instead of
+	     returning data that is not the image.  */
+	  _bfd_error_handler (_("%pB: unsupported fatbin compression %s"),
+			      abfd,
+			      fatbin_compression_name (entry->info.compression));
 	  bfd_set_error (bfd_error_bad_value);
 	  return false;
 	}
@@ -272,14 +322,21 @@ fatbin_get_section_contents (bfd *abfd, sec_ptr section, void *location,
       if (entry->decoded == NULL)
 	return false;
 
-      got = fatbin_lz4_decompress (compressed,
-				   entry->info.compressed_size,
-				   entry->decoded,
-				   entry->info.uncompressed_size);
+      if (entry->info.compression == NVIDIA_FATBIN_LZ4)
+	got = fatbin_lz4_decompress (compressed,
+				     entry->info.compressed_size,
+				     entry->decoded,
+				     entry->info.uncompressed_size);
+      else
+	got = fatbin_inflate (compressed,
+			      entry->info.compressed_size,
+			      entry->decoded,
+			      entry->info.uncompressed_size);
       if (got != entry->info.uncompressed_size)
 	{
-	  _bfd_error_handler (_("%pB: corrupt LZ4 payload in fatbin image"),
-			      abfd);
+	  _bfd_error_handler (_("%pB: corrupt %s payload in fatbin image"),
+			      abfd,
+			      fatbin_compression_name (entry->info.compression));
 	  entry->decoded = NULL;
 	  bfd_set_error (bfd_error_bad_value);
 	  return false;
@@ -477,14 +534,18 @@ fatbin_object_p (bfd *abfd)
 	    if (compression == NVIDIA_FATBIN_LZ4
 		&& fatbin_lz4_decompress (cbuf, csize, dbuf, usize) == usize)
 	      decoded = dbuf;
-	    else if (compression != NVIDIA_FATBIN_LZ4)
-	      /* Deflate and zstd are rejected when the contents are read;
-		 the entry stays visible in objdump -h.  */
+	    else if (compression == NVIDIA_FATBIN_DEFLATE
+		     && fatbin_inflate (cbuf, csize, dbuf, usize) == usize)
+	      decoded = dbuf;
+	    else if (compression != NVIDIA_FATBIN_LZ4
+		     && compression != NVIDIA_FATBIN_DEFLATE)
+	      /* Zstd is rejected when the contents are read; the entry
+		 stays visible in objdump -h and cuobjdump -l.  */
 	      decoded = NULL;
 	    else
 	      {
-		_bfd_error_handler (_("%pB: corrupt LZ4 payload in fatbin image"),
-				    abfd);
+		_bfd_error_handler (_("%pB: corrupt %s payload in fatbin image"),
+				    abfd, fatbin_compression_name (compression));
 		bfd_set_error (bfd_error_bad_value);
 		return NULL;
 	      }
