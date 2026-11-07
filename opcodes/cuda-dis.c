@@ -622,6 +622,37 @@ cuda_token_first (const struct cuda_sass_insn *insn,
   return true;
 }
 
+/* IEEE binary16 to float, without pulling in libm.  */
+
+static float
+cuda_half_to_float (unsigned int h)
+{
+  unsigned int sign = (h >> 15) & 1;
+  unsigned int exp = (h >> 10) & 0x1f;
+  unsigned int mant = h & 0x3ff;
+  float v;
+  int e;
+
+  if (exp == 0)
+    v = (float) mant * 5.9604644775390625e-08f;
+  else
+    {
+      v = 1.0f + (float) mant / 1024.0f;
+      e = (int) exp - 15;
+      while (e > 0)
+	{
+	  v *= 2.0f;
+	  e--;
+	}
+      while (e < 0)
+	{
+	  v /= 2.0f;
+	  e++;
+	}
+    }
+  return sign != 0 ? -v : v;
+}
+
 static void
 cuda_print_operand (disassemble_info *info,
 		    const struct cuda_sass_insn *insn,
@@ -671,12 +702,10 @@ cuda_print_operand (disassemble_info *info,
       {
 	unsigned int neg = 0, absv = 0;
 
-	if (v != 0xff
-	    && cuda_token_mod_value (insn, ops, i, "neg", lw, hw, &neg)
+	if (cuda_token_mod_value (insn, ops, i, "neg", lw, hw, &neg)
 	    && neg != 0)
 	  (*info->fprintf_func) (info->stream, "-");
-	if (v != 0xff
-	    && cuda_token_mod_value (insn, ops, i, "abs", lw, hw, &absv)
+	if (cuda_token_mod_value (insn, ops, i, "abs", lw, hw, &absv)
 	    && absv != 0)
 	  (*info->fprintf_func) (info->stream, "|");
 	if (v == 0xff)
@@ -684,8 +713,7 @@ cuda_print_operand (disassemble_info *info,
 				 op->kind == CUDA_SASS_OP_UGPR ? "URZ" : "RZ");
 	else
 	  (*info->fprintf_func) (info->stream, "%s%u", prefix, v);
-	if (v != 0xff
-	    && cuda_token_mod_value (insn, ops, i, "abs", lw, hw, &absv)
+	if (cuda_token_mod_value (insn, ops, i, "abs", lw, hw, &absv)
 	    && absv != 0)
 	  (*info->fprintf_func) (info->stream, "|");
       }
@@ -726,6 +754,24 @@ cuda_print_operand (disassemble_info *info,
   else if (op->kind == CUDA_SASS_OP_IMM)
     {
       unsigned long long v = cuda_field_value (op, lw, hw);
+
+      if (op->name != NULL && strncmp (op->name, "f32", 3) == 0)
+	{
+	  union { unsigned int u; float f; } c;
+
+	  c.u = (unsigned int) v;
+	  (*info->fprintf_func) (info->stream, "%g", (double) c.f);
+	  return;
+	}
+      if (op->name != NULL
+	  && (strncmp (op->name, "f16", 3) == 0
+	      || strncmp (op->name, "h0nh1", 5) == 0))
+	{
+	  (*info->fprintf_func) (info->stream, "%g",
+				 (double) cuda_half_to_float ((unsigned int) v));
+	  return;
+	}
+
       bool signed_imm =
 	(op->kind == CUDA_SASS_OP_IMM && op->width == 32
 	 && (strcmp (insn->mnemonic, "IADD3") == 0
@@ -859,7 +905,10 @@ cuda_is_const_form (const struct cuda_sass_insn *insn,
   }
 
   for (i = 0; i < insn->nops; i++)
-    if (cuda_name_is (&ops[i], "Rb") || ops[i].kind == CUDA_SASS_OP_IMM)
+    if (cuda_name_is (&ops[i], "Rb") || ops[i].kind == CUDA_SASS_OP_IMM
+	/* A uniform-register source means the operand is explicit, not a
+	   constant-bank address (e.g. a Blackwell IMAD.U32 with UR5).  */
+	|| (ops[i].kind == CUDA_SASS_OP_UGPR && m[0] != 'U'))
       return false;
   return true;
 }
