@@ -71,7 +71,7 @@ cuda_popcount64 (unsigned long long v)
 /* Find the best encoding for one instruction.
 
    Several encodings may share the low-12 opcode.  Each carries the bits it
-   fixes (FMASK/FVAL) and the opcode extension bit 91 it applies to.  We pick
+   fixes (MATCH/VALUE) and the opcode extension bit 91 it applies to.  We pick
    the entry with the most fixed bits among those whose predicate matches the
    instruction; a non-matching entry is never selected.  The canonical entry
    (zero mask, BIT91_ANY) always matches and is the documented fallback.
@@ -115,8 +115,8 @@ cuda_find_insn (const struct cuda_sass_table *table, unsigned int opcode,
 
       if (insn->bit91 != CUDA_SASS_BIT91_ANY && insn->bit91 != bit91)
 	continue;
-      if ((lw & insn->fmask_lo) != insn->fval_lo
-	  || (hw & insn->fmask_hi) != insn->fval_hi)
+      if ((lw & insn->match_lo) != insn->value_lo
+	  || (hw & insn->match_hi) != insn->value_hi)
 	continue;
 
       if (insn->bit91 == bit91)
@@ -124,8 +124,8 @@ cuda_find_insn (const struct cuda_sass_table *table, unsigned int opcode,
 
       /* Fixed bits decide between layout variants; an exact bit-91 entry
 	 only breaks ties between equally specific encodings.  */
-      score = 2 * (cuda_popcount64 (insn->fmask_lo)
-		   + cuda_popcount64 (insn->fmask_hi));
+      score = 2 * (cuda_popcount64 (insn->match_lo)
+		   + cuda_popcount64 (insn->match_hi));
       if (insn->bit91 == bit91)
 	score += 1;
       if (!found || score > best_score)
@@ -257,6 +257,11 @@ cuda_print_operand (disassemble_info *info,
 		    unsigned long long lw, unsigned long long hw)
 {
   const struct cuda_sass_operand *op = &ops[i];
+
+  /* Kinds introduced for masked-table families have no printer yet; the
+     caller skips them rather than printing a raw field as an operand.  */
+  if (op->kind > CUDA_SASS_OP_BAR)
+    return;
 
   if (op->kind == CUDA_SASS_OP_GPR || op->kind == CUDA_SASS_OP_UGPR)
     {
@@ -507,6 +512,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	      || op->kind == CUDA_SASS_OP_IMM
 	      || op->kind == CUDA_SASS_OP_BAR
 	      || (op->kind == CUDA_SASS_OP_MEM && op->base != 0xff)
+	      || op->kind > CUDA_SASS_OP_BAR
 	      || (i > 0 && op->kind == CUDA_SASS_OP_PRED))
 	    continue;
 	  (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
@@ -594,7 +600,8 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 
       if (op->kind == CUDA_SASS_OP_GUARD
 	  || op->kind == CUDA_SASS_OP_IMPLICIT
-	  || op->kind == CUDA_SASS_OP_PRED)
+	  || op->kind == CUDA_SASS_OP_PRED
+	  || op->kind > CUDA_SASS_OP_BAR)
 	continue;
       if (op->kind == CUDA_SASS_OP_MEM && op->base != 0xff)
 	continue;

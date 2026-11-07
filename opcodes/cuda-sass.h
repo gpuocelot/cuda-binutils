@@ -5,8 +5,8 @@
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
-   the Free Software Foundation; either version 3 of the License, or
-   (at your option) any later version.
+   the Free Software Foundation; either version 3, or (at your option)
+   any later version.
 
    This program is distributed in the hope that it will be useful,
    but WITHOUT ANY WARRANTY; without even the implied warranty of
@@ -24,6 +24,12 @@
 #ifndef CUDA_SASS_H
 #define CUDA_SASS_H
 
+/* Operand kinds.  The first eight are the Volta+ vocabulary; the rest
+   exist so that masked-table families (Maxwell/Pascal, Hopper, Blackwell)
+   can describe their operands without inventing another structure.  A
+   printer that does not understand a kind must skip it, never print a
+   raw number as if it were an operand.  */
+
 enum cuda_sass_operand_kind
 {
   CUDA_SASS_OP_IMPLICIT = 0,
@@ -33,13 +39,32 @@ enum cuda_sass_operand_kind
   CUDA_SASS_OP_UGPR,
   CUDA_SASS_OP_IMM,
   CUDA_SASS_OP_MEM,
-  CUDA_SASS_OP_BAR
+  CUDA_SASS_OP_BAR,
+  /* Printed as a suffix on the token they belong to (neg, abs, cache
+     policy, size, rounding mode, ...).  */
+  CUDA_SASS_OP_MODIFIER,
+  /* Special register number/name (S2R source, barrier slot, ...).  */
+  CUDA_SASS_OP_SYSREG,
+  /* Texture/surface/global descriptor selector.  */
+  CUDA_SASS_OP_DESCRIPTOR,
+  /* Tensor-memory address component.  */
+  CUDA_SASS_OP_TMEM,
+  /* Vector operand: several register fields printed as one token.  */
+  CUDA_SASS_OP_VECTOR
 };
 
+/* Operand position within the printed token.  Token 0 is reserved for the
+   guard; TOKEN_NONE means "this operand is its own token".  A token is a
+   group of fields printed as one comma-separated operand (memory base plus
+   offset, register plus modifiers); PART orders the fields inside it.  */
+
+#define CUDA_SASS_TOKEN_NONE 0xff
+
 /* One operand: a bit range in the 128-bit instruction.  Bits 0..63 are in
-   the LO word, 64..127 in the HI word.  BASE is the index of the register
-   operand a memory operand is based on, or 0xff.  NAME is only used by the
-   generator's reports and by debugging output.  */
+   the LO word, 64..127 in the HI word.  TOKEN/PART group fields that form
+   one printed operand; BASE is the operand index of the register a memory
+   operand is based on (or of the token owner for a modifier), or 0xff.
+   NAME is used by the generator's reports and by debugging output.  */
 
 struct cuda_sass_operand
 {
@@ -47,27 +72,32 @@ struct cuda_sass_operand
   unsigned char hi;
   unsigned char lo;
   unsigned char kind;
+  unsigned char token;
+  unsigned char part;
   unsigned char base;
   const char *name;
 };
 
 /* Opcode extension bit 91: a table entry is valid for one value of the
    13th opcode bit, or for either value.  */
+
 #define CUDA_SASS_BIT91_ANY 0xff
 
-/* One encoding.  OPCODE holds the low 12 opcode bits.  FMASK/FVAL are the
-   bits this encoding fixes in the 128-bit instruction (the discriminator
-   for variants that share OPCODE); a zero mask is the canonical entry.
-   The decoder selects the matching entry with the largest number of fixed
-   bits, never a non-matching one.  */
+/* One encoding.  OPCODE holds the low 12 opcode bits; BIT91 the 13th.
+   MATCH/VALUE are the bits this encoding fixes in the 128-bit instruction
+   (the discriminator for variants that share OPCODE): an entry matches
+   when (instruction & MATCH) == VALUE.  VALUE must be a subset of MATCH.
+   Bits 127..105 are scheduling/control and must not appear in MATCH; the
+   generator enforces both rules.  A zero mask is the canonical entry.  */
+
 struct cuda_sass_insn
 {
   unsigned short opcode;
   unsigned char bit91;
   unsigned char nops;
   unsigned short first_op;
-  unsigned long long fmask_lo, fval_lo;
-  unsigned long long fmask_hi, fval_hi;
+  unsigned long long match_lo, value_lo;
+  unsigned long long match_hi, value_hi;
   const char *mnemonic;
 };
 
