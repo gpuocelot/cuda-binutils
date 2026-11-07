@@ -1755,6 +1755,12 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	continue;
       if (op->kind == CUDA_SASS_OP_MEM && op->base != 0xff)
 	continue;
+      /* IMAD/UIMAD have an implicit predicate field that NVIDIA never
+	 prints; IADD3 and friends do print their PT operands.  */
+      if (op->kind == CUDA_SASS_OP_PRED
+	  && (strncmp (insn->mnemonic, "IMAD", 4) == 0
+	      || strncmp (insn->mnemonic, "UIMAD", 5) == 0))
+	continue;
       /* BAR has a barrier id and an arrival count; NVIDIA prints only the
 	 id.  */
       if (op->kind == CUDA_SASS_OP_IMM
