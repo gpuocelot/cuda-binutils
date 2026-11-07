@@ -560,22 +560,36 @@ elfNN_cuda_fix_link_entry_indices (bfd *abfd)
       if (strncmp (name, ".text.", 6) != 0)
 	continue;
       hdr = &elf_section_data (sec)->this_hdr;
-      for (i = 0; i < symsize / entsize; i++)
-	{
-	  Elf_Internal_Sym sym;
+      {
+	unsigned int func_index = 0;
 
-	  if (!bed->s->swap_symbol_in (abfd, symtab + i * entsize,
-				       strtab, &sym))
-	    continue;
-	  if ((sym.st_other & STO_CUDA_ENTRY) != 0
-	      && sym.st_name < strsize
-	      && strcmp ((const char *) strtab + sym.st_name, name + 6) == 0)
-	    {
-	      hdr->sh_info = ((hdr->sh_info & 0xff000000u)
-			      | ((unsigned int) i & 0xffffffu));
-	      break;
-	    }
-	}
+	for (i = 0; i < symsize / entsize; i++)
+	  {
+	    Elf_Internal_Sym sym;
+	    const char *sym_name;
+
+	    if (!bed->s->swap_symbol_in (abfd, symtab + i * entsize,
+					 strtab, &sym))
+	      continue;
+	    if (sym.st_name >= strsize)
+	      continue;
+	    sym_name = (const char *) strtab + sym.st_name;
+	    if (strcmp (sym_name, name + 6) != 0)
+	      continue;
+	    if ((sym.st_other & STO_CUDA_ENTRY) != 0)
+	      {
+		func_index = (unsigned int) i;
+		break;
+	      }
+	    /* A device function that is not an entry point still owns
+	       its .text section; record it as a fallback.  */
+	    if (ELF_ST_TYPE (sym.st_info) == STT_FUNC && func_index == 0)
+	      func_index = (unsigned int) i;
+	  }
+	if (func_index != 0)
+	  hdr->sh_info = ((hdr->sh_info & 0xff000000u)
+			  | (func_index & 0xffffffu));
+      }
     }
 
   if (symtab != (bfd_byte *) elf_symtab_hdr (abfd).contents)
@@ -707,7 +721,7 @@ elfNN_cuda_finalize_section_relocs (bfd *abfd, asection *sec,
 {
   struct cuda_section_info *ci = bfd_section_userdata (sec);
 
-  if (ci == NULL || relptr == NULL
+  if (ci == NULL || ci->magic != CUDA_SECTION_INFO_MAGIC || relptr == NULL
       || ci->rel_count == 0 || ci->rela_count == 0
       || ci->rel_count + ci->rela_count != count)
     return _bfd_generic_finalize_section_relocs (abfd, sec, relptr, count);
@@ -729,7 +743,8 @@ elfNN_cuda_fake_sections (bfd *abfd, Elf_Internal_Shdr *this_hdr
   struct cuda_section_info *ci = bfd_section_userdata (asect);
   struct bfd_elf_section_data *esd;
 
-  if (ci == NULL || !ci->split_relocs)
+  if (ci == NULL || ci->magic != CUDA_SECTION_INFO_MAGIC
+      || !ci->split_relocs)
     return true;
 
   esd = elf_section_data (asect);
@@ -917,7 +932,10 @@ cuda_fix_section_links (bfd *abfd, asection *sec, Elf_Internal_Shdr *hdr)
       if (strncmp (name, ".text.", 6) == 0)
 	{
 	  hdr->sh_link = cuda_symtab_index (abfd);
-	  hdr->sh_info = 0;
+	  /* Keep the register count in the high byte; the low 24 bits
+	     still hold the input symbol index and are rewritten in
+	     elfNN_cuda_fix_link_entry_indices once the output symbol
+	     table exists.  */
 	}
       else if (strncmp (name, ".nv.info.", 9) == 0)
 	{
@@ -973,6 +991,619 @@ cuda_fix_section_links (bfd *abfd, asection *sec, Elf_Internal_Shdr *hdr)
   hdr->sh_info = info;
 }
 
+/* Metadata rewriting for a relocatable link.
+
+   A cubin stores symbol *indices* inside .nv.info attributes,
+   .nv.callgraph records, .nv.prototype pairs and .nv.resolvedrela
+   records.  Those indices are local to the input file's symbol table;
+   after a link they must name the merged output symbol table.  We
+   remember which input section contributed each output section while
+   the linker copies the contents, then translate every index in
+   elfNN_cuda_section_processing, just before the contents are written.
+
+   The linker is single threaded, so the part list is kept in static
+   storage and released in elfNN_cuda_final_write_processing.  */
+
+struct cuda_link_part
+{
+  asection *osec;
+  bfd *ibfd;
+  bfd_size_type off;
+  bfd_size_type size;
+  /* A private copy of the input contents: the linker writes the output
+     section to the file before the symbol table is final, so the
+     metadata cannot be patched in place at that point.  */
+  bfd_byte *data;
+  /* Symbol names of the input file, indexed like its symbol table
+     (index 1 is names[0]); copied while the input is still open.  */
+  char **names;
+  long nnames;
+  /* Set for a .text.<func> contribution: its input sh_info carries the
+     register count in the high byte.  */
+  bool is_text;
+  unsigned int text_sh_info;
+};
+
+struct cuda_out_sym
+{
+  const char *name;
+  unsigned int index;
+};
+
+static struct cuda_link_part *cuda_link_parts;
+static unsigned int cuda_link_nparts;
+static unsigned int cuda_link_parts_alloc;
+
+static struct cuda_out_sym *cuda_link_outsyms;
+static unsigned int cuda_link_noutsyms;
+static unsigned int cuda_link_outsyms_alloc;
+
+static bfd_byte *cuda_link_symtab_alloc;
+static bfd_byte *cuda_link_strtab_alloc;
+
+static bool cuda_link_active;
+
+static void cuda_link_cache_names (struct cuda_link_part *part);
+
+static void
+cuda_link_add_part (asection *osec, bfd *ibfd, bfd_size_type off,
+		    bfd_size_type size, const bfd_byte *data)
+{
+  struct cuda_link_part *p;
+
+  if (cuda_link_nparts == cuda_link_parts_alloc)
+    {
+      unsigned int n = cuda_link_parts_alloc ? cuda_link_parts_alloc * 2 : 16;
+      struct cuda_link_part *np = bfd_malloc (n * sizeof (*np));
+
+      if (np == NULL)
+	return;
+      if (cuda_link_parts != NULL)
+	{
+	  memcpy (np, cuda_link_parts, cuda_link_nparts * sizeof (*np));
+	  free (cuda_link_parts);
+	}
+      cuda_link_parts = np;
+      cuda_link_parts_alloc = n;
+    }
+  p = &cuda_link_parts[cuda_link_nparts++];
+  p->osec = osec;
+  p->ibfd = ibfd;
+  p->off = off;
+  p->size = size;
+  p->names = NULL;
+  p->nnames = 0;
+  p->data = NULL;
+  p->is_text = false;
+  p->text_sh_info = 0;
+  if (data != NULL && size != 0)
+    {
+      p->data = bfd_malloc (size);
+      if (p->data != NULL)
+	memcpy (p->data, data, size);
+    }
+}
+
+/* Called for every input section during the final link, before the
+   generic code copies the contents to the output section.  */
+
+static bool
+elfNN_cuda_write_section (bfd *obfd, struct bfd_link_info *info,
+			  asection *isec, bfd_byte *contents ATTRIBUTE_UNUSED)
+{
+  unsigned int type;
+
+  if (! bfd_link_relocatable (info)
+      || elf_elfheader (obfd)->e_machine != EM_CUDA
+      || isec->output_section == NULL)
+    return false;
+
+  type = elf_section_data (isec)->this_hdr.sh_type;
+  if (type == SHT_CUDA_INFO
+      || type == SHT_CUDA_CALLGRAPH
+      || type == SHT_CUDA_PROTOTYPE
+      || type == SHT_CUDA_RESOLVED_RELA
+      || (type == SHT_PROGBITS && strncmp (isec->name, ".text.", 6) == 0))
+    {
+      cuda_link_active = true;
+      cuda_link_add_part (isec->output_section, isec->owner,
+			  isec->output_offset, isec->size, contents);
+      cuda_link_cache_names (&cuda_link_parts[cuda_link_nparts - 1]);
+      if (strncmp (isec->name, ".text.", 6) == 0)
+	{
+	  cuda_link_parts[cuda_link_nparts - 1].is_text = true;
+	  cuda_link_parts[cuda_link_nparts - 1].text_sh_info
+	    = elf_section_data (isec)->this_hdr.sh_info;
+	}
+    }
+  return false;
+}
+
+static unsigned int
+cuda_link_rd32 (const bfd_byte *p)
+{
+  return (unsigned int) p[0] | ((unsigned int) p[1] << 8)
+    | ((unsigned int) p[2] << 16) | ((unsigned int) p[3] << 24);
+}
+
+static void
+cuda_link_wr32 (bfd_byte *p, unsigned int v)
+{
+  p[0] = v & 0xff;
+  p[1] = (v >> 8) & 0xff;
+  p[2] = (v >> 16) & 0xff;
+  p[3] = (v >> 24) & 0xff;
+}
+
+/* Copy the input symbol names while the input file is still open.  */
+
+static void
+cuda_link_cache_names (struct cuda_link_part *part)
+{
+  asymbol **syms;
+  long count, i, bound;
+
+  if (part->names != NULL || part->nnames != 0)
+    return;
+  bound = bfd_get_symtab_upper_bound (part->ibfd);
+  if (bound <= 0)
+    return;
+  syms = bfd_malloc (bound);
+  if (syms == NULL)
+    return;
+  count = bfd_canonicalize_symtab (part->ibfd, syms);
+  if (count <= 0)
+    {
+      free (syms);
+      return;
+    }
+  part->names = bfd_malloc ((size_t) count * sizeof (*part->names));
+  if (part->names == NULL)
+    return;
+  for (i = 0; i < count; i++)
+    {
+      const char *name = bfd_asymbol_name (syms[i]);
+      size_t len = (name != NULL ? strlen (name) : 0) + 1;
+      char *copy = bfd_malloc (len);
+
+      if (copy != NULL)
+	{
+	  if (name != NULL)
+	    memcpy (copy, name, len);
+	  else
+	    copy[0] = 0;
+	}
+      part->names[i] = copy;
+    }
+  part->nnames = count;
+  free (syms);
+}
+
+static const char *
+cuda_link_part_sym_name (struct cuda_link_part *part, unsigned int index)
+{
+  if (index == 0 || part->names == NULL
+      || index > (unsigned int) part->nnames)
+    return NULL;
+  return part->names[index - 1];
+}
+
+/* Map an output symbol name to its symbol table index.  The output
+   table is already laid out in elf_tdata; read it directly because the
+   file itself is being written.  */
+
+static bool
+cuda_link_build_out_map (bfd *abfd)
+{
+  elf_backend_data *bed = get_elf_backend_data (abfd);
+  Elf_Internal_Shdr *symh = &elf_symtab_hdr (abfd);
+  Elf_Internal_Shdr *strh = &elf_tdata (abfd)->strtab_hdr;
+  bfd_byte *symtab = (bfd_byte *) symh->contents;
+  bfd_byte *strtab = (bfd_byte *) strh->contents;
+  bfd_size_type count, i;
+  asection *symsec, *strsec;
+
+  /* The usual case: the symbol output hook recorded every name and
+     index as the table was built.  */
+  if (cuda_link_noutsyms != 0)
+    return true;
+  if (cuda_link_outsyms != NULL)
+    return true;
+  if (symh->sh_size == 0 || bed->s->sizeof_sym == 0)
+    return false;
+
+  /* The linker may have streamed the tables to the file already; read
+     them back in that case.  */
+  symsec = bfd_get_section_by_name (abfd, ".symtab");
+  strsec = bfd_get_section_by_name (abfd, ".strtab");
+  if (symsec == NULL || strsec == NULL)
+    return false;
+  if (symtab == NULL)
+    {
+      symtab = bfd_malloc (symh->sh_size);
+      if (symtab == NULL)
+	return false;
+      if (! bfd_get_section_contents (abfd, symsec, symtab, 0,
+				      symh->sh_size))
+	{
+	  free (symtab);
+	  return false;
+	}
+      cuda_link_symtab_alloc = symtab;
+    }
+  if (strtab == NULL)
+    {
+      strtab = bfd_malloc (strh->sh_size);
+      if (strtab == NULL)
+	{
+	  free (cuda_link_symtab_alloc);
+	  cuda_link_symtab_alloc = NULL;
+	  return false;
+	}
+      if (! bfd_get_section_contents (abfd, strsec, strtab, 0,
+				      strh->sh_size))
+	{
+	  free (strtab);
+	  free (cuda_link_symtab_alloc);
+	  cuda_link_symtab_alloc = NULL;
+	  return false;
+	}
+      cuda_link_strtab_alloc = strtab;
+    }
+
+  count = symh->sh_size / bed->s->sizeof_sym;
+  for (i = 1; i < count; i++)
+    {
+      Elf_Internal_Sym sym;
+      const char *name;
+
+      if (! bed->s->swap_symbol_in (abfd,
+				    symtab + i * bed->s->sizeof_sym,
+				    strtab, &sym))
+	continue;
+      if (sym.st_name == 0 || sym.st_name >= strh->sh_size)
+	continue;
+      name = (const char *) strtab + sym.st_name;
+      if (*name == '\0')
+	continue;
+      if (cuda_link_noutsyms == cuda_link_outsyms_alloc)
+	{
+	  unsigned int n = (cuda_link_outsyms_alloc
+			    ? cuda_link_outsyms_alloc * 2 : 64);
+	  struct cuda_out_sym *np = bfd_malloc (n * sizeof (*np));
+
+	  if (np == NULL)
+	    return false;
+	  if (cuda_link_outsyms != NULL)
+	    {
+	      memcpy (np, cuda_link_outsyms,
+		      cuda_link_noutsyms * sizeof (*np));
+	      free (cuda_link_outsyms);
+	    }
+	  cuda_link_outsyms = np;
+	  cuda_link_outsyms_alloc = n;
+	}
+      cuda_link_outsyms[cuda_link_noutsyms].name = name;
+      cuda_link_outsyms[cuda_link_noutsyms].index = (unsigned int) i;
+      cuda_link_noutsyms++;
+    }
+  return true;
+}
+
+static void
+cuda_link_add_outsym (const char *name, unsigned int index)
+{
+  struct cuda_out_sym *np;
+  char *copy;
+  size_t len;
+
+  if (cuda_link_noutsyms == cuda_link_outsyms_alloc)
+    {
+      unsigned int n = (cuda_link_outsyms_alloc
+			? cuda_link_outsyms_alloc * 2 : 64);
+
+      np = bfd_malloc (n * sizeof (*np));
+      if (np == NULL)
+	return;
+      if (cuda_link_outsyms != NULL)
+	{
+	  memcpy (np, cuda_link_outsyms,
+		  cuda_link_noutsyms * sizeof (*np));
+	  free (cuda_link_outsyms);
+	}
+      cuda_link_outsyms = np;
+      cuda_link_outsyms_alloc = n;
+    }
+
+  len = strlen (name) + 1;
+  copy = bfd_malloc (len);
+  if (copy == NULL)
+    return;
+  memcpy (copy, name, len);
+  cuda_link_outsyms[cuda_link_noutsyms].name = copy;
+  cuda_link_outsyms[cuda_link_noutsyms].index = index;
+  cuda_link_noutsyms++;
+}
+
+/* Record the output index of every symbol as the linker emits it.  */
+
+static int
+elfNN_cuda_link_output_symbol_hook (struct bfd_link_info *info,
+				    const char *name,
+				    Elf_Internal_Sym *sym,
+				    asection *sec,
+				    struct elf_link_hash_entry *h
+				    ATTRIBUTE_UNUSED)
+{
+  if (info->output_bfd != NULL
+      && bfd_link_relocatable (info)
+      && elf_elfheader (info->output_bfd)->e_machine == EM_CUDA)
+    {
+      unsigned int index = bfd_get_symcount (info->output_bfd);
+
+      if (name != NULL && *name != '\0')
+	cuda_link_add_outsym (name, index);
+      /* A section symbol is unnamed, but metadata may refer to it; key
+	 it by the section name so an input section symbol can be
+	 resolved too.  */
+      if (sym != NULL && sec != NULL
+	  && ELF_ST_TYPE (sym->st_info) == STT_SECTION)
+	cuda_link_add_outsym (bfd_section_name (sec), index);
+    }
+  return 1;
+}
+
+static unsigned int
+cuda_link_out_index (const char *name)
+{
+  unsigned int i;
+
+  if (name == NULL)
+    return 0;
+  for (i = 0; i < cuda_link_noutsyms; i++)
+    if (strcmp (cuda_link_outsyms[i].name, name) == 0)
+      return cuda_link_outsyms[i].index;
+  return 0;
+}
+
+/* Translate one 32-bit symbol index field.  */
+
+static void
+cuda_link_xlate32 (bfd_byte *p, struct cuda_link_part *part,
+		   bool *changed)
+{
+  unsigned int old = cuda_link_rd32 (p);
+  const char *name = cuda_link_part_sym_name (part, old);
+  unsigned int newidx = cuda_link_out_index (name);
+
+  if (newidx != 0 && newidx != old)
+    {
+      cuda_link_wr32 (p, newidx);
+      *changed = true;
+    }
+}
+
+static void
+cuda_link_rewrite_info (bfd_byte *base, bfd_size_type size,
+			struct cuda_link_part *part, bool *changed)
+{
+  bfd_size_type off = 0;
+
+  while (off + 4 <= size)
+    {
+      unsigned int fmt = base[off];
+      unsigned int attr = base[off + 1];
+      unsigned int val = (unsigned int) base[off + 2]
+	| ((unsigned int) base[off + 3] << 8);
+      bfd_size_type payload = off + 4;
+      bfd_size_type plen = (fmt == 4 ? val : 0);
+
+      if (fmt == 4 && payload + plen > size)
+	break;
+
+      switch (attr)
+	{
+	case 10:  /* PARAM_CBANK: sym, u16 offset, u16 bytes.  */
+	case 17:  /* FRAME_SIZE: sym, u32 size.  */
+	case 18:  /* MIN_STACK_SIZE: sym, i32 size.  */
+	case 23:  /* KPARAM_INFO: sym, u16 ordinal, u16 offset, u32.  */
+	case 35:  /* MAX_STACK_SIZE: sym, i32 size.  */
+	case 47:  /* REGCOUNT: sym, u32 registers.  */
+	  if (fmt == 4 && plen >= 4)
+	    cuda_link_xlate32 (base + payload, part, changed);
+	  break;
+
+	case 15:  /* EXTERNS: array of symbol indices.  */
+	  if (fmt == 4 && plen % 4 == 0)
+	    {
+	      bfd_size_type i;
+	      for (i = 0; i < plen; i += 4)
+		cuda_link_xlate32 (base + payload + i, part, changed);
+	    }
+	  break;
+
+	default:
+	  break;
+	}
+
+      off = payload + ((fmt == 4) ? ((plen + 3) & ~(bfd_size_type) 3) : 0);
+    }
+}
+
+static void
+cuda_link_rewrite_callgraph (bfd_byte *base, bfd_size_type size,
+			     struct cuda_link_part *part, bool *changed)
+{
+  bfd_size_type off = 0;
+
+  while (off + 8 <= size)
+    {
+      unsigned int w0 = cuda_link_rd32 (base + off);
+      unsigned int w1 = cuda_link_rd32 (base + off + 4);
+
+      off += 8;
+      if (w0 != 0 || (w1 != 0xffffffffU && w1 != 0xfffffffeU
+		      && w1 != 0xfffffffdU))
+	continue;
+
+      /* A run of records introduced by the marker W1.  */
+      while (off + 8 <= size)
+	{
+	  unsigned int a = cuda_link_rd32 (base + off);
+	  unsigned int b = cuda_link_rd32 (base + off + 4);
+
+	  if (a == 0 && (b == 0xffffffffU || b == 0xfffffffeU
+			 || b == 0xfffffffdU))
+	    break;
+	  cuda_link_xlate32 (base + off, part, changed);
+	  if (w1 == 0xffffffffU)
+	    cuda_link_xlate32 (base + off + 4, part, changed);
+	  /* For the prototype markers the second word is a .strtab
+	     offset, not a symbol index.  */
+	  off += 8;
+	}
+    }
+}
+
+static void
+cuda_link_rewrite_prototypes (bfd_byte *base, bfd_size_type size,
+			      struct cuda_link_part *part, bool *changed)
+{
+  bfd_size_type off;
+
+  for (off = 0; off + 8 <= size; off += 8)
+    cuda_link_xlate32 (base + off, part, changed);
+}
+
+static void
+cuda_link_rewrite_resolvedrela (bfd_byte *base, bfd_size_type size,
+				struct cuda_link_part *part, bool *changed)
+{
+  bfd_size_type off;
+
+  /* { u64 offset, u32 type, u32 symbol, u64 addend }.  */
+  for (off = 0; off + 24 <= size; off += 24)
+    cuda_link_xlate32 (base + off + 12, part, changed);
+}
+
+static void
+cuda_link_rewrite_section (bfd *abfd, asection *sec, Elf_Internal_Shdr *hdr)
+{
+  unsigned int i;
+  unsigned int nparts = 0;
+  bfd_size_type total = 0;
+  bfd_size_type size = hdr->sh_size;
+  bfd_byte *buf;
+  bool changed = false;
+
+  if (! cuda_link_active || sec == NULL || size == 0
+      || (hdr->sh_type != SHT_CUDA_INFO
+	  && hdr->sh_type != SHT_CUDA_CALLGRAPH
+	  && hdr->sh_type != SHT_CUDA_PROTOTYPE
+	  && hdr->sh_type != SHT_CUDA_RESOLVED_RELA))
+    return;
+
+  for (i = 0; i < cuda_link_nparts; i++)
+    {
+      struct cuda_link_part *part = &cuda_link_parts[i];
+
+      if (part->osec != sec)
+	continue;
+      if (part->data == NULL || part->off + part->size > size)
+	return;
+      nparts++;
+      total += part->size;
+    }
+  if (nparts == 0 || total != size
+      || ! cuda_link_build_out_map (abfd))
+    return;
+
+  buf = bfd_malloc (size);
+  if (buf == NULL)
+    return;
+  memset (buf, 0, size);
+  for (i = 0; i < cuda_link_nparts; i++)
+    {
+      struct cuda_link_part *part = &cuda_link_parts[i];
+
+      if (part->osec == sec)
+	memcpy (buf + part->off, part->data, part->size);
+    }
+
+  for (i = 0; i < cuda_link_nparts; i++)
+    {
+      struct cuda_link_part *part = &cuda_link_parts[i];
+      bfd_byte *base;
+
+      if (part->osec != sec)
+	continue;
+      base = buf + part->off;
+
+      switch (hdr->sh_type)
+	{
+	case SHT_CUDA_INFO:
+	  cuda_link_rewrite_info (base, part->size, part, &changed);
+	  break;
+	case SHT_CUDA_CALLGRAPH:
+	  cuda_link_rewrite_callgraph (base, part->size, part, &changed);
+	  break;
+	case SHT_CUDA_PROTOTYPE:
+	  cuda_link_rewrite_prototypes (base, part->size, part, &changed);
+	  break;
+	case SHT_CUDA_RESOLVED_RELA:
+	  cuda_link_rewrite_resolvedrela (base, part->size, part, &changed);
+	  break;
+	default:
+	  break;
+	}
+    }
+
+  if (! changed)
+    {
+      free (buf);
+      return;
+    }
+
+  if (hdr->contents != NULL)
+    memcpy (hdr->contents, buf, size);
+  else if (bfd_seek (abfd, hdr->sh_offset, SEEK_SET) != 0
+	   || bfd_write (buf, size, abfd) != size)
+    _bfd_error_handler
+      /* xgettext:c-format */
+      (_("%pB: warning: cannot rewrite symbol indices in %s"),
+       abfd, bfd_section_name (sec));
+  free (buf);
+}
+
+static void
+cuda_link_reset (void)
+{
+  unsigned int i;
+
+  for (i = 0; i < cuda_link_nparts; i++)
+    {
+      long j;
+
+      for (j = 0; j < cuda_link_parts[i].nnames; j++)
+	free (cuda_link_parts[i].names[j]);
+      free (cuda_link_parts[i].names);
+      free (cuda_link_parts[i].data);
+    }
+  free (cuda_link_parts);
+  cuda_link_parts = NULL;
+  cuda_link_nparts = cuda_link_parts_alloc = 0;
+  for (i = 0; i < cuda_link_noutsyms; i++)
+    free ((void *) cuda_link_outsyms[i].name);
+  free (cuda_link_outsyms);
+  cuda_link_outsyms = NULL;
+  cuda_link_noutsyms = cuda_link_outsyms_alloc = 0;
+  free (cuda_link_symtab_alloc);
+  cuda_link_symtab_alloc = NULL;
+  free (cuda_link_strtab_alloc);
+  cuda_link_strtab_alloc = NULL;
+  cuda_link_active = false;
+}
+
 static bool
 elfNN_cuda_section_processing (bfd *abfd, Elf_Internal_Shdr *hdr)
 {
@@ -995,10 +1626,7 @@ elfNN_cuda_section_processing (bfd *abfd, Elf_Internal_Shdr *hdr)
     }
 
   sec = hdr->bfd_section;
-  if (sec != NULL && bfd_section_userdata (sec) != NULL
-      && ((struct cuda_section_info *) bfd_section_userdata (sec))->magic
-	 == CUDA_SECTION_INFO_MAGIC
-      && &elf_section_data (sec)->this_hdr == hdr)
+  if (sec != NULL && &elf_section_data (sec)->this_hdr == hdr)
     cuda_fix_section_links (abfd, sec, hdr);
   return true;
 }
@@ -1331,7 +1959,39 @@ elfNN_cuda_final_write_processing (bfd *abfd)
      low bits still name the input symbol index and must be rewritten to
      the output index.  */
   if (bfd_get_outsymbols (abfd) == NULL)
-    elfNN_cuda_fix_link_entry_indices (abfd);
+    {
+      asection *sec;
+
+      /* Rewrite the symbol indices stored in the metadata sections.
+	 They can only be resolved now: the output symbol table is
+	 complete, while the section contents were written earlier.  */
+      for (sec = abfd->sections; sec != NULL; sec = sec->next)
+	cuda_link_rewrite_section (abfd, sec,
+				   &elf_section_data (sec)->this_hdr);
+      elfNN_cuda_fix_link_entry_indices (abfd);
+      for (sec = abfd->sections; sec != NULL; sec = sec->next)
+	{
+	  unsigned int j;
+
+	  for (j = 0; j < cuda_link_nparts; j++)
+	    if (cuda_link_parts[j].is_text
+		&& cuda_link_parts[j].osec == sec)
+	      {
+		Elf_Internal_Shdr *thdr = &elf_section_data (sec)->this_hdr;
+		struct cuda_link_part *part = &cuda_link_parts[j];
+		unsigned int in_index = part->text_sh_info & 0x00ffffffu;
+		unsigned int out_index;
+
+		out_index = cuda_link_out_index
+		  (cuda_link_part_sym_name (part, in_index));
+		thdr->sh_info
+		  = ((part->text_sh_info & 0xff000000u)
+		     | ((out_index != 0 ? out_index
+			 : (thdr->sh_info & 0x00ffffffu))));
+		break;
+	      }
+	}
+    }
 
   if (oi == NULL || oi->magic != CUDA_OUTPUT_INFO_MAGIC)
     {
@@ -1368,6 +2028,7 @@ elfNN_cuda_final_write_processing (bfd *abfd)
       if (! cuda_preserve_strtab (abfd, oi))
 	return false;
     }
+  cuda_link_reset ();
   return true;
 }
 
@@ -1394,6 +2055,9 @@ elfNN_cuda_final_write_processing (bfd *abfd)
 #define elf_backend_object_p	elfNN_cuda_object_p
 #define elf_backend_allow_non_load_phdr elfNN_cuda_allow_non_load_phdr
 #define elf_backend_relocate_section	elfNN_cuda_relocate_section
+#define elf_backend_write_section	elfNN_cuda_write_section
+#define elf_backend_link_output_symbol_hook \
+  elfNN_cuda_link_output_symbol_hook
 #define elf_backend_merge_symbol_attribute elfNN_cuda_merge_symbol_attribute
 
 /* A cubin may contain both SHT_REL and SHT_RELA sections, even in the
