@@ -27,8 +27,10 @@
 #include "sysdep.h"
 #include "disassemble.h"
 #include "opintl.h"
+#include "safe-ctype.h"
 
 #include "cuda-sass.h"
+#include "cuda-sass-gm10x.h"
 
 static unsigned long long
 cuda_rd64 (const bfd_byte *p)
@@ -308,6 +310,287 @@ cuda_print_operand (disassemble_info *info,
 			   cuda_field_value (op, lw, hw));
 }
 
+/* Maxwell and Pascal (sm_50..sm_62) instructions are 8 bytes, laid out in
+   32-byte groups: one control word followed by three instructions.  The
+   control word is not an instruction; it is printed as data so that the
+   address of every following instruction stays correct.  */
+
+static unsigned int
+cuda_gm10x_sm_flags (unsigned int mach)
+{
+  if (mach <= 51)
+    return 1;			/* GM10x, sm_50/sm_51.  */
+  if (mach <= 53)
+    return 2;			/* GM20x, sm_52/sm_53.  */
+  if (mach >= 60 && mach <= 62)
+    return 4;			/* Pascal, sm_60..sm_62.  */
+  return 0;
+}
+
+static const struct cuda_sass_gm10x_insn *
+cuda_gm10x_find (unsigned long long word, unsigned int mach)
+{
+  unsigned int flags = cuda_gm10x_sm_flags (mach);
+  unsigned int i;
+
+  for (i = 0; i < cuda_sass_gm10x_table.count; i++)
+    {
+      const struct cuda_sass_gm10x_insn *insn =
+	&cuda_sass_gm10x_table.insns[i];
+
+      if ((insn->flags & flags) != 0
+	  && (word & insn->mask) == insn->value)
+	return insn;
+    }
+  return NULL;
+}
+
+static unsigned long long
+cuda_gm10x_field (const struct cuda_sass_gm10x_operand *op,
+		  unsigned long long word)
+{
+  unsigned long long mask;
+
+  if (op->width == 0)
+    return 0;
+  mask = (op->width >= 64
+	  ? ~(unsigned long long) 0
+	  : (((unsigned long long) 1 << op->width) - 1));
+  return (word >> op->lo) & mask;
+}
+
+static long long
+cuda_gm10x_signed (unsigned int width, unsigned long long value)
+{
+  if (width == 0 || width >= 64)
+    return (long long) value;
+  if ((value & ((unsigned long long) 1 << (width - 1))) != 0)
+    return (long long) (value | (~(unsigned long long) 0 << width));
+  return (long long) value;
+}
+
+static bool
+cuda_gm10x_has_kind (const struct cuda_sass_gm10x_insn *insn,
+		     unsigned int kind)
+{
+  unsigned int i;
+
+  for (i = 0; i < insn->nops; i++)
+    if (cuda_sass_gm10x_table.ops[insn->first_op + i].kind == kind)
+      return true;
+  return false;
+}
+
+static void
+cuda_print_gm10x_operand (disassemble_info *info,
+			  const struct cuda_sass_gm10x_insn *insn,
+			  const struct cuda_sass_gm10x_operand *op,
+			  bfd_vma pc, unsigned long long word,
+			  bool s2r)
+{
+  switch (op->kind)
+    {
+    case CUDA_SASS_GM10X_GPR:
+      {
+	unsigned int v = cuda_gm10x_field (op, word);
+
+	if (v == 255)
+	  (*info->fprintf_func) (info->stream, "RZ");
+	else
+	  (*info->fprintf_func) (info->stream, "R%u", v);
+      }
+      break;
+
+    case CUDA_SASS_GM10X_PRED:
+      (*info->fprintf_func) (info->stream, "P%u",
+			     (unsigned int) cuda_gm10x_field (op, word));
+      break;
+
+    case CUDA_SASS_GM10X_SPECIAL:
+      {
+	unsigned int v = cuda_gm10x_field (op, word);
+	const char *name = (s2r ? cuda_sr_name (v) : NULL);
+
+	if (v == 255)
+	  (*info->fprintf_func) (info->stream, "RZ");
+	else if (name != NULL)
+	  (*info->fprintf_func) (info->stream, "%s", name);
+	else
+	  (*info->fprintf_func) (info->stream, "SR%u", v);
+      }
+      break;
+
+    case CUDA_SASS_GM10X_IMM:
+      {
+	unsigned long long v = cuda_gm10x_field (op, word);
+
+	if (op->is_signed)
+	  {
+	    long long sv = cuda_gm10x_signed (op->width, v);
+
+	    if (sv < 0)
+	      (*info->fprintf_func) (info->stream, "-0x%llx",
+				     (unsigned long long) -sv);
+	    else
+	      (*info->fprintf_func) (info->stream, "0x%llx",
+				     (unsigned long long) sv);
+	  }
+	else
+	  (*info->fprintf_func) (info->stream, "0x%llx", v);
+      }
+      break;
+
+    case CUDA_SASS_GM10X_BRANCH:
+      {
+	unsigned long long v = cuda_gm10x_field (op, word);
+	long long off = cuda_gm10x_signed (op->width, v);
+
+	/* The displacement is relative to the word after this instruction;
+	   both are 8 bytes on these architectures.  */
+	(*info->fprintf_func) (info->stream, "0x%llx",
+			       (unsigned long long) (pc + 8 + off));
+      }
+      break;
+
+    case CUDA_SASS_GM10X_MEM:
+      {
+	unsigned int base = 255;
+	unsigned long long v = cuda_gm10x_field (op, word);
+
+	if (op->base_width)
+	  {
+	    unsigned long long bmask =
+	      (op->base_width >= 64
+	       ? ~(unsigned long long) 0
+	       : (((unsigned long long) 1 << op->base_width) - 1));
+
+	    base = (unsigned int) ((word >> op->base_lo) & bmask);
+	  }
+
+	if (base == 255)
+	  {
+	    /* No base register: the address is the raw offset.  */
+	    (*info->fprintf_func) (info->stream, "[0x%x]",
+				   (unsigned int) v);
+	  }
+	else
+	  {
+	    long long off = cuda_gm10x_signed (op->width, v);
+
+	    (*info->fprintf_func) (info->stream, "[R%u", base);
+	    if (off > 0)
+	      (*info->fprintf_func) (info->stream, "+0x%llx",
+				     (unsigned long long) off);
+	    else if (off < 0)
+	      (*info->fprintf_func) (info->stream, "-0x%llx",
+				     (unsigned long long) -off);
+	    (*info->fprintf_func) (info->stream, "]");
+	  }
+      }
+      break;
+
+    default:
+      break;
+    }
+}
+
+static int
+cuda_print_insn_gm10x (bfd_vma pc, disassemble_info *info)
+{
+  bfd_byte buf[8];
+  unsigned long long word;
+  const struct cuda_sass_gm10x_insn *insn;
+  const char *name;
+  bool s2r;
+  unsigned int i;
+  int status;
+  int printed = 0;
+
+  status = (*info->read_memory_func) (pc, buf, 8, info);
+  if (status != 0)
+    {
+      (*info->memory_error_func) (status, pc, info);
+      return -1;
+    }
+  word = cuda_rd64 (buf);
+
+  /* First word of a 32-byte group: scheduling/control data, not code.  */
+  if ((pc & 0x1f) == 0)
+    {
+      (*info->fprintf_func) (info->stream, ".word 0x%08llx, 0x%08llx",
+			     word & 0xffffffffULL, word >> 32);
+      return 8;
+    }
+
+  insn = cuda_gm10x_find (word, info->mach);
+  if (insn == NULL)
+    {
+      (*info->fprintf_func) (info->stream, ".word 0x%08llx, 0x%08llx",
+			     word & 0xffffffffULL, word >> 32);
+      return 8;
+    }
+
+  /* Guard: four bits at 16, 7 means "always".  */
+  for (i = 0; i < insn->nops; i++)
+    {
+      const struct cuda_sass_gm10x_operand *op =
+	&cuda_sass_gm10x_table.ops[insn->first_op + i];
+
+      if (op->kind == CUDA_SASS_GM10X_GUARD && op->width > 0)
+	{
+	  unsigned int v = (unsigned int) cuda_gm10x_field (op, word);
+
+	  if (v != 7)
+	    (*info->fprintf_func) (info->stream, "@P%u ", v);
+	}
+    }
+
+  name = cuda_sass_gm10x_table.names[insn->mnemonic];
+  s2r = (strcmp (name, "mov") == 0
+	 && cuda_gm10x_has_kind (insn, CUDA_SASS_GM10X_SPECIAL));
+
+  /* A few canonical names that the encoding table spells differently.
+     The suffixes dropped here are scheduler hints that NVIDIA's output
+     does not print; they are only meaningful for the given base names.  */
+  if (s2r)
+    (*info->fprintf_func) (info->stream, "S2R");
+  else if (strcmp (name, "st") == 0
+	   && cuda_gm10x_has_kind (insn, CUDA_SASS_GM10X_MEM))
+    (*info->fprintf_func) (info->stream, "STL");
+  else if (strcmp (name, "bpt") == 0)
+    (*info->fprintf_func) (info->stream, "BPT.TRAP");
+  else
+    {
+      unsigned int len = (unsigned int) strlen (name);
+
+      if ((strncmp (name, "jmp.", 4) == 0
+	   || strncmp (name, "bra.", 4) == 0
+	   || strncmp (name, "nop.", 4) == 0)
+	  && strchr (name, '.') != NULL)
+	len = (unsigned int) (strchr (name, '.') - name);
+      for (i = 0; i < len; i++)
+	(*info->fprintf_func) (info->stream, "%c", TOUPPER (name[i]));
+    }
+
+  /* NVIDIA prints NOP without the encoded immediate.  */
+  if (strncmp (name, "nop", 3) == 0)
+    return 8;
+
+  for (i = 0; i < insn->nops; i++)
+    {
+      const struct cuda_sass_gm10x_operand *op =
+	&cuda_sass_gm10x_table.ops[insn->first_op + i];
+
+      if (op->kind == CUDA_SASS_GM10X_GUARD)
+	continue;
+      (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
+      cuda_print_gm10x_operand (info, insn, op, pc, word, s2r);
+      printed = 1;
+    }
+
+  return 8;
+}
+
 int
 print_insn_cuda (bfd_vma pc, disassemble_info *info)
 {
@@ -322,6 +605,9 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   int status;
   int printed = 0;
   int width;
+
+  if (info->mach >= 50 && info->mach <= 62)
+    return cuda_print_insn_gm10x (pc, info);
 
   table = cuda_table_for_mach (info->mach);
   width = (info->mach >= 70 ? 16 : 8);
@@ -429,7 +715,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  if (op->kind == CUDA_SASS_OP_GPR)
 	    {
 	      (*info->fprintf_func) (info->stream, " R%u",
-				     cuda_field_value (op, lw, hw));
+				     (unsigned int) cuda_field_value (op, lw, hw));
 	      break;
 	    }
 	}
@@ -449,7 +735,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  if (op->kind == CUDA_SASS_OP_GPR)
 	    {
 	      (*info->fprintf_func) (info->stream, ", R%u",
-				     cuda_field_value (op, lw, hw));
+				     (unsigned int) cuda_field_value (op, lw, hw));
 	      break;
 	    }
 	}
@@ -469,7 +755,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  if (op->kind == CUDA_SASS_OP_GPR && !printed)
 	    {
 	      (*info->fprintf_func) (info->stream, " R%u",
-				     cuda_field_value (op, lw, hw));
+				     (unsigned int) cuda_field_value (op, lw, hw));
 	      printed = 1;
 	    }
 	  else if (op->kind == CUDA_SASS_OP_IMM)
