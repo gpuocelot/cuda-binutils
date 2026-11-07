@@ -90,7 +90,6 @@ static int actions;
 static const char *arch_filter;
 static const char *output_dir = ".";
 static const char *target_option;
-static bool legacy_fatbin;
 static bool had_error;
 
 /* File name stem of ORIGIN: its base name without the extension.  */
@@ -523,6 +522,645 @@ process_blob_at (bfd *abfd, asection *sec, bfd_size_type off,
   free (contents);
 }
 
+/* Old-style CUDA fat containers (__cudaFatCudaBinary).
+
+   The container is ordinary host data: every field is a pointer that is
+   an absolute VMA in a linked file, a link-time VMA in a PIE, or zero
+   plus a relocation in a relocatable object.  A cubin payload carries no
+   length; it is derived from the embedded ELF headers.  See
+   nvbinutils/docs/spec-legacy-fatbin.md.  */
+
+#define LEGACY_MAGIC		0x1EE55A01U
+#define LEGACY_MAX_ENTRIES	4096
+#define LEGACY_MAX_STRING	(1024 * 1024)
+#define LEGACY_MAX_IMAGE	(64 * 1024 * 1024)
+#define LEGACY_MAX_DEPTH	8
+
+struct legacy_seen
+{
+  asection *sec;
+  bfd_size_type off;
+};
+
+static struct legacy_seen legacy_seen[512];
+static unsigned int num_legacy_seen;
+
+static asymbol **legacy_syms;
+static long legacy_symcount;
+static bool legacy_syms_loaded;
+
+static void
+legacy_reset (void)
+{
+  if (legacy_syms != NULL)
+    free (legacy_syms);
+  legacy_syms = NULL;
+  legacy_symcount = 0;
+  legacy_syms_loaded = false;
+  num_legacy_seen = 0;
+}
+
+static void
+legacy_load_syms (bfd *abfd)
+{
+  long bound;
+
+  if (legacy_syms_loaded)
+    return;
+  legacy_syms_loaded = true;
+
+  bound = bfd_get_symtab_upper_bound (abfd);
+  if (bound <= 0)
+    return;
+
+  legacy_syms = xmalloc (bound);
+  legacy_symcount = bfd_canonicalize_symtab (abfd, legacy_syms);
+  if (legacy_symcount < 0)
+    {
+      free (legacy_syms);
+      legacy_syms = NULL;
+      legacy_symcount = 0;
+    }
+}
+
+/* Find a relocation at OFFSET in SEC, if the object has one.  */
+
+static bool
+legacy_reloc_at (bfd *abfd, asection *sec, bfd_size_type offset,
+		 asymbol **sym_out, bfd_vma *addend_out)
+{
+  bfd_size_type upper;
+  arelent **relpp;
+  long n, i;
+
+  legacy_load_syms (abfd);
+  if (legacy_syms == NULL)
+    return false;
+
+  upper = bfd_get_reloc_upper_bound (abfd, sec);
+  if (upper <= 0)
+    return false;
+
+  relpp = xmalloc (upper);
+  n = bfd_canonicalize_reloc (abfd, sec, relpp, legacy_syms);
+  for (i = 0; i < n; i++)
+    if (relpp[i]->address == offset)
+      {
+	*sym_out = *relpp[i]->sym_ptr_ptr;
+	*addend_out = relpp[i]->addend;
+	free (relpp);
+	return true;
+      }
+
+  free (relpp);
+  return false;
+}
+
+/* Resolve the pointer stored at OFFSET in SEC to a section with file
+   contents and a section-relative offset.  */
+
+static bool
+legacy_resolve (bfd *abfd, asection *sec, bfd_size_type offset,
+		asection **tsec_out, bfd_size_type *toff_out)
+{
+  asymbol *sym;
+  bfd_vma addend;
+
+  if (legacy_reloc_at (abfd, sec, offset, &sym, &addend))
+    {
+      long long value;
+      asection *s;
+
+      s = sym->section;
+      value = (long long) sym->value + (long long) addend;
+      if (s == NULL || (s->flags & SEC_HAS_CONTENTS) == 0
+	  || value < 0
+	  || (bfd_size_type) value >= bfd_section_size (s))
+	return false;
+      *tsec_out = s;
+      *toff_out = (bfd_size_type) value;
+      return true;
+    }
+
+  {
+    bfd_byte b[8];
+    int ptr_size = bfd_get_arch_size (abfd) / 8;
+    bfd_vma value;
+    asection *s;
+
+    if (offset + ptr_size > bfd_section_size (sec))
+      return false;
+    if (!bfd_get_section_contents (abfd, sec, b, offset, ptr_size))
+      return false;
+    value = (ptr_size == 8 ? get64 (b) : get32 (b));
+    if (value == 0)
+      /* Relocated by the dynamic loader; there is no static target.  */
+      return false;
+
+    for (s = abfd->sections; s != NULL; s = s->next)
+      if ((s->flags & SEC_HAS_CONTENTS) != 0
+	  && value >= bfd_section_vma (s)
+	  && value - bfd_section_vma (s) < bfd_section_size (s))
+	{
+	  *tsec_out = s;
+	  *toff_out = value - bfd_section_vma (s);
+	  return true;
+	}
+  }
+  return false;
+}
+
+/* True if the pointer field at OFFSET in SEC is a NULL terminator (and
+   not a relocated zero).  */
+
+static bool
+legacy_field_is_null (bfd *abfd, asection *sec, bfd_size_type offset)
+{
+  asymbol *sym;
+  bfd_vma addend;
+  bfd_byte b[8];
+  int ptr_size = bfd_get_arch_size (abfd) / 8;
+
+  if (legacy_reloc_at (abfd, sec, offset, &sym, &addend))
+    return false;
+  if (offset + ptr_size > bfd_section_size (sec)
+      || !bfd_get_section_contents (abfd, sec, b, offset, ptr_size))
+    return true;
+  return (ptr_size == 8 ? get64 (b) : get32 (b)) == 0;
+}
+
+/* Read a NUL-terminated string addressed by the pointer at OFFSET.  */
+
+static char *
+legacy_string (bfd *abfd, asection *sec, bfd_size_type offset)
+{
+  asection *tsec;
+  bfd_size_type toff, avail, i;
+  bfd_byte *buf;
+  char *result;
+
+  if (!legacy_resolve (abfd, sec, offset, &tsec, &toff))
+    return NULL;
+
+  avail = bfd_section_size (tsec) - toff;
+  if (avail > LEGACY_MAX_STRING)
+    avail = LEGACY_MAX_STRING;
+  if (avail == 0)
+    return NULL;
+
+  buf = xmalloc (avail);
+  if (!bfd_get_section_contents (abfd, tsec, buf, toff, avail))
+    {
+      free (buf);
+      return NULL;
+    }
+
+  for (i = 0; i < avail; i++)
+    if (buf[i] == 0)
+      break;
+  if (i == avail)
+    {
+      free (buf);
+      return NULL;
+    }
+
+  result = xmalloc (i + 1);
+  memcpy (result, buf, i);
+  result[i] = 0;
+  free (buf);
+  return result;
+}
+
+/* Size of an in-memory ELF image derived from its headers, or 0.  */
+
+static bfd_size_type
+legacy_elf_size (const bfd_byte *d, bfd_size_type n)
+{
+  bool is64;
+  bfd_size_type end, phoff, shoff;
+  unsigned int ehsize, phentsize, phnum, shentsize, shnum, i;
+
+  if (n < 52 || memcmp (d, "\177ELF", 4) != 0)
+    return 0;
+  if (d[4] != ELFCLASS32 && d[4] != ELFCLASS64)
+    return 0;
+
+  is64 = d[4] == ELFCLASS64;
+  if (is64)
+    {
+      if (n < 64)
+	return 0;
+      phoff = get64 (d + 32);
+      shoff = get64 (d + 40);
+      ehsize = get16 (d + 52);
+      phentsize = get16 (d + 54);
+      phnum = get16 (d + 56);
+      shentsize = get16 (d + 58);
+      shnum = get16 (d + 60);
+    }
+  else
+    {
+      phoff = get32 (d + 28);
+      shoff = get32 (d + 32);
+      ehsize = get16 (d + 40);
+      phentsize = get16 (d + 42);
+      phnum = get16 (d + 44);
+      shentsize = get16 (d + 46);
+      shnum = get16 (d + 48);
+    }
+
+  end = ehsize;
+
+  if (phnum != 0 && phentsize >= (is64 ? 56U : 32U))
+    {
+      end = phoff + (bfd_size_type) phentsize * phnum > end
+	? phoff + (bfd_size_type) phentsize * phnum : end;
+      for (i = 0; i < phnum && i < LEGACY_MAX_ENTRIES; i++)
+	{
+	  bfd_size_type o = phoff + (bfd_size_type) i * phentsize;
+	  bfd_size_type p_offset, p_filesz;
+
+	  if (o + (is64 ? 56 : 32) > n)
+	    return 0;
+	  if (is64)
+	    {
+	      p_offset = get64 (d + o + 8);
+	      p_filesz = get64 (d + o + 32);
+	    }
+	  else
+	    {
+	      p_offset = get32 (d + o + 4);
+	      p_filesz = get32 (d + o + 16);
+	    }
+	  if (p_offset + p_filesz > end)
+	    end = p_offset + p_filesz;
+	}
+    }
+
+  if (shnum != 0 && shentsize >= (is64 ? 64U : 40U))
+    {
+      end = shoff + (bfd_size_type) shentsize * shnum > end
+	? shoff + (bfd_size_type) shentsize * shnum : end;
+      for (i = 0; i < shnum && i < LEGACY_MAX_ENTRIES; i++)
+	{
+	  bfd_size_type o = shoff + (bfd_size_type) i * shentsize;
+	  unsigned int sh_type;
+	  bfd_size_type sh_offset, sh_size;
+
+	  if (o + (is64 ? 64 : 40) > n)
+	    return 0;
+	  sh_type = get32 (d + o + 4);
+	  if (is64)
+	    {
+	      sh_offset = get64 (d + o + 24);
+	      sh_size = get64 (d + o + 32);
+	    }
+	  else
+	    {
+	      sh_offset = get32 (d + o + 16);
+	      sh_size = get32 (d + o + 20);
+	    }
+	  if (sh_type != SHT_NOBITS && sh_offset + sh_size > end)
+	    end = sh_offset + sh_size;
+	}
+    }
+
+  if (end == 0 || end > n)
+    return 0;
+  return end;
+}
+
+/* SM number from a profile name such as "sm_20" or "compute_13".  */
+
+static unsigned int
+legacy_profile_sm (const char *profile)
+{
+  const char *p = profile;
+  unsigned int value = 0;
+  bool seen = false;
+
+  if (p == NULL)
+    return 0;
+  while (*p != 0)
+    {
+      if (*p >= '0' && *p <= '9')
+	{
+	  seen = true;
+	  value = value * 10 + (*p - '0');
+	  if (value > 1000)
+	    return 0;
+	}
+      else if (seen)
+	break;
+      p++;
+    }
+  return seen ? value : 0;
+}
+
+/* Add a cubin addressed by the pointer at OFFSET in SEC.  */
+
+static void
+legacy_add_cubin (bfd *abfd, asection *sec, bfd_size_type offset,
+		  const char *profile, const char *origin,
+		  const char *root, const char *stem)
+{
+  asection *tsec;
+  bfd_size_type toff, avail, size;
+  bfd_byte *buf;
+  struct nv_image tmp;
+
+  if (!legacy_resolve (abfd, sec, offset, &tsec, &toff))
+    {
+      non_fatal (_("%s: legacy cubin pointer does not resolve"), origin);
+      return;
+    }
+
+  avail = bfd_section_size (tsec) - toff;
+  if (avail > LEGACY_MAX_IMAGE)
+    avail = LEGACY_MAX_IMAGE;
+  if (avail < 64)
+    return;
+
+  buf = xmalloc (avail);
+  if (!bfd_get_section_contents (abfd, tsec, buf, toff, avail))
+    {
+      free (buf);
+      return;
+    }
+
+  if (get16 (buf + 18) != EM_CUDA)
+    {
+      non_fatal (_("%s: legacy cubin is not a CUDA ELF object"), origin);
+      free (buf);
+      return;
+    }
+
+  size = legacy_elf_size (buf, avail);
+  if (size == 0)
+    {
+      non_fatal (_("%s: legacy cubin has no usable ELF headers"), origin);
+      free (buf);
+      return;
+    }
+
+  memset (&tmp, 0, sizeof (tmp));
+  tmp.data = buf;
+  tmp.size = size;
+  if (!parse_cubin_header (&tmp))
+    {
+      free (buf);
+      return;
+    }
+
+  add_image (NV_IMAGE_CUBIN, origin,
+	     profile != NULL ? profile : "legacy cubin",
+	     tmp.sm != 0 ? tmp.sm : legacy_profile_sm (profile),
+	     tmp.bits, tmp.elf_class, tmp.code_version, tmp.flags,
+	     buf, size, root, stem, false);
+  free (buf);
+}
+
+/* Add a PTX image addressed by the pointer at OFFSET in SEC.  */
+
+static void
+legacy_add_ptx (bfd *abfd, asection *sec, bfd_size_type offset,
+		const char *profile, const char *origin,
+		const char *root, const char *stem)
+{
+  char *text = legacy_string (abfd, sec, offset);
+
+  if (text == NULL)
+    {
+      non_fatal (_("%s: legacy PTX pointer does not resolve"), origin);
+      return;
+    }
+
+  add_image (NV_IMAGE_PTX, origin,
+	     profile != NULL ? profile : "legacy ptx",
+	     legacy_profile_sm (profile), 0, 0, 0, 0,
+	     (const bfd_byte *) text, strlen (text), root, stem, false);
+  free (text);
+}
+
+/* Walk an array of {name, payload} pairs terminated by a NULL payload.  */
+
+static void
+legacy_walk_array (bfd *abfd, asection *sec, bfd_size_type field_off,
+		   bool is_ptx, const char *origin,
+		   const char *root, const char *stem)
+{
+  int ptr_size = bfd_get_arch_size (abfd) / 8;
+  asection *asec;
+  bfd_size_type aoff;
+  unsigned int i;
+
+  if (!legacy_resolve (abfd, sec, field_off, &asec, &aoff))
+    return;
+
+  for (i = 0; i < LEGACY_MAX_ENTRIES; i++)
+    {
+      bfd_size_type entry = aoff + (bfd_size_type) i * 2 * ptr_size;
+      char *profile;
+
+      if (entry + 2 * ptr_size > bfd_section_size (asec))
+	break;
+      if (legacy_field_is_null (abfd, asec, entry + ptr_size))
+	break;
+
+      profile = legacy_string (abfd, asec, entry);
+      if (is_ptx)
+	legacy_add_ptx (abfd, asec, entry + ptr_size, profile, origin,
+			root, stem);
+      else
+	legacy_add_cubin (abfd, asec, entry + ptr_size, profile, origin,
+			  root, stem);
+      free (profile);
+    }
+}
+
+/* Report the debug file names of a v1-v3 container.  */
+
+static void
+legacy_report_debug_array (bfd *abfd, asection *sec, bfd_size_type field_off,
+			   const char *origin)
+{
+  int ptr_size = bfd_get_arch_size (abfd) / 8;
+  asection *asec;
+  bfd_size_type aoff;
+  unsigned int i;
+
+  if (!legacy_resolve (abfd, sec, field_off, &asec, &aoff))
+    return;
+
+  for (i = 0; i < LEGACY_MAX_ENTRIES; i++)
+    {
+      bfd_size_type entry = aoff + (bfd_size_type) i * 2 * ptr_size;
+      char *name;
+
+      if (entry + 2 * ptr_size > bfd_section_size (asec))
+	break;
+      if (legacy_field_is_null (abfd, asec, entry + ptr_size))
+	break;
+
+      name = legacy_string (abfd, asec, entry + ptr_size);
+      if (name != NULL)
+	{
+	  printf (_("%s: legacy debug information: %s\n"), origin, name);
+	  free (name);
+	}
+    }
+}
+
+/* Walk a v4 linked list of {profile, payload, next, u32 size}.  */
+
+static void
+legacy_walk_v4_list (bfd *abfd, asection *sec, bfd_size_type list_off,
+		     bool is_elf, const char *origin,
+		     const char *root, const char *stem)
+{
+  int ptr_size = bfd_get_arch_size (abfd) / 8;
+  asection *node_sec;
+  bfd_size_type node_off;
+  unsigned int i;
+
+  if (!legacy_resolve (abfd, sec, list_off, &node_sec, &node_off))
+    return;
+
+  for (i = 0; i < LEGACY_MAX_ENTRIES; i++)
+    {
+      bfd_size_type field = node_off + 2 * ptr_size;
+      char *profile;
+      asection *next_sec;
+      bfd_size_type next_off;
+
+      if (node_off + 3 * ptr_size + 4 > bfd_section_size (node_sec))
+	break;
+
+      profile = legacy_string (abfd, node_sec, node_off);
+      if (is_elf)
+	{
+	  bfd_byte b[4];
+	  bfd_size_type size;
+	  asection *esec;
+	  bfd_size_type eoff;
+	  bfd_byte *buf;
+	  struct nv_image tmp;
+
+	  if (!bfd_get_section_contents (abfd, node_sec, b, node_off + 3 * ptr_size, 4))
+	    break;
+	  size = get32 (b);
+	  if (size > LEGACY_MAX_IMAGE)
+	    size = 0;
+	  if (size != 0
+	      && legacy_resolve (abfd, node_sec, node_off + ptr_size,
+				 &esec, &eoff)
+	      && eoff + size <= bfd_section_size (esec))
+	    {
+	      buf = xmalloc (size);
+	      if (bfd_get_section_contents (abfd, esec, buf, eoff, size)
+		  && size >= 64
+		  && get16 (buf + 18) == EM_CUDA)
+		{
+		  memset (&tmp, 0, sizeof (tmp));
+		  tmp.data = buf;
+		  tmp.size = size;
+		  if (parse_cubin_header (&tmp))
+		    add_image (NV_IMAGE_CUBIN, origin,
+			       profile != NULL ? profile : "legacy elf",
+			       tmp.sm, tmp.bits, tmp.elf_class,
+			       tmp.code_version, tmp.flags, buf, size,
+			       root, stem, false);
+		}
+	      free (buf);
+	    }
+	}
+      else
+	{
+	  char *name = legacy_string (abfd, node_sec, node_off + ptr_size);
+
+	  if (name != NULL)
+	    {
+	      printf (_("%s: legacy debug information: %s\n"), origin, name);
+	      free (name);
+	    }
+	}
+      free (profile);
+
+      if (legacy_field_is_null (abfd, node_sec, field))
+	break;
+      if (!legacy_resolve (abfd, node_sec, field, &next_sec, &next_off))
+	break;
+      node_sec = next_sec;
+      node_off = next_off;
+    }
+}
+
+/* Process a __cudaFatCudaBinary at OFFSET in SEC.  */
+
+static void
+process_legacy_at (bfd *abfd, asection *sec, bfd_size_type off,
+		   const char *origin, const char *root, const char *stem,
+		   unsigned int depth)
+{
+  int ptr_size = bfd_get_arch_size (abfd) / 8;
+  bfd_size_type size = bfd_section_size (sec);
+  bfd_byte b[8];
+  unsigned long long version;
+  bfd_size_type need;
+  unsigned int i;
+
+  if (depth > LEGACY_MAX_DEPTH)
+    return;
+
+  for (i = 0; i < num_legacy_seen; i++)
+    if (legacy_seen[i].sec == sec && legacy_seen[i].off == off)
+      return;
+  if (num_legacy_seen < sizeof (legacy_seen) / sizeof (legacy_seen[0]))
+    {
+      legacy_seen[num_legacy_seen].sec = sec;
+      legacy_seen[num_legacy_seen].off = off;
+      num_legacy_seen++;
+    }
+
+  if (off + 2 * ptr_size > size
+      || !bfd_get_section_contents (abfd, sec, b, off + ptr_size, ptr_size))
+    return;
+  version = (ptr_size == 8 ? get64 (b) : get32 (b));
+  if (version < 1 || version > 4)
+    return;
+
+  need = (version >= 4 ? 16U : version >= 3 ? 11U
+	  : version >= 2 ? 10U : 9U) * ptr_size
+    + (version == 2 ? 8 : 0);
+  if (off + need > size)
+    {
+      non_fatal (_("%s: truncated legacy fatbin container"), origin);
+      return;
+    }
+
+  legacy_walk_array (abfd, sec, off + 6 * ptr_size, true, origin, root, stem);
+  legacy_walk_array (abfd, sec, off + 7 * ptr_size, false, origin, root, stem);
+
+  if (version >= 4)
+    {
+      legacy_walk_v4_list (abfd, sec, off + 8 * ptr_size, false, origin,
+			   root, stem);
+      legacy_walk_v4_list (abfd, sec, off + 15 * ptr_size, true, origin,
+			   root, stem);
+    }
+  else
+    legacy_report_debug_array (abfd, sec, off + 8 * ptr_size, origin);
+
+  if (version >= 3)
+    {
+      asection *dsec;
+      bfd_size_type doff;
+
+      if (legacy_resolve (abfd, sec, off + 13 * ptr_size, &dsec, &doff))
+	process_legacy_at (abfd, dsec, doff, origin, root, stem, depth + 1);
+    }
+}
+
 /* Host ELF: scan .nv_fatbin and __nv_relfatbin for containers, and use
    .nvFatBinSegment wrappers as a cross-check.  */
 
@@ -534,6 +1172,7 @@ process_host_elf (bfd *abfd, const char *origin, const char *root,
   int ptr_size = (bfd_get_arch_size (abfd) == 64 ? 8 : 4);
 
   num_seen_blobs = 0;
+  legacy_reset ();
 
   for (sec = abfd->sections; sec != NULL; sec = sec->next)
     {
@@ -619,6 +1258,33 @@ process_host_elf (bfd *abfd, const char *origin, const char *root,
 		break;
 	      }
 	}
+
+      free (contents);
+    }
+
+  /* Old-style containers are plain data structures with host pointers;
+     scan every section that has file contents for the magic.  */
+  for (sec = abfd->sections; sec != NULL; sec = sec->next)
+    {
+      bfd_size_type size, off;
+      bfd_byte *contents;
+
+      if ((sec->flags & SEC_HAS_CONTENTS) == 0)
+	continue;
+      size = bfd_section_size (sec);
+      if (size < (bfd_size_type) (2 * ptr_size))
+	continue;
+
+      contents = xmalloc (size);
+      if (!bfd_get_section_contents (abfd, sec, contents, 0, size))
+	{
+	  free (contents);
+	  continue;
+	}
+
+      for (off = 0; off + 2 * ptr_size <= size; off += ptr_size)
+	if (get32 (contents + off) == LEGACY_MAGIC)
+	  process_legacy_at (abfd, sec, off, origin, root, stem, 0);
 
       free (contents);
     }
@@ -1257,12 +1923,11 @@ process_file (const char *name)
 
   if (size >= 4 && get32 (data) == NVIDIA_LEGACY_FATBIN_MAGIC)
     {
-      if (legacy_fatbin)
-	non_fatal (_("%s: legacy __cudaFatCudaBinary containers are not "
-		     "supported"), name);
-      else
-	non_fatal (_("%s: legacy __cudaFatCudaBinary container "
-		     "(use --legacy-fatbin to acknowledge)"), name);
+      /* A bare old-style container holds host pointers whose targets are
+	 only meaningful inside the host object that contained them.  */
+      non_fatal (_("%s: standalone legacy fatbin has host pointer fields "
+		   "and cannot be read without its host object"), name);
+      had_error = true;
       free (data);
       return false;
     }
@@ -1318,7 +1983,8 @@ usage (FILE *stream, int status)
   -a, --arch=sm_NN          Restrict to images for one SM version\n\
   -o, --output=DIR          Directory for extracted files (default: .)\n\
   -b, --target=BFDNAME      Specify the input object format\n\
-      --legacy-fatbin       Acknowledge unsupported legacy fatbins\n\
+      --legacy-fatbin       Accepted for compatibility; legacy containers\n\
+                            are always scanned\n\
   -V, --version             Display the program version\n\
   -H, --help                Display this information\n"));
   fprintf (stream, _("\nReport bugs to <%s>.\n"), REPORT_BUGS_TO);
@@ -1437,7 +2103,8 @@ main (int argc, char **argv)
 	  target_option = optarg;
 	  break;
 	case 1006:
-	  legacy_fatbin = true;
+	  /* Legacy containers are always scanned; the option is accepted
+	     for compatibility with earlier revisions.  */
 	  break;
 	case 'V':
 	  print_version ("cuobjdump");

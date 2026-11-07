@@ -1,0 +1,113 @@
+#   Copyright (C) 2026 Free Software Foundation, Inc.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin Street - Fifth Floor, Boston,
+# MA 02110-1301, USA.
+
+# Tests for old-style __cudaFatCudaBinary containers inside host objects.
+# The fixtures are synthetic: v3 relocatable (pointers via .rela.data),
+# v3 executable (absolute VMAs), and a PIE variant whose cubin array
+# pointer is zero, i.e. relocated at load time.
+
+if {![is_remote host] && [which $OBJDUMP] == 0} then {
+  perror "$OBJDUMP does not exist"
+  return
+}
+
+set CUOBJDUMP [file join [file dirname $OBJDUMP] cuobjdump]
+if {![file executable $CUOBJDUMP]} {
+  unsupported "cuobjdump not built"
+  return
+}
+
+send_user "Version [binutil_version $CUOBJDUMP]"
+
+set outfile "tmpdir/nvidia-legacy.out"
+remote_exec host "${OBJDUMP} -i" "" "/dev/null" "$outfile"
+set fi [open "$outfile" r]
+set targets [read $fi]
+close $fi
+if {![string match "*elf32-nvidia*" $targets]} {
+  unsupported "NVIDIA cubin target not configured in $OBJDUMP"
+  return
+}
+
+proc leg_text { cmd } {
+  global outfile
+  remote_exec host "$cmd" "" "/dev/null" "$outfile"
+  set fi [open "$outfile" r]
+  set text [read $fi]
+  close $fi
+  return $text
+}
+
+set rel "$srcdir/$subdir/legacy-v3-rel.o"
+set exec "$srcdir/$subdir/legacy-v3-exec"
+set pie "$srcdir/$subdir/legacy-v3-pie-zero.so"
+
+# Both the relocation-resolved and the VMA-resolved containers list an
+# sm_35 cubin image.
+foreach pair [list [list relocatable $rel] [list executable $exec]] {
+  lassign $pair name input
+  set text [leg_text "$CUOBJDUMP -l $input"]
+  if {[string match "*Fatbin elf code*" $text]
+      && [string match "*arch = sm_35*" $text]} then {
+    pass "legacy $name container lists its cubin"
+  } else {
+    fail "legacy $name container lists its cubin"
+  }
+}
+
+# Extraction derives the cubin size from the embedded ELF headers (2968
+# bytes, excluding the trailing padding) and the PTX is NUL terminated.
+foreach pair [list [list relocatable $rel legacy-v3-rel] \
+		   [list executable $exec legacy-v3-exec]] {
+  lassign $pair name input stem
+  set dir "[pwd]/tmpdir/nvleg-$name"
+  file delete -force $dir
+  file mkdir $dir
+  remote_exec host "$CUOBJDUMP -x -o $dir $input" "" "/dev/null" "/dev/null"
+  remote_exec host "$CUOBJDUMP --extract-ptx -o $dir $input" "" "/dev/null" "/dev/null"
+
+  set cubin "$dir/$stem.1.sm_35.cubin"
+  set ptx "$dir/$stem.1.sm_35.ptx"
+
+  if {[file exists $cubin] && [file size $cubin] == 2968} then {
+    pass "legacy $name cubin extracts with the ELF-derived size"
+  } else {
+    fail "legacy $name cubin extracts with the ELF-derived size"
+  }
+
+  if {[file exists $ptx] && [file size $ptx] == 84} then {
+    pass "legacy $name PTX extracts"
+  } else {
+    fail "legacy $name PTX extracts"
+  }
+}
+
+# A pointer that the loader would relocate has no static target: no cubin
+# may be invented, but the rest of the container is still readable.
+set text [leg_text "$CUOBJDUMP -l $pie"]
+if {![string match "*Fatbin elf code*" $text]} then {
+  pass "zero pointer does not invent an image"
+} else {
+  fail "zero pointer does not invent an image"
+}
+
+set text [leg_text "$CUOBJDUMP --list-ptx $pie"]
+if {[string match "*arch = sm_35*" $text]} then {
+  pass "zero pointer still lists the PTX image"
+} else {
+  fail "zero pointer still lists the PTX image"
+}

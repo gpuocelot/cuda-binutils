@@ -3232,7 +3232,8 @@ It accepts a cubin (an ELF object with @code{e_machine} @code{EM_CUDA}),
 a standalone fatbin container, a host ELF file or executable that
 contains @code{.nv_fatbin} or @code{__nv_relfatbin} sections with one or
 more fatbin containers, or a host archive whose members are such
-objects.  Fatbin images compressed with deflate or LZ4 are decompressed
+objects.  Old-style @code{__cudaFatCudaBinary} containers in a host
+object are recognised as well.  Fatbin images compressed with deflate or LZ4 are decompressed
 transparently; an image compressed with zstd is listed, but reading it
 fails with a diagnostic.
 
@@ -3301,8 +3302,11 @@ Write extracted files to @var{dir} instead of the current directory.
 Specify the object format of the input files.
 
 @item @option{--legacy-fatbin}
-Acknowledge legacy @code{__cudaFatCudaBinary} containers.  These use
-host pointer fields and are not supported.
+Accepted for compatibility; legacy @code{__cudaFatCudaBinary} containers
+are always scanned.  Their fields are host pointers, resolved through
+relocations in relocatable objects and through VMAs in linked files; a
+pointer that is relocated at load time cannot be followed and its image is
+skipped.  A container that is not inside a host object cannot be read.
 @end table
 @c man end
 
