@@ -51,11 +51,23 @@ struct cuda_sass_operand
   const char *name;
 };
 
+/* Opcode extension bit 91: a table entry is valid for one value of the
+   13th opcode bit, or for either value.  */
+#define CUDA_SASS_BIT91_ANY 0xff
+
+/* One encoding.  OPCODE holds the low 12 opcode bits.  FMASK/FVAL are the
+   bits this encoding fixes in the 128-bit instruction (the discriminator
+   for variants that share OPCODE); a zero mask is the canonical entry.
+   The decoder selects the matching entry with the largest number of fixed
+   bits, never a non-matching one.  */
 struct cuda_sass_insn
 {
   unsigned short opcode;
-  unsigned short nops;
+  unsigned char bit91;
+  unsigned char nops;
   unsigned short first_op;
+  unsigned long long fmask_lo, fval_lo;
+  unsigned long long fmask_hi, fval_hi;
   const char *mnemonic;
 };
 

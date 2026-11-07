@@ -55,22 +55,91 @@ cuda_table_for_mach (unsigned int mach)
   return NULL;
 }
 
+static unsigned int
+cuda_popcount64 (unsigned long long v)
+{
+  unsigned int n = 0;
+
+  while (v != 0)
+    {
+      v &= v - 1;
+      n++;
+    }
+  return n;
+}
+
+/* Find the best encoding for one instruction.
+
+   Several encodings may share the low-12 opcode.  Each carries the bits it
+   fixes (FMASK/FVAL) and the opcode extension bit 91 it applies to.  We pick
+   the entry with the most fixed bits among those whose predicate matches the
+   instruction; a non-matching entry is never selected.  The canonical entry
+   (zero mask, BIT91_ANY) always matches and is the documented fallback.
+
+   LOW_CONFIDENCE is set when the instruction sets bit 91, no entry declares
+   that value of bit 91, and the 12-bit canonical entry was used.  The
+   mnemonic is still correct for every case observed so far, but the entry
+   was not verified against a 13-bit key.  */
+
 static const struct cuda_sass_insn *
-cuda_find_insn (const struct cuda_sass_table *table, unsigned int opcode)
+cuda_find_insn (const struct cuda_sass_table *table, unsigned int opcode,
+		unsigned int bit91, unsigned long long lw,
+		unsigned long long hw, bool *low_confidence)
 {
   unsigned int lo = 0, hi = table->count;
+  unsigned int best_score = 0;
+  bool found = false;
+  bool have_exact_bit91 = false;
+  const struct cuda_sass_insn *best = NULL;
 
+  *low_confidence = false;
+
+  /* Lower bound: the first entry whose opcode is >= OPCODE.  Entries for one
+     opcode are contiguous, so scanning forward from here sees them all.  */
   while (lo < hi)
     {
       unsigned int mid = (lo + hi) / 2;
-      if (table->insns[mid].opcode == opcode)
-	return &table->insns[mid];
       if (table->insns[mid].opcode < opcode)
 	lo = mid + 1;
       else
 	hi = mid;
     }
-  return NULL;
+  if (lo >= table->count || table->insns[lo].opcode != opcode)
+    return NULL;
+
+  /* Entries for one opcode are contiguous.  */
+  for (hi = lo; hi < table->count && table->insns[hi].opcode == opcode; hi++)
+    {
+      const struct cuda_sass_insn *insn = &table->insns[hi];
+      unsigned int score;
+
+      if (insn->bit91 != CUDA_SASS_BIT91_ANY && insn->bit91 != bit91)
+	continue;
+      if ((lw & insn->fmask_lo) != insn->fval_lo
+	  || (hw & insn->fmask_hi) != insn->fval_hi)
+	continue;
+
+      if (insn->bit91 == bit91)
+	have_exact_bit91 = true;
+
+      /* Fixed bits decide between layout variants; an exact bit-91 entry
+	 only breaks ties between equally specific encodings.  */
+      score = 2 * (cuda_popcount64 (insn->fmask_lo)
+		   + cuda_popcount64 (insn->fmask_hi));
+      if (insn->bit91 == bit91)
+	score += 1;
+      if (!found || score > best_score)
+	{
+	  best = insn;
+	  best_score = score;
+	  found = true;
+	}
+    }
+
+  if (found && best->bit91 == CUDA_SASS_BIT91_ANY
+      && bit91 != 0 && !have_exact_bit91)
+    *low_confidence = true;
+  return best;
 }
 
 static unsigned long long
@@ -135,6 +204,8 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   bfd_byte buf[16];
   unsigned long long lw, hw;
   unsigned int opcode;
+  unsigned int bit91;
+  bool low_confidence;
   const struct cuda_sass_table *table;
   const struct cuda_sass_insn *insn;
   unsigned int i;
@@ -171,7 +242,11 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
     }
 
   opcode = lw & 0xfff;
-  insn = cuda_find_insn (table, opcode);
+  /* Volta+ opcode is {HI[27] (= instruction bit 91), LO[11:0]}.  The
+     assembler headers list only the low 12 bits; table entries say which
+     value of bit 91 (if any) they were validated for.  */
+  bit91 = (unsigned int) ((hw >> 27) & 1);
+  insn = cuda_find_insn (table, opcode, bit91, lw, hw, &low_confidence);
   if (insn == NULL)
     {
       (*info->fprintf_func) (info->stream, ".word 0x%08llx, 0x%08llx",
@@ -193,6 +268,13 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
     }
 
   (*info->fprintf_func) (info->stream, "%s", insn->mnemonic);
+
+  /* Opt-in diagnostic for the 12-bit fallback: -M cuda=bit91.  The default
+     output never changes, but a low-confidence match can be observed.  */
+  if (low_confidence
+      && info->disassembler_options != NULL
+      && strstr (info->disassembler_options, "bit91") != NULL)
+    (*info->fprintf_func) (info->stream, " /* bit91 */");
 
   for (i = 0; i < insn->nops; i++)
     {
