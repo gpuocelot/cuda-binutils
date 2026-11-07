@@ -1,0 +1,182 @@
+#   Copyright (C) 2026 Free Software Foundation, Inc.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin Street - Fifth Floor, Boston,
+# MA 02110-1301, USA.
+
+# Structural acceptance for `objcopy -O elf32/64-nvidia`: the CUDA
+# sh_link/sh_info conventions, the ELF header fields and the mixed REL
+# and RELA sections must survive a copy.
+
+if {![is_remote host] && [which $OBJDUMP] == 0} then {
+  perror "$OBJDUMP does not exist"
+  return
+}
+
+set CUOBJDUMP [file join [file dirname $OBJDUMP] cuobjdump]
+if {![file executable $CUOBJDUMP]} {
+  unsupported "cuobjdump not built"
+  return
+}
+
+send_user "Version [binutil_version $OBJDUMP]"
+
+set outfile "tmpdir/nvidia-writer.out"
+remote_exec host "${OBJDUMP} -i" "" "/dev/null" "$outfile"
+set fi [open "$outfile" r]
+set targets [read $fi]
+close $fi
+if {![string match "*elf32-nvidia*" $targets]} {
+  unsupported "NVIDIA cubin target not configured in $OBJDUMP"
+  return
+}
+
+proc writer_text { cmd } {
+  global outfile
+  remote_exec host "$cmd" "" "/dev/null" "$outfile"
+  set fi [open "$outfile" r]
+  set text [read $fi]
+  close $fi
+  return $text
+}
+
+proc writer_field { text pattern } {
+  if {[regexp $pattern $text -> value]} {
+    return $value
+  }
+  return ""
+}
+
+proc writer_section_line { text name } {
+  if {[regexp "\\\[ *\[0-9\]+\\\]\\s+$name\\s+.*" $text line]} {
+    return $line
+  }
+  return ""
+}
+
+proc writer_section_field { text name field } {
+  set line [writer_section_line $text $name]
+  if {$line == ""} {
+    return ""
+  }
+  set n [llength [split $line]]
+  if {$field == "info"} {
+    return [lindex [split $line] [expr {$n - 2}]]
+  }
+  if {$field == "align"} {
+    return [lindex [split $line] [expr {$n - 1}]]
+  }
+  return ""
+}
+
+# 1. ELF32 cubin: header fields and .text sh_info/alignment survive.
+set cubin "$srcdir/$subdir/cubin-sample.cubin"
+set copy "tmpdir/writer32.cubin"
+remote_exec host "$OBJCOPY -O elf32-nvidia $cubin $copy" "" "/dev/null" "/dev/null"
+set hdr_in [writer_text "$READELF -h $cubin"]
+set hdr_out [writer_text "$READELF -h $copy"]
+set testname "writer preserves ELF32 header fields"
+set ok 1
+foreach {label pattern} {
+  "class" {Class:\s+ELF(32|64)}
+  "type" {Type:\s+(\w+)}
+  "machine" {Machine:\s+([^\n]+)}
+  "abi" {ABI Version:\s+(\d+)}
+  "flags" {Flags:\s+(0x[0-9a-f]+)}
+  "e_version" {Version:\s+0x([0-9a-f]+)}
+} {
+  set a [string trim [writer_field $hdr_in $pattern]]
+  set b [string trim [writer_field $hdr_out $pattern]]
+  if {$a != $b} {
+    fail "$testname ($label: $a -> $b)"
+    set ok 0
+  }
+}
+if {$ok} {
+  pass $testname
+}
+
+set sec_in [writer_text "$READELF -SW $cubin"]
+set sec_out [writer_text "$READELF -SW $copy"]
+set testname "writer preserves .text sh_info and alignment"
+if {[writer_section_field $sec_in ".text.cg_entry" info]
+    == [writer_section_field $sec_out ".text.cg_entry" info]
+    && [writer_section_field $sec_out ".text.cg_entry" info] != ""
+    && [writer_section_field $sec_in ".text.cg_entry" align]
+    == [writer_section_field $sec_out ".text.cg_entry" align]} then {
+  pass $testname
+} else {
+  fail $testname
+}
+
+set testname "writer keeps .rela.text.cg_entry"
+if {[string match "*.rela.text.cg_entry*" $sec_out]} then {
+  pass $testname
+} else {
+  fail $testname
+}
+
+set testname "writer copy disassembles identically (ELF32)"
+remote_exec host "$CUOBJDUMP -sass $cubin" "" "/dev/null" "tmpdir/w1.sass"
+remote_exec host "$CUOBJDUMP -sass $copy" "" "/dev/null" "tmpdir/w2.sass"
+set fi [open "tmpdir/w1.sass" r]
+set s1 [read $fi]
+close $fi
+set fi [open "tmpdir/w2.sass" r]
+set s2 [read $fi]
+close $fi
+if {$s1 == $s2 && $s1 != ""} then {
+  pass $testname
+} else {
+  fail $testname
+}
+
+# 2. ELF64 relocatable cubin: both REL and RELA sections survive.
+set reloc "$srcdir/$subdir/rdc-reloc.cubin"
+set copy64 "tmpdir/writer64.cubin"
+remote_exec host "$OBJCOPY -O elf64-nvidia $reloc $copy64" "" "/dev/null" "/dev/null"
+set sec64 [writer_text "$READELF -SW $copy64"]
+
+set testname "writer keeps mixed REL and RELA for one text section"
+if {[string match "*.rel.text._Z5k_addPii*" $sec64]
+    && [string match "*.rela.text._Z5k_addPii*" $sec64]} then {
+  pass $testname
+} else {
+  fail $testname
+}
+
+set testname "writer preserves ELF64 .text sh_info"
+set sec_in64 [writer_text "$READELF -SW $reloc"]
+if {[writer_section_field $sec_in64 ".text._Z5k_addPii" info]
+    == [writer_section_field $sec64 ".text._Z5k_addPii" info]
+    && [writer_section_field $sec64 ".text._Z5k_addPii" info] != ""} then {
+  pass $testname
+} else {
+  fail $testname
+}
+
+set testname "writer copy disassembles identically (ELF64)"
+remote_exec host "$CUOBJDUMP -sass $reloc" "" "/dev/null" "tmpdir/w3.sass"
+remote_exec host "$CUOBJDUMP -sass $copy64" "" "/dev/null" "tmpdir/w4.sass"
+set fi [open "tmpdir/w3.sass" r]
+set s3 [read $fi]
+close $fi
+set fi [open "tmpdir/w4.sass" r]
+set s4 [read $fi]
+close $fi
+if {$s3 == $s4 && $s3 != ""} then {
+  pass $testname
+} else {
+  fail $testname
+}
