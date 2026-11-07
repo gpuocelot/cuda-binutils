@@ -1,0 +1,128 @@
+#   Copyright (C) 2026 Free Software Foundation, Inc.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin Street - Fifth Floor, Boston,
+# MA 02110-1301, USA.
+
+# Tests for relocatable device code (nvcc -rdc=true): a host object with
+# __nv_relfatbin, the extracted ET_REL cubin with an undefined cross-TU
+# symbol and device relocations, and the nvlink result with the symbol
+# resolved.
+
+if {![is_remote host] && [which $OBJDUMP] == 0} then {
+  perror "$OBJDUMP does not exist"
+  return
+}
+
+set CUOBJDUMP [file join [file dirname $OBJDUMP] cuobjdump]
+if {![file executable $CUOBJDUMP]} {
+  unsupported "cuobjdump not built"
+  return
+}
+
+send_user "Version [binutil_version $OBJDUMP]"
+
+set outfile "tmpdir/nvidia-rdc.out"
+remote_exec host "${OBJDUMP} -i" "" "/dev/null" "$outfile"
+set fi [open "$outfile" r]
+set targets [read $fi]
+close $fi
+if {![string match "*elf32-nvidia*" $targets]} {
+  unsupported "NVIDIA cubin target not configured in $OBJDUMP"
+  return
+}
+
+set hostobj "$srcdir/$subdir/rdc-a.o"
+set reloc "$srcdir/$subdir/rdc-reloc.cubin"
+set linked "$srcdir/$subdir/rdc-linked.cubin"
+
+proc rdc_text { cmd } {
+  global outfile
+  remote_exec host "$cmd" "" "/dev/null" "$outfile"
+  set fi [open "$outfile" r]
+  set text [read $fi]
+  close $fi
+  return $text
+}
+
+# Cuobjdump lists the relocatable device image inside the host object.
+set name "cuobjdump -l lists the relocatable image"
+set text [rdc_text "$CUOBJDUMP -l $hostobj"]
+if {[string match "*Fatbin elf code*" $text]
+    && [string match "*arch = sm_80*" $text]} then {
+  pass $name
+} else {
+  fail $name
+}
+
+# The extracted image is a relocatable object for sm_80.
+set name "readelf -h sees an ET_REL cubin"
+set text [rdc_text "$READELF -h $reloc"]
+if {[string match "*REL (Relocatable file)*" $text]
+    && [string match "*NVIDIA CUDA architecture*" $text]
+    && [string match "*sm_80*" $text]} then {
+  pass $name
+} else {
+  fail $name
+}
+
+# The cross-translation-unit function is still undefined.
+set name "objdump -t shows the undefined device symbol"
+set text [rdc_text "$OBJDUMP -t $reloc"]
+if {[regexp {\*UND\*.*_Z9dev_scalei} $text]} then {
+  pass $name
+} else {
+  fail $name
+}
+
+# Device relocation to the undefined symbol, with its addend.
+set name "objdump -r shows device relocations"
+set text [rdc_text "$OBJDUMP -r $reloc"]
+if {[regexp {R_CUDA_ABS47_34 +_Z9dev_scalei} $text]
+    && [regexp {R_CUDA_ABS32_LO_32 +_Z5k_addPii\+0x0*80} $text]} then {
+  pass $name
+} else {
+  fail $name
+}
+
+# The relocatable cubin must disassemble, including the unresolved call.
+set name "relocatable cubin disassembles with CALL"
+set text [rdc_text "$CUOBJDUMP -sass $reloc"]
+if {[string match "*Function : _Z5k_addPii*" $text]
+    && [string match "*CALL*" $text]} then {
+  pass $name
+} else {
+  fail $name
+}
+
+# nvlink produced a device executable.
+set name "nvlink output is ET_EXEC"
+set text [rdc_text "$READELF -h $linked"]
+if {[string match "*EXEC (Executable file)*" $text]} then {
+  pass $name
+} else {
+  fail $name
+}
+
+# After nvlink the cross-TU symbol is defined, not undefined.
+set name "nvlink output resolves dev_scale"
+set text [rdc_text "$OBJDUMP -t $linked"]
+if {[regexp {\*UND\*.*_Z9dev_scalei} $text]} then {
+  fail $name
+} elseif {[string match "*_Z9dev_scalei*" $text]
+          && [string match "*_Z5k_subPi*" $text]} then {
+  pass $name
+} else {
+  fail $name
+}

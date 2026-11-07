@@ -672,9 +672,21 @@ dump_relocs (bfd *abfd)
 			      && (*r->sym_ptr_ptr)->name != NULL
 			      ? (*r->sym_ptr_ptr)->name : "*unknown*");
 
-	  printf ("%08llx %-17s %s\n",
+	  printf ("%08llx %-17s %s",
 		  (unsigned long long) r->address,
 		  r->howto != NULL ? r->howto->name : "UNKNOWN", name);
+	  if (r->addend != 0)
+	    {
+	      /* Print the addend the way objdump does; it matters for
+		 relocatable objects, where an undefined symbol plus a
+		 non-zero addend is the common case.  */
+	      bfd_signed_vma addend = r->addend;
+	      if (addend > 0)
+		printf ("+0x%llx", (unsigned long long) addend);
+	      else
+		printf ("-0x%llx", (unsigned long long) -addend);
+	    }
+	  putchar ('\n');
 	}
       free (relpp);
     }
