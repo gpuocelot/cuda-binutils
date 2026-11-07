@@ -1,0 +1,174 @@
+/* NVIDIA CUDA (cubin) ELF support for BFD.
+   Copyright (C) 2026 Free Software Foundation, Inc.
+
+   This file is part of BFD, the Binary File Descriptor library.
+
+   This program is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License as published by
+   the Free Software Foundation; either version 3 of the License, or
+   (at your option) any later version.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 51 Franklin Street - Fifth Floor, Boston,
+   MA 02110-1301, USA.  */
+
+#ifndef _ELF_NVIDIA_H
+#define _ELF_NVIDIA_H
+
+#include "elf/reloc-macros.h"
+
+/* A cubin is an ELF relocatable or executable object using
+   EM_CUDA (190), ELFOSABI_CUDA (51) and little-endian data.
+   The on-disk layout is described here; sections whose format is
+   CUDA-specific use the processor-specific section type range.  */
+
+/* Processor-specific section types.  */
+#define SHT_CUDA_INFO		0x70000000 /* .nv.info[.<entry>] */
+#define SHT_CUDA_CALLGRAPH	0x70000001 /* .nv.callgraph */
+#define SHT_CUDA_PROTOTYPE	0x70000002 /* .nv.prototype */
+#define SHT_CUDA_RESOLVED_RELA	0x70000003 /* .nv.resolvedrela.<target> */
+#define SHT_CUDA_METADATA	0x70000004 /* .nv.metadata[.<entry>] */
+#define SHT_CUDA_PGO_INFO	0x70000005 /* .nv.pgoinfo.<target> */
+
+/* Always the section named .nv.rel.action.  The format of the section
+   contents is not publicly documented; tools display it as opaque
+   data.  The number is used by ptxas but has no published name.  */
+#define SHT_CUDA_ACTION_RELOC	0x7000000b
+
+/* Processor-specific program header types.  */
+#define PT_CUDA_LOAD_ENTRY	0x60000000 /* Per-entry loadable segment;
+					      entry symbol index is
+					      p_flags >> 8.  */
+
+/* e_flags.  */
+#define EF_CUDA_SASS_MACH	0x000000ff /* SASS SM version.  */
+#define EF_CUDA_SASS_MACH_SHIFT	0
+#define EF_CUDA_VIRTUAL_MACH	0x00ff0000 /* Virtual (PTX) SM version.  */
+#define EF_CUDA_VIRTUAL_MACH_SHIFT 16
+#define EF_CUDA_TEXMODE_UNIFIED		0x00000100
+#define EF_CUDA_TEXMODE_INDEPENDENT	0x00000200
+#define EF_CUDA_64BIT_ADDRESS		0x00000400
+/* Two historical texture workarounds; still set by some toolkits.  */
+#define EF_CUDA_SW_1729687		0x00000800
+#define EF_CUDA_SW_1729687_V2		0x00001000
+
+/* Bits 20..26 of sh_flags hold the barrier count of a .text section.  */
+#define SHF_CUDA_BARRIERS	0x07f00000
+#define SHF_CUDA_BARRIERS_SHIFT	20
+
+/* Values of EI_ABIVERSION.  */
+#define ELFOSABIV_CUDA_CTAID16		0
+#define ELFOSABIV_CUDA_CTAID32		1
+#define ELFOSABIV_CUDA_DWARF_RELOC	2
+#define ELFOSABIV_CUDA_FERMI		3
+#define ELFOSABIV_CUDA_SYSCALL		4
+#define ELFOSABIV_CUDA_FERMI_KEPLER	5
+#define ELFOSABIV_CUDA_R16		6
+#define ELFOSABIV_CUDA_LATEST		7
+
+/* Symbol types.  */
+#define STT_CUDA_TEXTURE	10
+#define STT_CUDA_SAMPLER	11
+#define STT_CUDA_SURFACE	12
+#define STT_CUDA_OBJECT		13
+
+/* st_other bits and fields.  */
+#define STO_CUDA_MANAGED	0x04
+#define STO_CUDA_OBSCURED	0x08
+#define STO_CUDA_ENTRY		0x10 /* The symbol is a kernel entry.  */
+#define STO_CUDA_MEMSPACE	0xe0 /* Memory space of STT_CUDA_OBJECT.  */
+#define STO_CUDA_MEM_GLOBAL	0x20
+#define STO_CUDA_MEM_SHARED	0x40
+#define STO_CUDA_MEM_LOCAL	0x60
+#define STO_CUDA_MEM_CONSTANT	0x80
+
+/* Relocations.  A cubin uses SHT_REL for .rel.<target> and SHT_RELA
+   for .rela.<target>; both share the R_CUDA_* namespace.  */
+START_RELOC_NUMBERS (elf_cuda_reloc_type)
+  RELOC_NUMBER (R_CUDA_NONE,			0)
+  RELOC_NUMBER (R_CUDA_32,			1)
+  RELOC_NUMBER (R_CUDA_64,			2)
+  RELOC_NUMBER (R_CUDA_G32,			3)
+  RELOC_NUMBER (R_CUDA_G64,			4)
+  RELOC_NUMBER (R_CUDA_ABS32_26,		5)
+  RELOC_NUMBER (R_CUDA_TEX_HEADER_INDEX,	6)
+  RELOC_NUMBER (R_CUDA_SAMP_HEADER_INDEX,	7)
+  RELOC_NUMBER (R_CUDA_SURF_HW_DESC,		8)
+  RELOC_NUMBER (R_CUDA_SURF_HW_SW_DESC,		9)
+  RELOC_NUMBER (R_CUDA_ABS32_LO_26,		10)
+  RELOC_NUMBER (R_CUDA_ABS32_HI_26,		11)
+  RELOC_NUMBER (R_CUDA_ABS32_23,		12)
+  RELOC_NUMBER (R_CUDA_ABS32_LO_23,		13)
+  RELOC_NUMBER (R_CUDA_ABS32_HI_23,		14)
+  RELOC_NUMBER (R_CUDA_ABS24_26,		15)
+  RELOC_NUMBER (R_CUDA_ABS24_23,		16)
+  RELOC_NUMBER (R_CUDA_ABS16_26,		17)
+  RELOC_NUMBER (R_CUDA_ABS16_23,		18)
+  RELOC_NUMBER (R_CUDA_TEX_SLOT,		19)
+  RELOC_NUMBER (R_CUDA_SAMP_SLOT,		20)
+  RELOC_NUMBER (R_CUDA_SURF_SLOT,		21)
+  RELOC_NUMBER (R_CUDA_TEX_BINDLESSOFF13_32,	22)
+  RELOC_NUMBER (R_CUDA_TEX_BINDLESSOFF13_47,	23)
+  RELOC_NUMBER (R_CUDA_CONST_FIELD19_28,	24)
+  RELOC_NUMBER (R_CUDA_CONST_FIELD19_23,	25)
+  RELOC_NUMBER (R_CUDA_TEX_SLOT9_49,		26)
+  RELOC_NUMBER (R_CUDA_6_31,			27)
+  RELOC_NUMBER (R_CUDA_2_47,			28)
+  RELOC_NUMBER (R_CUDA_TEX_BINDLESSOFF13_41,	29)
+  RELOC_NUMBER (R_CUDA_TEX_BINDLESSOFF13_45,	30)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC32_23,		31)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC32_LO_23,	32)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC32_HI_23,	33)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC_32,		34)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC_64,		35)
+  RELOC_NUMBER (R_CUDA_CONST_FIELD21_26,	36)
+  RELOC_NUMBER (R_CUDA_QUERY_DESC21_37,		37)
+  RELOC_NUMBER (R_CUDA_CONST_FIELD19_26,	38)
+  RELOC_NUMBER (R_CUDA_CONST_FIELD21_23,	39)
+  RELOC_NUMBER (R_CUDA_PCREL_IMM24_26,		40)
+  RELOC_NUMBER (R_CUDA_PCREL_IMM24_23,		41)
+  RELOC_NUMBER (R_CUDA_ABS32_20,		42)
+  RELOC_NUMBER (R_CUDA_ABS32_LO_20,		43)
+  RELOC_NUMBER (R_CUDA_ABS32_HI_20,		44)
+  RELOC_NUMBER (R_CUDA_ABS24_20,		45)
+  RELOC_NUMBER (R_CUDA_ABS16_20,		46)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC32_20,		47)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC32_LO_20,	48)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC32_HI_20,	49)
+  RELOC_NUMBER (R_CUDA_CONST_FIELD19_20,	50)
+  RELOC_NUMBER (R_CUDA_BINDLESSOFF13_36,	51)
+  RELOC_NUMBER (R_CUDA_SURF_HEADER_INDEX,	52)
+  RELOC_NUMBER (R_CUDA_INSTRUCTION64,		53)
+  RELOC_NUMBER (R_CUDA_CONST_FIELD21_20,	54)
+  RELOC_NUMBER (R_CUDA_ABS32_32,		55)
+  RELOC_NUMBER (R_CUDA_ABS32_LO_32,		56)
+  RELOC_NUMBER (R_CUDA_ABS32_HI_32,		57)
+  RELOC_NUMBER (R_CUDA_ABS47_34,		58)
+  RELOC_NUMBER (R_CUDA_ABS16_32,		59)
+  RELOC_NUMBER (R_CUDA_ABS24_32,		60)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC32_32,		61)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC32_LO_32,	62)
+  RELOC_NUMBER (R_CUDA_FUNC_DESC32_HI_32,	63)
+  RELOC_NUMBER (R_CUDA_CONST_FIELD19_40,	64)
+  RELOC_NUMBER (R_CUDA_BINDLESSOFF14_40,	65)
+  RELOC_NUMBER (R_CUDA_CONST_FIELD21_38,	66)
+  RELOC_NUMBER (R_CUDA_INSTRUCTION128,		67)
+  RELOC_NUMBER (R_CUDA_YIELD_OPCODE9_0,		68)
+  RELOC_NUMBER (R_CUDA_YIELD_CLEAR_PRED4_87,	69)
+  RELOC_NUMBER (R_CUDA_32_LO,			70)
+  RELOC_NUMBER (R_CUDA_32_HI,			71)
+  RELOC_NUMBER (R_CUDA_UNUSED_CLEAR32,		72)
+  RELOC_NUMBER (R_CUDA_UNUSED_CLEAR64,		73)
+  RELOC_NUMBER (R_CUDA_ABS24_40,		74)
+  /* Present in the relocation tables of recent ptxas output (used for
+     calls to functions); its operation is not documented.  */
+  RELOC_NUMBER (R_CUDA_75,			75)
+END_RELOC_NUMBERS (R_CUDA_max)
+
+#endif /* _ELF_NVIDIA_H */

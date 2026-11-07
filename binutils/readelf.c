@@ -144,6 +144,8 @@
 #include "elf/nds32.h"
 #include "elf/nfp.h"
 #include "elf/nios2.h"
+#include "elf/nvidia.h"
+
 #include "elf/or1k.h"
 #include "elf/pj.h"
 #include "elf/ppc.h"
@@ -2581,6 +2583,10 @@ dump_relocations (Filedata *          filedata,
           rtype = elf_bpf_reloc_type (type);
           break;
 
+	case EM_CUDA:
+	  rtype = elf_cuda_reloc_type (type);
+	  break;
+
 	case EM_ADAPTEVA_EPIPHANY:
 	  rtype = elf_epiphany_reloc_type (type);
 	  break;
@@ -4215,6 +4221,37 @@ decode_BLACKFIN_machine_flags (char *out, unsigned e_flags)
 }
 
 static char *
+decode_CUDA_machine_flags (char *out, unsigned int e_flags)
+{
+  unsigned int sm = (e_flags & EF_CUDA_SASS_MACH) >> EF_CUDA_SASS_MACH_SHIFT;
+
+  if (sm != 0)
+    out += sprintf (out, ", sm_%u", sm);
+
+  if ((e_flags & EF_CUDA_VIRTUAL_MACH) != 0)
+    out += sprintf (out, ", virtual sm_%u",
+		    (e_flags & EF_CUDA_VIRTUAL_MACH)
+		    >> EF_CUDA_VIRTUAL_MACH_SHIFT);
+
+  if ((e_flags & EF_CUDA_TEXMODE_UNIFIED) != 0)
+    out = stpcpy (out, ", unified texture mode");
+
+  if ((e_flags & EF_CUDA_TEXMODE_INDEPENDENT) != 0)
+    out = stpcpy (out, ", independent texture mode");
+
+  if ((e_flags & EF_CUDA_64BIT_ADDRESS) != 0)
+    out = stpcpy (out, ", 64-bit address");
+
+  if ((e_flags & EF_CUDA_SW_1729687) != 0)
+    out = stpcpy (out, ", texture workaround 1729687");
+
+  if ((e_flags & EF_CUDA_SW_1729687_V2) != 0)
+    out = stpcpy (out, ", texture workaround 1729687 v2");
+
+  return out;
+}
+
+static char *
 decode_FRV_machine_flags (char *out, unsigned e_flags)
 {
   switch (e_flags & EF_FRV_CPU_MASK)
@@ -5468,6 +5505,10 @@ get_machine_flags (Filedata * filedata, unsigned e_flags, unsigned e_machine)
 	  out = decode_BLACKFIN_machine_flags (out, e_flags);
 	  break;
 
+	case EM_CUDA:
+	  out = decode_CUDA_machine_flags (out, e_flags);
+	  break;
+
 	case EM_CYGNUS_FRV:
 	  out = decode_FRV_machine_flags (out, e_flags);
 	  break;
@@ -6198,6 +6239,24 @@ get_nfp_section_type_name (unsigned int sh_type)
 }
 
 static const char *
+get_cuda_section_type_name (unsigned int sh_type)
+{
+  switch (sh_type)
+    {
+    case SHT_CUDA_INFO:		 return "CUDA_INFO";
+    case SHT_CUDA_CALLGRAPH:	 return "CUDA_CALLGRAPH";
+    case SHT_CUDA_PROTOTYPE:	 return "CUDA_PROTOTYPE";
+    case SHT_CUDA_RESOLVED_RELA: return "CUDA_RESOLVED_RELA";
+    case SHT_CUDA_METADATA:	 return "CUDA_METADATA";
+    case SHT_CUDA_PGO_INFO:	 return "CUDA_PGO_INFO";
+    /* Name of the processor-specific section type used by the section
+       named .nv.rel.action; no public name is known.  */
+    case SHT_CUDA_ACTION_RELOC:	 return "CUDA_ACTION_RELOC";
+    default:			 return NULL;
+    }
+}
+
+static const char *
 get_v850_section_type_name (unsigned int sh_type)
 {
   switch (sh_type)
@@ -6282,6 +6341,10 @@ get_processor_specific_section_type_name (Filedata * filedata, unsigned int sh_t
 
     case EM_CSKY:
       result = get_csky_section_type_name (sh_type);
+      break;
+
+    case EM_CUDA:
+      result = get_cuda_section_type_name (sh_type);
       break;
 
     case EM_IA_64:
@@ -9173,9 +9236,12 @@ process_section_headers (Filedata * filedata)
 	      if (section->sh_info < 1 || section->sh_info >= filedata->file_header.e_shnum)
 		warn (_("[%2u]: Expected link to another section in info field"), i);
 	    }
+	  /* In a CUDA object sh_info of a .text.<entry> section packs
+	     the register count and the entry symbol index.  */
 	  else if (section->sh_type < SHT_LOOS
 		   && (section->sh_flags & SHF_GNU_MBIND) == 0
-		   && section->sh_info != 0)
+		   && section->sh_info != 0
+		   && filedata->file_header.e_machine != EM_CUDA)
 	    warn (_("[%2u]: Unexpected value (%u) in info field.\n"),
 		  i, section->sh_info);
 	  break;
@@ -14464,6 +14530,18 @@ get_symbol_type (Filedata * filedata, unsigned int type)
     default:
       if (type >= STT_LOPROC && type <= STT_HIPROC)
 	{
+	  if (filedata->file_header.e_machine == EM_CUDA)
+	    {
+	      switch (type)
+		{
+		case STT_CUDA_TEXTURE:	return "CUDA_TEXTURE";
+		case STT_CUDA_SAMPLER:	return "CUDA_SAMPLER";
+		case STT_CUDA_SURFACE:	return "CUDA_SURFACE";
+		case STT_CUDA_OBJECT:	return "CUDA_OBJECT";
+		default:		break;
+		}
+	    }
+
 	  if (filedata->file_header.e_machine == EM_ARM && type == STT_ARM_TFUNC)
 	    return "THUMB_FUNC";
 
@@ -14676,6 +14754,77 @@ get_riscv_symbol_other (unsigned int other)
     return buf;
 }
 
+/* Decode the overloaded st_other field of a CUDA symbol.  The low two
+   bits are the standard visibility and are handled by the caller.  */
+
+static const char *
+get_cuda_symbol_other (unsigned int other)
+{
+  static char buff[64];
+  char *p = buff;
+  bool any = false;
+
+  if ((other & STO_CUDA_MANAGED) != 0)
+    {
+      p = stpcpy (p, "MANAGED");
+      any = true;
+    }
+
+  if ((other & STO_CUDA_OBSCURED) != 0)
+    {
+      if (any)
+	*p++ = ',';
+      p = stpcpy (p, "OBSCURED");
+      any = true;
+    }
+
+  if ((other & STO_CUDA_ENTRY) != 0)
+    {
+      if (any)
+	*p++ = ',';
+      p = stpcpy (p, "ENTRY");
+      any = true;
+    }
+
+  switch (other & STO_CUDA_MEMSPACE)
+    {
+    case 0:
+      break;
+    case STO_CUDA_MEM_GLOBAL:
+      if (any)
+	*p++ = ',';
+      p = stpcpy (p, "GLOBAL");
+      any = true;
+      break;
+    case STO_CUDA_MEM_SHARED:
+      if (any)
+	*p++ = ',';
+      p = stpcpy (p, "SHARED");
+      any = true;
+      break;
+    case STO_CUDA_MEM_LOCAL:
+      if (any)
+	*p++ = ',';
+      p = stpcpy (p, "LOCAL");
+      any = true;
+      break;
+    case STO_CUDA_MEM_CONSTANT:
+      if (any)
+	*p++ = ',';
+      p = stpcpy (p, "CONSTANT");
+      any = true;
+      break;
+    default:
+      if (any)
+	*p++ = ',';
+      p += sprintf (p, "SPACE_%#x", other & STO_CUDA_MEMSPACE);
+      any = true;
+      break;
+    }
+
+  return any ? buff : NULL;
+}
+
 static const char *
 get_symbol_other (Filedata * filedata, unsigned int other)
 {
@@ -14692,6 +14841,9 @@ get_symbol_other (Filedata * filedata, unsigned int other)
       break;
     case EM_AARCH64:
       result = get_aarch64_symbol_other (other);
+      break;
+    case EM_CUDA:
+      result = get_cuda_symbol_other (other);
       break;
     case EM_MIPS:
       result = get_mips_symbol_other (other);
@@ -15047,7 +15199,9 @@ print_symbol (Filedata *           filedata,
       && filedata->file_header.e_machine != EM_MIPS
       /* Solaris binaries have been found to violate this requirement as
 	 well.  Not sure if this is a bug or an ABI requirement.  */
-      && filedata->file_header.e_ident[EI_OSABI] != ELFOSABI_SOLARIS)
+      && filedata->file_header.e_ident[EI_OSABI] != ELFOSABI_SOLARIS
+      /* ptxas emits some local symbols after the first global one.  */
+      && filedata->file_header.e_machine != EM_CUDA)
     warn (_("local symbol %" PRIu64 " found at index >= %s's sh_info value of %u\n"),
 	  symbol_index, printable_section_name (filedata, section), section->sh_info);
 

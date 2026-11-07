@@ -1,5 +1,16 @@
 -*- text -*-
 
+Changes in 2.48:
+
+* objdump and readelf now support NVIDIA CUDA binary formats.  A cubin is
+  recognised as an EM_CUDA ELF object (elf32-nvidia / elf64-nvidia) with
+  CUDA-specific sections, symbol types, symbol flags and relocations, and a
+  fatbin container is recognised as the nvidia-fatbin object format.
+
+* A new utility, cuobjdump, lists, dumps and extracts the cubin and PTX
+  images contained in a cubin, a standalone fatbin, or a host ELF file with
+  .nv_fatbin / __nv_relfatbin sections.
+
 Changes in 2.47:
 
 * The s390 32-bit target (s390-*) is deprecated and planned for removal in a

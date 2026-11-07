@@ -140,6 +140,7 @@ in the section entitled ``GNU Free Documentation License''.
 * nm::                          List symbols from object files
 * objcopy::			Copy and translate object files
 * objdump::                     Display information from object files
+* cuobjdump::                   Display information from NVIDIA CUDA binary files
 * ranlib::                      Generate index to archive contents
 * size::                        List section sizes and total size
 * strings::                     List printable strings from files
@@ -3204,6 +3205,103 @@ compressed sections before displaying their contents.
 @ignore
 @c man begin SEEALSO objdump
 nm(1), readelf(1), and the Info entries for @file{binutils}.
+@c man end
+@end ignore
+
+@node cuobjdump
+@chapter cuobjdump
+
+@cindex CUDA
+@cindex cubin
+@cindex fatbin
+@kindex cuobjdump
+
+@c man title cuobjdump display information from NVIDIA CUDA binary files
+
+@smallexample
+@c man begin SYNOPSIS
+cuobjdump [@option{-l}] [@option{-f}] [@option{-h}] [@option{-t}]
+          [@option{-r}] [@option{-s}] [@option{-x}] [@option{--sass}]
+          [@option{-a} @var{arch}] [@option{-o} @var{dir}] @var{file}@dots{}
+@c man end
+@end smallexample
+
+@c man begin DESCRIPTION
+@command{cuobjdump} displays information from NVIDIA CUDA binary files.
+It accepts a cubin (an ELF object with @code{e_machine} @code{EM_CUDA}),
+a standalone fatbin container, or a host ELF file or executable that
+contains @code{.nv_fatbin} or @code{__nv_relfatbin} sections with one or
+more fatbin containers.
+
+A cubin may be disassembled if the SASS decoder for its SM version is
+available; @command{cuobjdump} otherwise prints the raw instruction words.
+@c man end
+
+@c man begin OPTIONS
+@table @code
+@item -l
+@itemx --list-elf
+List the embedded ELF (cubin) images.
+
+@item --list-ptx
+List the embedded PTX images.
+
+@item -f
+@itemx --dump-elf
+Dump the ELF header, sections, symbols and relocations of each image.
+
+@item -h
+@itemx --section-headers
+Dump the section headers of each image.
+
+@item -t
+@itemx --symbols
+Dump the symbol table of each image.
+
+@item -r
+@itemx --reloc
+Dump the relocations of each image.
+
+@item -s
+@itemx --full-contents
+Dump the contents of the sections of each image.
+
+@item -x
+@itemx --extract-elf
+Write each embedded cubin to a separate file named
+@file{@var{file}.@var{n}.sm_@var{NN}.cubin}.
+
+@item --dump-ptx
+Print the embedded PTX text.
+
+@item --extract-ptx
+Write each embedded PTX image to a separate file.
+
+@item --sass
+Disassemble the SASS code of each embedded cubin.
+
+@item -a @var{arch}
+@itemx --arch=@var{arch}
+Restrict the output to images for the given SM version, for example
+@option{sm_80}.
+
+@item -o @var{dir}
+@itemx --output=@var{dir}
+Write extracted files to @var{dir} instead of the current directory.
+
+@item -b @var{bfdname}
+@itemx --target=@var{bfdname}
+Specify the object format of the input files.
+
+@item @option{--legacy-fatbin}
+Acknowledge legacy @code{__cudaFatCudaBinary} containers.  These use
+host pointer fields and are not supported.
+@end table
+@c man end
+
+@ignore
+@c man begin SEEALSO
+objdump(1), readelf(1), and the Info entries for @file{binutils}.
 @c man end
 @end ignore
 

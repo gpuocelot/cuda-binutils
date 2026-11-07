@@ -28,6 +28,7 @@
 #define ARCH_aarch64
 #define ARCH_alpha
 #define ARCH_bpf
+#define ARCH_cuda
 #define ARCH_ia64
 #define ARCH_loongarch
 #define ARCH_mips
@@ -227,6 +228,11 @@ disassembler (enum bfd_architecture a,
 #ifdef ARCH_bpf
     case bfd_arch_bpf:
       disassemble = print_insn_bpf;
+      break;
+#endif
+#ifdef ARCH_cuda
+    case bfd_arch_cuda:
+      disassemble = print_insn_cuda;
       break;
 #endif
 #ifdef ARCH_epiphany

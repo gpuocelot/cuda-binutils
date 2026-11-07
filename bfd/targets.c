@@ -693,6 +693,11 @@ extern const bfd_target alpha_vms_vec;
 extern const bfd_target alpha_vms_lib_txt_vec;
 extern const bfd_target am33_elf32_linux_vec;
 extern const bfd_target amdgcn_elf64_le_vec;
+extern const bfd_target nvidia_elf32_le_vec;
+#ifdef BFD64
+extern const bfd_target nvidia_elf64_le_vec;
+#endif
+extern const bfd_target fatbin_vec;
 extern const bfd_target aout_vec;
 extern const bfd_target arc_elf32_be_vec;
 extern const bfd_target arc_elf32_le_vec;
@@ -1000,6 +1005,12 @@ static const bfd_target * const _bfd_target_vector[] =
 #ifdef BFD64
 	&amdgcn_elf64_le_vec,
 #endif
+
+	&nvidia_elf32_le_vec,
+#ifdef BFD64
+	&nvidia_elf64_le_vec,
+#endif
+	&fatbin_vec,
 
 #ifdef BFD64
 	&alpha_ecoff_le_vec,

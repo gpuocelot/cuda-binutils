@@ -1,0 +1,1265 @@
+/* cuobjdump - dump and extract NVIDIA CUDA binary images.
+   Copyright (C) 2026 Free Software Foundation, Inc.
+
+   This file is part of GNU Binutils.
+
+   This program is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License as published by
+   the Free Software Foundation; either version 3 of the License, or
+   (at your option) any later version.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 51 Franklin Street - Fifth Floor, Boston,
+   MA 02110-1301, USA.  */
+
+/* cuobjdump reads three kinds of input:
+
+   - a cubin, which is an ELF object with e_machine EM_CUDA;
+   - a standalone fatbin container (magic 0xBA55ED50);
+   - a host ELF object or executable with .nv_fatbin or __nv_relfatbin
+     sections, which hold one or more concatenated fatbin containers.
+
+   The ELF and fatbin formats are handled by the BFD targets elfNN-nvidia
+   and nvidia-fatbin; this program walks the containers and formats the
+   output.  */
+
+#include "sysdep.h"
+#include <stdarg.h>
+#include "bfd.h"
+#include "safe-ctype.h"
+#include "bucomm.h"
+#include "libiberty.h"
+#include "dis-asm.h"
+#include "getopt.h"
+#include "elf/common.h"
+#include "elf/nvidia.h"
+#include "nvidia-fatbin.h"
+
+#define NVIDIA_FATBIN_MAGIC		0xBA55ED50U
+#define NVIDIA_FATBIN_WRAPPER_MAGIC	0x466243B1U
+#define NVIDIA_LEGACY_FATBIN_MAGIC	0x1EE55A01U
+
+/* Requested actions.  */
+#define ACTION_LIST	(1 << 0)
+#define ACTION_DUMP_ELF	(1 << 1)
+#define ACTION_SECTIONS	(1 << 2)
+#define ACTION_SYMBOLS	(1 << 3)
+#define ACTION_RELOCS	(1 << 4)
+#define ACTION_CONTENTS	(1 << 5)
+#define ACTION_SASS	(1 << 6)
+#define ACTION_EXTRACT	(1 << 7)
+#define ACTION_DUMP_PTX	(1 << 8)
+#define ACTION_LIST_PTX	(1 << 9)
+#define ACTION_EXTRACT_PTX (1 << 10)
+
+enum nv_image_kind
+{
+  NV_IMAGE_CUBIN,
+  NV_IMAGE_PTX
+};
+
+struct nv_image
+{
+  enum nv_image_kind kind;
+  char *origin;			/* Input file name.  */
+  char *label;			/* Section name, or "cubin".  */
+  unsigned int sm;
+  unsigned int bits;
+  unsigned int elf_class;
+  unsigned int code_version;
+  unsigned long long flags;
+  bfd_byte *data;		/* Payload, owned.  */
+  bfd_size_type size;
+  unsigned int kind_index;	/* 1-based index among images of this kind.  */
+};
+
+static struct nv_image *images;
+static unsigned int num_images;
+static unsigned int max_images;
+
+static int actions;
+static const char *arch_filter;
+static const char *output_dir = ".";
+static const char *target_option;
+static bool legacy_fatbin;
+
+static void
+add_image (enum nv_image_kind kind, const char *origin, const char *label,
+	   unsigned int sm, unsigned int bits, unsigned int elf_class,
+	   unsigned int code_version, unsigned long long flags,
+	   const bfd_byte *data, bfd_size_type size)
+{
+  struct nv_image *im;
+  bfd_byte *copy;
+
+  copy = xmalloc (size > 0 ? size : 1);
+  if (size > 0)
+    memcpy (copy, data, size);
+
+  if (num_images == max_images)
+    {
+      max_images = max_images ? max_images * 2 : 16;
+      images = xrealloc (images, max_images * sizeof (*images));
+    }
+
+  im = &images[num_images++];
+  memset (im, 0, sizeof (*im));
+  im->kind = kind;
+  im->origin = xstrdup (origin);
+  im->label = xstrdup (label ? label : "");
+  im->sm = sm;
+  im->bits = bits;
+  im->elf_class = elf_class;
+  im->code_version = code_version;
+  im->flags = flags;
+  im->data = copy;
+  im->size = size;
+
+  {
+    unsigned int i, n = 0;
+
+    for (i = 0; i < num_images - 1; i++)
+      if (images[i].kind == kind
+	  && strcmp (images[i].origin, origin) == 0)
+	n++;
+    im->kind_index = n + 1;
+  }
+}
+
+/* Little-endian readers.  */
+
+static unsigned int
+get16 (const bfd_byte *p)
+{
+  return ((unsigned int) p[0] | ((unsigned int) p[1] << 8));
+}
+
+static unsigned int
+get32 (const bfd_byte *p)
+{
+  return ((unsigned int) p[0]
+	  | ((unsigned int) p[1] << 8)
+	  | ((unsigned int) p[2] << 16)
+	  | ((unsigned int) p[3] << 24));
+}
+
+static unsigned long long
+get64 (const bfd_byte *p)
+{
+  return ((unsigned long long) get32 (p)
+	  | ((unsigned long long) get32 (p + 4) << 32));
+}
+
+/* Fill in the cubin-specific fields of IM from its ELF header.  Returns
+   false if DATA does not hold a complete ELF header.  */
+
+static bool
+parse_cubin_header (struct nv_image *im)
+{
+  const bfd_byte *d = im->data;
+  bfd_size_type n = im->size;
+
+  if (n < 52 || memcmp (d, "\177ELF", 4) != 0)
+    return false;
+
+  im->elf_class = d[EI_CLASS];
+  if (im->elf_class != ELFCLASS32 && im->elf_class != ELFCLASS64)
+    return false;
+
+  if (im->elf_class == ELFCLASS64)
+    {
+      if (n < 64)
+	return false;
+      im->flags = get32 (d + 48);
+      im->code_version = get32 (d + 20);
+    }
+  else
+    {
+      im->flags = get32 (d + 36);
+      im->code_version = get32 (d + 20);
+    }
+
+  im->bits = (im->elf_class == ELFCLASS64 ? 64 : 32);
+  im->sm = im->flags & EF_CUDA_SASS_MACH;
+  if (im->sm == 0)
+    im->sm = (im->flags & EF_CUDA_VIRTUAL_MACH) >> EF_CUDA_VIRTUAL_MACH_SHIFT;
+
+  return true;
+}
+
+static bool
+is_cubin_data (const bfd_byte *data, bfd_size_type size)
+{
+  if (size < 52 || memcmp (data, "\177ELF", 4) != 0)
+    return false;
+  if (data[EI_CLASS] != ELFCLASS32 && data[EI_CLASS] != ELFCLASS64)
+    return false;
+  return get16 (data + 18) == EM_CUDA;
+}
+
+/* Bytes of an in-memory BFD.  */
+
+struct memfile
+{
+  const bfd_byte *data;
+  bfd_size_type size;
+};
+
+static void *
+mem_open (bfd *nbfd ATTRIBUTE_UNUSED, void *closure)
+{
+  return closure;
+}
+
+static file_ptr
+mem_pread (bfd *nbfd ATTRIBUTE_UNUSED, void *stream, void *buf,
+	   file_ptr nbytes, file_ptr offset)
+{
+  struct memfile *m = (struct memfile *) stream;
+
+  if (offset < 0 || (bfd_size_type) offset >= m->size)
+    return 0;
+  if ((bfd_size_type) offset + nbytes > m->size)
+    nbytes = m->size - (bfd_size_type) offset;
+  memcpy (buf, m->data + offset, nbytes);
+  return nbytes;
+}
+
+static int
+mem_close (bfd *nbfd ATTRIBUTE_UNUSED, void *closure ATTRIBUTE_UNUSED)
+{
+  return 0;
+}
+
+static int
+mem_stat (bfd *nbfd ATTRIBUTE_UNUSED, void *stream, struct stat *sb)
+{
+  memset (sb, 0, sizeof (*sb));
+  sb->st_size = ((struct memfile *) stream)->size;
+  return 0;
+}
+
+static int ATTRIBUTE_PRINTF_3
+fprintf_styled (void *stream, enum disassembler_style style ATTRIBUTE_UNUSED,
+		const char *format, ...)
+{
+  va_list args;
+  int ret;
+
+  va_start (args, format);
+  ret = vfprintf ((FILE *) stream, format, args);
+  va_end (args);
+  return ret;
+}
+
+static bfd *
+open_memory_bfd (const char *name, const char *target,
+		 const bfd_byte *data, bfd_size_type size,
+		 struct memfile *mem)
+{
+  bfd *abfd;
+
+  mem->data = data;
+  mem->size = size;
+
+  abfd = bfd_openr_iovec (name, target, mem_open, mem, mem_pread,
+			  mem_close, mem_stat);
+  if (abfd == NULL)
+    return NULL;
+
+  if (!bfd_check_format (abfd, bfd_object))
+    {
+      bfd_close (abfd);
+      return NULL;
+    }
+  return abfd;
+}
+
+static const char *
+cubin_target_name (unsigned int elf_class)
+{
+  return elf_class == ELFCLASS64 ? "elf64-nvidia" : "elf32-nvidia";
+}
+
+/* Return true if DATA holds a plausible new-style fatbin container and
+   store its total size in *TOTAL.  */
+
+static bool
+valid_fatbin (const bfd_byte *data, bfd_size_type size, bfd_size_type *total)
+{
+  unsigned int version, header_size;
+  unsigned long long fat_size;
+
+  if (size < 16 || get32 (data) != NVIDIA_FATBIN_MAGIC)
+    return false;
+
+  version = get16 (data + 4);
+  header_size = get16 (data + 6);
+  fat_size = get64 (data + 8);
+
+  if (version != 1 || header_size < 16 || (bfd_size_type) header_size > size)
+    return false;
+  if (fat_size > size - 16)
+    return false;
+  if (total != NULL)
+    *total = 16 + (bfd_size_type) fat_size;
+  return true;
+}
+
+/* Collect the images of one fatbin container.  */
+
+static void
+process_fatbin_blob (const bfd_byte *data, bfd_size_type size,
+		     const char *origin, const char *label)
+{
+  struct memfile mem;
+  bfd *fb;
+  asection *sec;
+
+  if (!valid_fatbin (data, size, NULL))
+    {
+      non_fatal (_("%s: invalid fatbin container in %s"), origin, label);
+      return;
+    }
+
+  fb = open_memory_bfd (origin, "nvidia-fatbin", data, size, &mem);
+  if (fb == NULL)
+    {
+      non_fatal (_("%s: cannot read fatbin container in %s"),
+		 origin, label);
+      return;
+    }
+
+  for (sec = fb->sections; sec != NULL; sec = sec->next)
+    {
+      struct nvidia_fatbin_entry info;
+      bfd_byte *buf;
+      enum nv_image_kind kind;
+      bfd_size_type len;
+      unsigned int sm = 0, bits = 0, elf_class = 0, version = 0;
+      unsigned long long flags = 0;
+      struct nv_image tmp;
+
+      if (!bfd_nvidia_fatbin_entry_info (sec, &info))
+	continue;
+
+      len = info.size;
+      buf = xmalloc (len > 0 ? len : 1);
+      if (len > 0 && !bfd_get_section_contents (fb, sec, buf, 0, len))
+	{
+	  free (buf);
+	  non_fatal (_("%s: cannot read section %s"), origin, sec->name);
+	  continue;
+	}
+
+      kind = (info.kind == NVIDIA_FATBIN_KIND_PTX
+	      ? NV_IMAGE_PTX : NV_IMAGE_CUBIN);
+      sm = info.sm;
+      bits = info.elf_bits;
+      flags = info.flags;
+
+      memset (&tmp, 0, sizeof (tmp));
+      tmp.data = buf;
+      tmp.size = len;
+      if (kind == NV_IMAGE_CUBIN && parse_cubin_header (&tmp))
+	{
+	  elf_class = tmp.elf_class;
+	  bits = tmp.bits;
+	  version = tmp.code_version;
+	  if (tmp.sm != 0)
+	    sm = tmp.sm;
+	  flags = tmp.flags;
+	}
+      else if (kind == NV_IMAGE_PTX)
+	{
+	  /* PTX payloads are NUL terminated; the text is what counts.  */
+	  bfd_byte *nul = memchr (buf, 0, len);
+
+	  if (nul != NULL)
+	    len = nul - buf;
+	}
+
+      /* The BFD section of an uncompressed image is trimmed to the ELF
+	 size; NVIDIA's tool extracts the stored payload, which includes
+	 the padding to the 8-byte boundary.  Copy from the blob in that
+	 case so that extraction is byte-identical.  */
+      if (kind == NV_IMAGE_CUBIN && info.compression == 0
+	  && info.payload_offset <= size
+	  && info.payload_size <= size - info.payload_offset)
+	{
+	  add_image (kind, origin, sec->name, sm, bits, elf_class, version,
+		     flags, data + info.payload_offset, info.payload_size);
+	  free (buf);
+	  continue;
+	}
+
+      add_image (kind, origin, sec->name, sm, bits, elf_class, version,
+		 flags, buf, len);
+      free (buf);
+    }
+
+  bfd_close (fb);
+}
+
+/* Blobs seen in the current host ELF, used to reconcile the section scan
+   with the .nvFatBinSegment wrappers, which point at the same blobs.  */
+
+struct seen_blob
+{
+  asection *sec;
+  bfd_size_type off;
+};
+
+static struct seen_blob seen_blobs[256];
+static unsigned int num_seen_blobs;
+
+static bool
+blob_was_seen (asection *sec, bfd_size_type off)
+{
+  unsigned int i;
+
+  for (i = 0; i < num_seen_blobs; i++)
+    if (seen_blobs[i].sec == sec && seen_blobs[i].off == off)
+      return true;
+
+  if (num_seen_blobs < sizeof (seen_blobs) / sizeof (seen_blobs[0]))
+    {
+      seen_blobs[num_seen_blobs].sec = sec;
+      seen_blobs[num_seen_blobs].off = off;
+      num_seen_blobs++;
+    }
+  return false;
+}
+
+/* Process a fatbin blob found in SECTION at OFF.  */
+
+static void
+process_blob_at (bfd *abfd, asection *sec, bfd_size_type off,
+		 const char *origin)
+{
+  bfd_byte *contents;
+  bfd_size_type size = bfd_section_size (sec);
+  bfd_size_type total;
+
+  if (size == 0 || blob_was_seen (sec, off))
+    return;
+
+  contents = xmalloc (size);
+  if (!bfd_get_section_contents (abfd, sec, contents, 0, size))
+    {
+      free (contents);
+      return;
+    }
+
+  if (off < size && valid_fatbin (contents + off, size - off, &total))
+    process_fatbin_blob (contents + off, total, origin, sec->name);
+
+  free (contents);
+}
+
+/* Host ELF: scan .nv_fatbin and __nv_relfatbin for containers, and use
+   .nvFatBinSegment wrappers as a cross-check.  */
+
+static void
+process_host_elf (bfd *abfd, const char *origin)
+{
+  asection *sec;
+  int ptr_size = (bfd_get_arch_size (abfd) == 64 ? 8 : 4);
+
+  num_seen_blobs = 0;
+
+  for (sec = abfd->sections; sec != NULL; sec = sec->next)
+    {
+      bfd_size_type size;
+      bfd_byte *contents;
+      bfd_size_type off;
+
+      if (strcmp (sec->name, ".nv_fatbin") != 0
+	  && strcmp (sec->name, "__nv_relfatbin") != 0)
+	continue;
+
+      size = bfd_section_size (sec);
+      if (size < 16)
+	continue;
+      contents = xmalloc (size);
+      if (!bfd_get_section_contents (abfd, sec, contents, 0, size))
+	{
+	  free (contents);
+	  continue;
+	}
+
+      for (off = 0; off + 16 <= size; off += 4)
+	{
+	  bfd_size_type total;
+
+	  if (get32 (contents + off) != NVIDIA_FATBIN_MAGIC)
+	    continue;
+	  if (!valid_fatbin (contents + off, size - off, &total))
+	    continue;
+	  if (!blob_was_seen (sec, off))
+	    process_fatbin_blob (contents + off, total, origin, sec->name);
+	  off += (total > 0 ? total - 4 : 0);
+	}
+
+      free (contents);
+    }
+
+  /* The wrappers are advisory: in relocatable objects and shared
+     libraries the pointer is frequently relocated or still zero in the
+     file.  Only follow one that resolves to file contents.  */
+  for (sec = abfd->sections; sec != NULL; sec = sec->next)
+    {
+      bfd_size_type size, off;
+      bfd_byte *contents;
+      bfd_size_type rec_size = 8 + 2 * ptr_size;
+
+      if (strcmp (sec->name, ".nvFatBinSegment") != 0)
+	continue;
+
+      size = bfd_section_size (sec);
+      if (size < rec_size)
+	continue;
+      contents = xmalloc (size);
+      if (!bfd_get_section_contents (abfd, sec, contents, 0, size))
+	{
+	  free (contents);
+	  continue;
+	}
+
+      for (off = 0; off + rec_size <= size; off += rec_size)
+	{
+	  unsigned long long vma;
+	  asection *target;
+
+	  if (get32 (contents + off) != NVIDIA_FATBIN_WRAPPER_MAGIC)
+	    continue;
+	  vma = (ptr_size == 8
+		 ? get64 (contents + off + 8)
+		 : get32 (contents + off + 8));
+	  if (vma == 0)
+	    continue;
+
+	  for (target = abfd->sections; target != NULL; target = target->next)
+	    if ((target->flags & SEC_HAS_CONTENTS) != 0
+		&& bfd_section_vma (target) != 0
+		&& vma >= bfd_section_vma (target)
+		&& vma - bfd_section_vma (target) < bfd_section_size (target))
+	      {
+		process_blob_at (abfd, target,
+				 vma - bfd_section_vma (target), origin);
+		break;
+	      }
+	}
+
+      free (contents);
+    }
+}
+
+/* Print the fatbin banner that precedes an image.  */
+
+static void
+print_banner (const struct nv_image *im)
+{
+  printf (_("Fatbin %s code:\n"), im->kind == NV_IMAGE_CUBIN ? "elf" : "ptx");
+  printf ("================\n");
+  if (im->sm != 0)
+    printf (_("arch = sm_%u\n"), im->sm);
+  if (im->code_version != 0)
+    printf (_("code version = [%u,%u]\n"),
+	    im->code_version / 10, im->code_version % 10);
+  if (im->bits != 0)
+    printf (_("compile_size = %ubit\n"), im->bits);
+  printf ("\n");
+}
+
+/* Dump section headers.  */
+
+static void
+dump_section_headers (bfd *abfd)
+{
+  asection *sec;
+  unsigned int i;
+
+  printf (_("Sections:\n"));
+  printf (_("Idx Name                  Size      VMA               File off  Algn\n"));
+
+  for (sec = abfd->sections, i = 0; sec != NULL; sec = sec->next, i++)
+    printf ("%3u %-20s %08llx  %016llx  %08llx  %2u\n",
+	    i, sec->name,
+	    (unsigned long long) bfd_section_size (sec),
+	    (unsigned long long) bfd_section_vma (sec),
+	    (unsigned long long) sec->filepos,
+	    sec->alignment_power);
+}
+
+static void
+dump_symbols (bfd *abfd)
+{
+  asymbol **syms;
+  long count, i;
+
+  count = bfd_get_symtab_upper_bound (abfd);
+  if (count <= 0)
+    {
+      printf (_("no symbols\n"));
+      return;
+    }
+  syms = xmalloc (count);
+  count = bfd_canonicalize_symtab (abfd, syms);
+
+  printf (_("SYMBOL TABLE:\n"));
+  for (i = 0; i < count; i++)
+    {
+      asymbol *sym = syms[i];
+      const char *name = sym->name ? sym->name : "";
+
+      printf ("%016llx %-5s %-6s %s\n",
+	      (unsigned long long) sym->value,
+	      (sym->flags & BSF_LOCAL) ? "l" :
+	      (sym->flags & BSF_GLOBAL) ? "g" : " ",
+	      (sym->flags & BSF_FUNCTION) ? "FUNC" :
+	      (sym->flags & BSF_OBJECT) ? "OBJECT" : "NOTYPE",
+	      name);
+    }
+  free (syms);
+}
+
+static void
+dump_relocs (bfd *abfd)
+{
+  asection *sec;
+  asymbol **syms;
+  long symcount;
+
+  symcount = bfd_get_symtab_upper_bound (abfd);
+  if (symcount <= 0)
+    return;
+  syms = xmalloc (symcount);
+  symcount = bfd_canonicalize_symtab (abfd, syms);
+
+  for (sec = abfd->sections; sec != NULL; sec = sec->next)
+    {
+      arelent **relpp;
+      long relcount, i;
+      bfd_size_type upper;
+
+      if ((sec->flags & SEC_RELOC) == 0)
+	continue;
+
+      upper = bfd_get_reloc_upper_bound (abfd, sec);
+      if (upper <= 0)
+	continue;
+      relpp = xmalloc (upper);
+      relcount = bfd_canonicalize_reloc (abfd, sec, relpp, syms);
+      if (relcount <= 0)
+	{
+	  free (relpp);
+	  continue;
+	}
+
+      printf (_("\nRELOCATION RECORDS FOR [%s]:\n"), sec->name);
+      printf (_("OFFSET   TYPE              VALUE\n"));
+      for (i = 0; i < relcount; i++)
+	{
+	  arelent *r = relpp[i];
+	  const char *name = (r->sym_ptr_ptr != NULL && *r->sym_ptr_ptr != NULL
+			      && (*r->sym_ptr_ptr)->name != NULL
+			      ? (*r->sym_ptr_ptr)->name : "*unknown*");
+
+	  printf ("%08llx %-17s %s\n",
+		  (unsigned long long) r->address,
+		  r->howto != NULL ? r->howto->name : "UNKNOWN", name);
+	}
+      free (relpp);
+    }
+  free (syms);
+}
+
+static void
+dump_contents (bfd *abfd)
+{
+  asection *sec;
+
+  for (sec = abfd->sections; sec != NULL; sec = sec->next)
+    {
+      bfd_size_type size = bfd_section_size (sec);
+      bfd_byte *buf;
+      bfd_size_type off;
+
+      if (size == 0 || (sec->flags & SEC_HAS_CONTENTS) == 0)
+	continue;
+      buf = xmalloc (size);
+      if (!bfd_get_section_contents (abfd, sec, buf, 0, size))
+	{
+	  free (buf);
+	  continue;
+	}
+
+      printf (_("\nContents of section %s:\n"), sec->name);
+      for (off = 0; off < size; off += 16)
+	{
+	  bfd_size_type i, n = size - off;
+	  unsigned long long addr = bfd_section_vma (sec) + off;
+
+	  if (n > 16)
+	    n = 16;
+	  printf (" %08llx ", addr);
+	  for (i = 0; i < 16; i++)
+	    {
+	      if (i < n)
+		printf ("%02x", buf[off + i]);
+	      else
+		printf ("  ");
+	      if (i == 7)
+		putchar (' ');
+	    }
+	  printf ("  ");
+	  for (i = 0; i < n; i++)
+	    {
+	      unsigned char c = buf[off + i];
+	      putchar (ISPRINT (c) ? c : '.');
+	    }
+	  putchar ('\n');
+	}
+      free (buf);
+    }
+}
+
+/* The read callback used by the disassembler works on INFO->buffer.  */
+
+static void
+dump_sass (const struct nv_image *im)
+{
+  struct memfile mem;
+  bfd *abfd;
+  asymbol **syms;
+  long symcount, i;
+  disassembler_ftype disassemble_fn;
+  unsigned int insn_width;
+
+  abfd = open_memory_bfd (im->origin,
+			  cubin_target_name (im->elf_class ? im->elf_class
+					     : ELFCLASS32),
+			  im->data, im->size, &mem);
+  if (abfd == NULL)
+    {
+      non_fatal (_("%s: cannot open cubin"), im->origin);
+      return;
+    }
+
+  disassemble_fn = disassembler (bfd_get_arch (abfd), bfd_big_endian (abfd),
+				 bfd_get_mach (abfd), abfd);
+  if (disassemble_fn == NULL)
+    {
+      non_fatal (_("%s: no disassembler for machine %s"),
+		 im->origin, bfd_printable_arch_mach (bfd_get_arch (abfd), 0));
+      bfd_close (abfd);
+      return;
+    }
+
+  symcount = bfd_get_symtab_upper_bound (abfd);
+  syms = NULL;
+  if (symcount > 0)
+    {
+      syms = xmalloc (symcount);
+      symcount = bfd_canonicalize_symtab (abfd, syms);
+    }
+
+  insn_width = (bfd_get_mach (abfd) >= 70 ? 16 : 8);
+
+  printf (_("code for sm_%u\n"), (unsigned int) bfd_get_mach (abfd));
+
+  for (i = 0; i < symcount; i++)
+    {
+      asymbol *sym = syms[i];
+      asection *sec = sym->section;
+      bfd_byte *buf;
+      bfd_size_type size, off;
+      disassemble_info info;
+
+      if ((sym->flags & BSF_FUNCTION) == 0
+	  || sec == NULL
+	  || strncmp (sec->name, ".text", 5) != 0
+	  || (sec->flags & SEC_HAS_CONTENTS) == 0)
+	continue;
+
+      size = bfd_section_size (sec);
+      if (size < (bfd_size_type) insn_width)
+	continue;
+      buf = xmalloc (size);
+      if (!bfd_get_section_contents (abfd, sec, buf, 0, size))
+	{
+	  free (buf);
+	  continue;
+	}
+
+      printf ("\tFunction : %s\n", sym->name ? sym->name : "");
+
+      init_disassemble_info (&info, stdout,
+			     (fprintf_ftype) fprintf,
+			     (fprintf_styled_ftype) fprintf_styled);
+      info.arch = bfd_get_arch (abfd);
+      info.mach = bfd_get_mach (abfd);
+      info.endian = info.display_endian = BFD_ENDIAN_LITTLE;
+      info.buffer = buf;
+      info.buffer_length = size;
+      info.read_memory_func = buffer_read_memory;
+      info.memory_error_func = perror_memory;
+      info.print_address_func = generic_print_address;
+      info.application_data = NULL;
+      info.disassembler_options = NULL;
+      info.disassembler_needs_relocs = false;
+
+      for (off = 0; off + insn_width <= size; off += insn_width)
+	{
+	  int n;
+
+	  printf ("            /*%04llx*/ ", (unsigned long long) off);
+	  n = (*disassemble_fn) (off, &info);
+	  if (n <= 0)
+	    break;
+	  printf (";\n");
+	}
+
+      free (buf);
+    }
+
+  free (syms);
+  bfd_close (abfd);
+}
+
+/* Write one image to OUTPUT_DIR.  */
+
+static void
+extract_image (const struct nv_image *im)
+{
+  const char *base = lbasename (im->origin);
+  char *stem;
+  char *path;
+  const char *ext;
+  FILE *f;
+  char *dot;
+
+  stem = xstrdup (base);
+  dot = strrchr (stem, '.');
+  if (dot != NULL && dot != stem)
+    *dot = 0;
+
+  ext = (im->kind == NV_IMAGE_CUBIN ? "cubin" : "ptx");
+  path = xmalloc (strlen (output_dir) + strlen (stem) + 64);
+  sprintf (path, "%s/%s.%u.sm_%u.%s", output_dir, stem,
+	   im->kind_index, im->sm, ext);
+
+  f = fopen (path, "wb");
+  if (f == NULL)
+    {
+      non_fatal (_("%s: cannot create %s"), program_name, path);
+      free (path);
+      free (stem);
+      return;
+    }
+
+  if (im->size > 0 && fwrite (im->data, 1, im->size, f) != im->size)
+    non_fatal (_("%s: write error on %s"), program_name, path);
+  fclose (f);
+  printf (_("%s: wrote %s\n"), program_name, path);
+
+  free (path);
+  free (stem);
+}
+
+static void
+process_image (const struct nv_image *im)
+{
+  struct memfile mem;
+  bfd *abfd;
+
+  if (arch_filter != NULL)
+    {
+      unsigned int want;
+
+      if (sscanf (arch_filter, "sm_%u", &want) == 1 && want != im->sm)
+	return;
+    }
+
+  if (actions & (ACTION_LIST | ACTION_LIST_PTX))
+    {
+      if ((im->kind == NV_IMAGE_CUBIN && (actions & ACTION_LIST))
+	  || (im->kind == NV_IMAGE_PTX && (actions & ACTION_LIST_PTX)))
+	print_banner (im);
+    }
+
+  if (im->kind == NV_IMAGE_PTX)
+    {
+      if (actions & ACTION_DUMP_PTX)
+	{
+	  if (im->size > 0)
+	    fwrite (im->data, 1, im->size, stdout);
+	  putchar ('\n');
+	}
+      if (actions & ACTION_EXTRACT_PTX)
+	extract_image (im);
+      return;
+    }
+
+  if (actions & ACTION_EXTRACT)
+    extract_image (im);
+
+  if (actions & ACTION_SASS)
+    {
+      dump_sass (im);
+      return;
+    }
+
+  if ((actions & (ACTION_DUMP_ELF | ACTION_SECTIONS | ACTION_SYMBOLS
+		  | ACTION_RELOCS | ACTION_CONTENTS)) == 0)
+    return;
+
+  abfd = open_memory_bfd (im->origin, cubin_target_name (im->elf_class),
+			  im->data, im->size, &mem);
+  if (abfd == NULL)
+    {
+      non_fatal (_("%s: cannot read cubin"), im->origin);
+      return;
+    }
+
+  if (actions & ACTION_DUMP_ELF)
+    {
+      print_banner (im);
+      printf (_("ELF header: %s\n"), bfd_get_filename (abfd));
+      printf (_("  format: %s\n"), abfd->xvec->name);
+      printf (_("  architecture: %s\n"),
+	      bfd_printable_arch_mach (bfd_get_arch (abfd),
+				       bfd_get_mach (abfd)));
+      printf (_("  start address: 0x%llx\n"),
+	      (unsigned long long) bfd_get_start_address (abfd));
+    }
+
+  if (actions & (ACTION_DUMP_ELF | ACTION_SECTIONS))
+    dump_section_headers (abfd);
+
+  if (actions & (ACTION_DUMP_ELF | ACTION_SYMBOLS))
+    dump_symbols (abfd);
+
+  if (actions & (ACTION_DUMP_ELF | ACTION_RELOCS))
+    dump_relocs (abfd);
+
+  if (actions & (ACTION_DUMP_ELF | ACTION_CONTENTS))
+    dump_contents (abfd);
+
+  bfd_close (abfd);
+}
+
+/* Read a whole input file.  */
+
+static bool
+read_file (const char *name, bfd_byte **data, bfd_size_type *size)
+{
+  FILE *f;
+  long len;
+  bfd_byte *buf;
+
+  f = fopen (name, "rb");
+  if (f == NULL)
+    return false;
+  if (fseek (f, 0, SEEK_END) != 0)
+    {
+      fclose (f);
+      return false;
+    }
+  len = ftell (f);
+  if (len < 0)
+    {
+      fclose (f);
+      return false;
+    }
+  if (fseek (f, 0, SEEK_SET) != 0)
+    {
+      fclose (f);
+      return false;
+    }
+  buf = xmalloc (len > 0 ? len : 1);
+  if (len > 0 && fread (buf, 1, len, f) != (size_t) len)
+    {
+      free (buf);
+      fclose (f);
+      return false;
+    }
+  fclose (f);
+  *data = buf;
+  *size = len;
+  return true;
+}
+
+/* Classify and process one input file.  */
+
+static bool
+process_file (const char *name)
+{
+  bfd *abfd;
+  bfd_byte *data = NULL;
+  bfd_size_type size = 0;
+
+  if (!read_file (name, &data, &size))
+    {
+      non_fatal (_("%s: cannot open %s"), program_name, name);
+      return false;
+    }
+
+  /* A standalone fatbin or cubin does not need a host BFD.  */
+  if (is_cubin_data (data, size))
+    {
+      struct nv_image im;
+
+      memset (&im, 0, sizeof (im));
+      im.kind = NV_IMAGE_CUBIN;
+      im.origin = (char *) name;
+      im.label = (char *) "cubin";
+      im.data = data;
+      im.size = size;
+      if (parse_cubin_header (&im))
+	{
+	  add_image (NV_IMAGE_CUBIN, name, "cubin", im.sm, im.bits,
+		     im.elf_class, im.code_version, im.flags, data, size);
+	  free (data);
+	  return true;
+	}
+    }
+
+  if (valid_fatbin (data, size, NULL))
+    {
+      process_fatbin_blob (data, size, name, "input");
+      free (data);
+      return true;
+    }
+
+  if (size >= 4 && get32 (data) == NVIDIA_LEGACY_FATBIN_MAGIC)
+    {
+      if (legacy_fatbin)
+	non_fatal (_("%s: legacy __cudaFatCudaBinary containers are not "
+		     "supported"), name);
+      else
+	non_fatal (_("%s: legacy __cudaFatCudaBinary container "
+		     "(use --legacy-fatbin to acknowledge)"), name);
+      free (data);
+      return false;
+    }
+
+  free (data);
+
+  abfd = bfd_openr (name, target_option);
+  if (abfd == NULL)
+    {
+      non_fatal (_("%s: cannot open %s"), program_name, name);
+      return false;
+    }
+
+  if (!bfd_check_format (abfd, bfd_object))
+    {
+      non_fatal (_("%s: %s: file format not recognized"),
+		 program_name, name);
+      bfd_close (abfd);
+      return false;
+    }
+
+  process_host_elf (abfd, name);
+  bfd_close (abfd);
+  return true;
+}
+
+static void
+usage (FILE *stream, int status)
+{
+  fprintf (stream, _("Usage: %s [option(s)] file(s)\n"), program_name);
+  fprintf (stream, _("Display and extract information from NVIDIA cubin and "
+		     "fatbin files\n"));
+  fprintf (stream, _(" The options are:\n\
+  -l, --list-elf            List embedded ELF (cubin) images\n\
+  -f, --dump-elf            Dump the ELF information of each image\n\
+  -h, --section-headers     Dump section headers\n\
+  -t, --symbols             Dump the symbol table\n\
+  -r, --reloc               Dump relocations\n\
+  -s, --full-contents       Dump section contents\n\
+  -x, --extract-elf         Extract cubin images to files\n\
+      --dump-cubin          Extract cubin images to files\n\
+      --dump-ptx            Print PTX images\n\
+      --list-ptx            List PTX images\n\
+      --extract-ptx         Extract PTX images to files\n\
+      --sass                Disassemble SASS code\n\
+  -a, --arch=sm_NN          Restrict to images for one SM version\n\
+  -o, --output=DIR          Directory for extracted files (default: .)\n\
+  -b, --target=BFDNAME      Specify the input object format\n\
+      --legacy-fatbin       Acknowledge unsupported legacy fatbins\n\
+  -V, --version             Display the program version\n\
+  -H, --help                Display this information\n"));
+  fprintf (stream, _("\nReport bugs to <%s>.\n"), REPORT_BUGS_TO);
+  exit (status);
+}
+
+int
+main (int argc, char **argv)
+{
+  int c;
+  static struct option long_options[] =
+  {
+    {"list-elf", no_argument, 0, 'l'},
+    {"dump-elf", no_argument, 0, 'f'},
+    {"section-headers", no_argument, 0, 'h'},
+    {"symbols", no_argument, 0, 't'},
+    {"syms", no_argument, 0, 't'},
+    {"reloc", no_argument, 0, 'r'},
+    {"full-contents", no_argument, 0, 's'},
+    {"extract-elf", no_argument, 0, 'x'},
+    {"dump-cubin", no_argument, 0, 1001},
+    {"dump-ptx", no_argument, 0, 1002},
+    {"list-ptx", no_argument, 0, 1003},
+    {"extract-ptx", no_argument, 0, 1004},
+    {"sass", no_argument, 0, 1005},
+    {"arch", required_argument, 0, 'a'},
+    {"gpu-architecture", required_argument, 0, 'a'},
+    {"output", required_argument, 0, 'o'},
+    {"target", required_argument, 0, 'b'},
+    {"legacy-fatbin", no_argument, 0, 1006},
+    {"version", no_argument, 0, 'V'},
+    {"help", no_argument, 0, 'H'},
+    {0, no_argument, 0, 0}
+  };
+
+  program_name = argv[0];
+  xmalloc_set_program_name (program_name);
+  bfd_set_error_program_name (program_name);
+
+  bfd_init ();
+  set_default_bfd_target ();
+
+  /* NVIDIA's tool spells some long options with a single dash.  Accept
+     those spellings by rewriting the few exact tokens before getopt.  */
+  {
+    static const struct { const char *from; const char *to; } aliases[] =
+      {
+	{ "-sass", "--sass" },
+	{ "-lelf", "--list-elf" },
+	{ "-lptx", "--list-ptx" },
+	{ "-xelf", "--extract-elf" },
+	{ "-xptx", "--extract-ptx" },
+	{ "-elf", "--dump-elf" },
+	{ "-ptx", "--dump-ptx" },
+	{ "-cubin", "--dump-cubin" },
+      };
+    int i, j;
+
+    for (i = 1; i < argc; i++)
+      for (j = 0; j < (int) (sizeof (aliases) / sizeof (aliases[0])); j++)
+	if (strcmp (argv[i], aliases[j].from) == 0)
+	  {
+	    argv[i] = (char *) aliases[j].to;
+	    break;
+	  }
+  }
+
+  while ((c = getopt_long (argc, argv, "lfhtrsxa:o:b:VH", long_options,
+			   (int *) 0)) != EOF)
+    {
+      switch (c)
+	{
+	case 'l':
+	  actions |= ACTION_LIST;
+	  break;
+	case 'f':
+	  actions |= ACTION_DUMP_ELF;
+	  break;
+	case 'h':
+	  actions |= ACTION_SECTIONS;
+	  break;
+	case 't':
+	  actions |= ACTION_SYMBOLS;
+	  break;
+	case 'r':
+	  actions |= ACTION_RELOCS;
+	  break;
+	case 's':
+	  actions |= ACTION_CONTENTS;
+	  break;
+	case 'x':
+	  actions |= ACTION_EXTRACT;
+	  break;
+	case 1001:
+	  actions |= ACTION_EXTRACT;
+	  break;
+	case 1002:
+	  actions |= ACTION_DUMP_PTX;
+	  break;
+	case 1003:
+	  actions |= ACTION_LIST_PTX;
+	  break;
+	case 1004:
+	  actions |= ACTION_EXTRACT_PTX;
+	  break;
+	case 1005:
+	  actions |= ACTION_SASS;
+	  break;
+	case 'a':
+	  arch_filter = optarg;
+	  break;
+	case 'o':
+	  output_dir = optarg;
+	  break;
+	case 'b':
+	  target_option = optarg;
+	  break;
+	case 1006:
+	  legacy_fatbin = true;
+	  break;
+	case 'V':
+	  print_version ("cuobjdump");
+	  exit (0);
+	case 'H':
+	  usage (stdout, 0);
+	  break;
+	default:
+	  usage (stderr, 1);
+	  break;
+	}
+    }
+
+  if (optind >= argc)
+    usage (stderr, 1);
+
+  if (bfd_find_target ("nvidia-fatbin", NULL) == NULL
+      || bfd_find_target ("elf64-nvidia", NULL) == NULL)
+    {
+      non_fatal (_("%s: this binutils was built without NVIDIA format "
+		   "support"), program_name);
+      return 1;
+    }
+
+  /* With no action, list what the input contains.  */
+  if (actions == 0)
+    actions = ACTION_LIST | ACTION_LIST_PTX;
+
+  while (optind < argc)
+    process_file (argv[optind++]);
+
+  {
+    unsigned int i;
+
+    for (i = 0; i < num_images; i++)
+      process_image (&images[i]);
+
+    for (i = 0; i < num_images; i++)
+      {
+	free (images[i].origin);
+	free (images[i].label);
+	free (images[i].data);
+      }
+    free (images);
+  }
+
+  return 0;
+}

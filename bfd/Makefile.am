@@ -79,7 +79,7 @@ BFD32_LIBS = \
 	coff-bfd.lo compress.lo corefile.lo format.lo \
 	hash.lo libbfd.lo linker.lo merge.lo opncls.lo reloc.lo \
 	section.lo simple.lo stab-syms.lo stabs.lo syms.lo targets.lo \
-	binary.lo ihex.lo srec.lo tekhex.lo verilog.lo
+	binary.lo ihex.lo srec.lo tekhex.lo verilog.lo nvidia-fatbin.lo
 
 BFD64_LIBS = archive64.lo
 
@@ -88,7 +88,7 @@ BFD32_LIBS_CFILES = \
 	compress.c corefile.c format.c hash.c \
 	libbfd.c linker.c merge.c opncls.c reloc.c \
 	section.c simple.c stab-syms.c stabs.c syms.c targets.c \
-	binary.c ihex.c srec.c tekhex.c verilog.c
+	binary.c ihex.c srec.c tekhex.c verilog.c nvidia-fatbin.c
 
 BFD64_LIBS_CFILES = archive64.c
 
@@ -105,6 +105,7 @@ ALL_MACHINES = \
 	cpu-bpf.lo \
 	cpu-cr16.lo \
 	cpu-cris.lo \
+	cpu-cuda.lo \
 	cpu-crx.lo \
 	cpu-csky.lo \
 	cpu-d10v.lo \
@@ -188,6 +189,7 @@ ALL_MACHINES_CFILES = \
 	cpu-bpf.c \
 	cpu-cr16.c \
 	cpu-cris.c \
+	cpu-cuda.c \
 	cpu-crx.c \
 	cpu-csky.c \
 	cpu-d10v.c \
@@ -543,6 +545,7 @@ BFD64_BACKENDS = \
 	coff-x86_64.lo \
 	coff64-rs6000.lo \
 	elf32-aarch64.lo \
+	elf32-nvidia.lo \
 	elf32-ia64.lo \
 	elf32-kvx.lo \
 	elf32-loongarch.lo \
@@ -563,6 +566,7 @@ BFD64_BACKENDS = \
 	elf64-mips.lo \
 	elf64-mmix.lo \
 	elf64-nfp.lo \
+	elf64-nvidia.lo \
 	elf64-ppc.lo \
 	elf64-riscv.lo \
 	elf64-s390.lo \
@@ -688,6 +692,7 @@ SOURCE_CFILES = \
 
 BUILD_CFILES = \
 	elf32-aarch64.c elf64-aarch64.c \
+	elf32-nvidia.c elf64-nvidia.c \
 	elf32-kvx.c elf64-kvx.c \
 	elf32-ia64.c elf64-ia64.c \
 	elf32-loongarch.c elf64-loongarch.c \
@@ -848,6 +853,14 @@ elf32-aarch64.c : elfnn-aarch64.c
 	$(AM_V_GEN)$(SED) -e s/NN/32/g < $< >> $@
 
 elf64-aarch64.c : elfnn-aarch64.c
+	$(AM_V_at)echo "#line 1 \"$<\"" > $@
+	$(AM_V_GEN)$(SED) -e s/NN/64/g < $< >> $@
+
+elf32-nvidia.c : elfnn-nvidia.c
+	$(AM_V_at)echo "#line 1 \"$<\"" > $@
+	$(AM_V_GEN)$(SED) -e s/NN/32/g < $< >> $@
+
+elf64-nvidia.c : elfnn-nvidia.c
 	$(AM_V_at)echo "#line 1 \"$<\"" > $@
 	$(AM_V_GEN)$(SED) -e s/NN/64/g < $< >> $@
 

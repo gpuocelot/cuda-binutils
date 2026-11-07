@@ -1,0 +1,63 @@
+#   Copyright (C) 2026 Free Software Foundation, Inc.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin Street - Fifth Floor, Boston,
+# MA 02110-1301, USA.
+
+# Tests for objdump on NVIDIA cubin (EM_CUDA ELF) files.  The host
+# target of this build is irrelevant: the test runs only when the
+# binary was configured with the elfNN-nvidia target.
+
+if {![is_remote host] && [which $OBJDUMP] == 0} then {
+  perror "$OBJDUMP does not exist"
+  return
+}
+
+send_user "Version [binutil_version $OBJDUMP]"
+
+set outfile "tmpdir/nvidia-targets.out"
+remote_exec host "${OBJDUMP} -i" "" "/dev/null" "$outfile"
+set fi [open "$outfile" r]
+set targets [read $fi]
+close $fi
+if {![string match "*elf32-nvidia*" $targets]} {
+  unsupported "NVIDIA cubin target not configured in $OBJDUMP"
+  return
+}
+
+set cubin "$srcdir/$subdir/cubin-sample.cubin"
+
+foreach opt {f h r} {
+  set testname "objdump -$opt on NVIDIA cubin"
+  set dumpfile "$srcdir/$subdir/cubin-$opt.d"
+  remote_exec host "${OBJDUMP} -$opt $cubin" "" "/dev/null" "$outfile"
+  if {[regexp_diff "$outfile" "$dumpfile"]} then {
+    fail $testname
+  } else {
+    pass $testname
+  }
+}
+
+# The ELF class and SM version must come from the file itself.
+set testname "objdump -f reports elf32-nvidia and sm_80"
+remote_exec host "${OBJDUMP} -f $cubin" "" "/dev/null" "$outfile"
+set fi [open "$outfile" r]
+set text [read $fi]
+close $fi
+if {[string match "*file format elf32-nvidia*" $text]
+    && [string match "*architecture: sm_80*" $text]} then {
+  pass $testname
+} else {
+  fail $testname
+}

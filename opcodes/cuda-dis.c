@@ -1,0 +1,213 @@
+/* Disassembler for NVIDIA SASS instructions in cubin objects.
+   Copyright (C) 2026 Free Software Foundation, Inc.
+
+   This file is part of the GNU opcodes library.
+
+   This library is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License as published by
+   the Free Software Foundation; either version 3, or (at your option)
+   any later version.
+
+   It is distributed in the hope that it will be useful, but WITHOUT
+   ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+   or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public
+   License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 51 Franklin Street - Fifth Floor, Boston,
+   MA 02110-1301, USA.  */
+
+/* The tables in cuda-sass-*.c are generated from the numeric encoding
+   facts of the architecture assembler tables; see
+   nvbinutils/tools/gen_sass_tables.py in the source distribution of this
+   port.  Volta and newer encode an instruction in 16 bytes; the low
+   word holds the 12-bit opcode.  Older families are not decoded yet.  */
+
+#include "sysdep.h"
+#include "disassemble.h"
+#include "opintl.h"
+
+#include "cuda-sass.h"
+
+static unsigned long long
+cuda_rd64 (const bfd_byte *p)
+{
+  return ((unsigned long long) p[0]
+	  | ((unsigned long long) p[1] << 8)
+	  | ((unsigned long long) p[2] << 16)
+	  | ((unsigned long long) p[3] << 24)
+	  | ((unsigned long long) p[4] << 32)
+	  | ((unsigned long long) p[5] << 40)
+	  | ((unsigned long long) p[6] << 48)
+	  | ((unsigned long long) p[7] << 56));
+}
+
+static const struct cuda_sass_table *
+cuda_table_for_mach (unsigned int mach)
+{
+  if (mach >= 70 && mach <= 74)
+    return &cuda_sass_gv10x_table;
+  if (mach == 75)
+    return &cuda_sass_tu10x_table;
+  if (mach >= 80 && mach <= 99)
+    return &cuda_sass_ga10x_table;
+  return NULL;
+}
+
+static const struct cuda_sass_insn *
+cuda_find_insn (const struct cuda_sass_table *table, unsigned int opcode)
+{
+  unsigned int lo = 0, hi = table->count;
+
+  while (lo < hi)
+    {
+      unsigned int mid = (lo + hi) / 2;
+      if (table->insns[mid].opcode == opcode)
+	return &table->insns[mid];
+      if (table->insns[mid].opcode < opcode)
+	lo = mid + 1;
+      else
+	hi = mid;
+    }
+  return NULL;
+}
+
+static unsigned long long
+cuda_field_value (const struct cuda_sass_operand *op,
+		  unsigned long long lw, unsigned long long hw)
+{
+  unsigned long long mask;
+  unsigned long long v;
+
+  mask = (op->width >= 64
+	  ? ~(unsigned long long) 0
+	  : (((unsigned long long) 1 << op->width) - 1));
+
+  if (op->hi < 64)
+    v = lw >> op->lo;
+  else if (op->lo >= 64)
+    v = hw >> (op->lo - 64);
+  else
+    /* The field crosses the LO/HI boundary.  */
+    v = (lw >> op->lo) | (hw << (64 - op->lo));
+
+  return v & mask;
+}
+
+static void
+cuda_print_operand (disassemble_info *info,
+		    const struct cuda_sass_insn *insn,
+		    const struct cuda_sass_operand *ops,
+		    unsigned int i,
+		    unsigned long long lw, unsigned long long hw)
+{
+  const struct cuda_sass_operand *op = &ops[i];
+
+  if (op->kind == CUDA_SASS_OP_GPR || op->kind == CUDA_SASS_OP_UGPR)
+    {
+      unsigned int v = cuda_field_value (op, lw, hw);
+      const char *prefix = op->kind == CUDA_SASS_OP_UGPR ? "UR" : "R";
+
+      if (i + 1 < insn->nops
+	  && ops[i + 1].kind == CUDA_SASS_OP_MEM
+	  && ops[i + 1].base == i)
+	{
+	  unsigned int off = cuda_field_value (&ops[i + 1], lw, hw);
+	  (*info->fprintf_func) (info->stream, "[%s%u+0x%x]",
+				 prefix, v, off);
+	  return;
+	}
+
+      if (v == 0xff)
+	(*info->fprintf_func) (info->stream, "RZ");
+      else
+	(*info->fprintf_func) (info->stream, "%s%u", prefix, v);
+    }
+  else if (op->kind == CUDA_SASS_OP_IMM || op->kind == CUDA_SASS_OP_BAR)
+    (*info->fprintf_func) (info->stream, "0x%llx",
+			   cuda_field_value (op, lw, hw));
+}
+
+int
+print_insn_cuda (bfd_vma pc, disassemble_info *info)
+{
+  bfd_byte buf[16];
+  unsigned long long lw, hw;
+  unsigned int opcode;
+  const struct cuda_sass_table *table;
+  const struct cuda_sass_insn *insn;
+  unsigned int i;
+  int status;
+  int printed = 0;
+  int width;
+
+  table = cuda_table_for_mach (info->mach);
+  width = (info->mach >= 70 ? 16 : 8);
+
+  status = (*info->read_memory_func) (pc, buf, width, info);
+  if (status != 0)
+    {
+      (*info->memory_error_func) (status, pc, info);
+      return -1;
+    }
+
+  lw = cuda_rd64 (buf);
+  hw = (width == 16 ? cuda_rd64 (buf + 8) : 0);
+
+  if (table == NULL)
+    {
+      /* No decoder for this generation; keep objdump usable by showing
+	 the raw encoding.  */
+      (*info->fprintf_func) (info->stream, ".word 0x%08llx",
+			     lw & 0xffffffffULL);
+      if (width == 16)
+	(*info->fprintf_func) (info->stream, ", 0x%08llx, 0x%08llx, 0x%08llx",
+			       lw >> 32,
+			       hw & 0xffffffffULL, hw >> 32);
+      else
+	(*info->fprintf_func) (info->stream, ", 0x%08llx", lw >> 32);
+      return width;
+    }
+
+  opcode = lw & 0xfff;
+  insn = cuda_find_insn (table, opcode);
+  if (insn == NULL)
+    {
+      (*info->fprintf_func) (info->stream, ".word 0x%08llx, 0x%08llx",
+			     lw, hw);
+      return width;
+    }
+
+  for (i = 0; i < insn->nops; i++)
+    {
+      const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+
+      if (op->kind != CUDA_SASS_OP_GUARD)
+	continue;
+      {
+	unsigned int v = cuda_field_value (op, lw, hw);
+	if (v != 7)
+	  (*info->fprintf_func) (info->stream, "@P%u ", v);
+      }
+    }
+
+  (*info->fprintf_func) (info->stream, "%s", insn->mnemonic);
+
+  for (i = 0; i < insn->nops; i++)
+    {
+      const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+
+      if (op->kind == CUDA_SASS_OP_GUARD
+	  || op->kind == CUDA_SASS_OP_IMPLICIT
+	  || op->kind == CUDA_SASS_OP_PRED)
+	continue;
+      if (op->kind == CUDA_SASS_OP_MEM && op->base != 0xff)
+	continue;
+      (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
+      cuda_print_operand (info, insn, table->ops + insn->first_op, i, lw, hw);
+      printed = 1;
+    }
+
+  return width;
+}

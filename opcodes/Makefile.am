@@ -60,6 +60,7 @@ BUILD_LIB_DEPS = @BUILD_LIB_DEPS@
 HFILES = \
 	aarch64-asm.h aarch64-dis.h aarch64-opc.h aarch64-tbl.h \
 	cris-desc.h cris-opc.h \
+	cuda-sass.h \
 	epiphany-desc.h epiphany-opc.h \
 	fr30-desc.h fr30-opc.h \
 	frv-desc.h frv-opc.h \
@@ -95,6 +96,10 @@ TARGET64_LIBOPCODES_CFILES = \
 	alpha-opc.c \
 	bpf-dis.c \
 	bpf-opc.c \
+	cuda-dis.c \
+	cuda-sass-ga10x.c \
+	cuda-sass-gv10x.c \
+	cuda-sass-tu10x.c \
 	ia64-dis.c \
 	ia64-opc.c \
 	loongarch-opc.c \

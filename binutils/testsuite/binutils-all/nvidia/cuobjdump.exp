@@ -1,0 +1,75 @@
+#   Copyright (C) 2026 Free Software Foundation, Inc.
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin Street - Fifth Floor, Boston,
+# MA 02110-1301, USA.
+
+# Tests for cuobjdump on fatbin containers and host ELF files with
+# .nv_fatbin sections.  Runs only when the NVIDIA BFD targets are
+# compiled in.
+
+if {![is_remote host] && [which $OBJDUMP] == 0} then {
+  perror "$OBJDUMP does not exist"
+  return
+}
+
+set CUOBJDUMP [file join [file dirname $OBJDUMP] cuobjdump]
+if {![file executable $CUOBJDUMP]} {
+  unsupported "cuobjdump not built"
+  return
+}
+
+send_user "Version [binutil_version $CUOBJDUMP]"
+
+set outfile "tmpdir/nvidia-targets.out"
+remote_exec host "${OBJDUMP} -i" "" "/dev/null" "$outfile"
+set fi [open "$outfile" r]
+set targets [read $fi]
+close $fi
+if {![string match "*elf32-nvidia*" $targets]} {
+  unsupported "NVIDIA cubin target not configured in $OBJDUMP"
+  return
+}
+
+foreach t {fatbin host} {
+  if {$t == "fatbin"} {
+    set input "$srcdir/$subdir/fatbin-sample.fatbin"
+  } else {
+    set input "$srcdir/$subdir/host-sample.so"
+  }
+
+  foreach opt {l f} {
+    set testname "cuobjdump -$opt on $t sample"
+    set dumpfile "$srcdir/$subdir/cuobjdump-$t-$opt.d"
+    remote_exec host "${CUOBJDUMP} -$opt $input" "" "/dev/null" "$outfile"
+    if {[regexp_diff "$outfile" "$dumpfile"]} then {
+      fail $testname
+    } else {
+      pass $testname
+    }
+  }
+}
+
+# A cubin is accepted directly and reports its architecture.
+set cubin "$srcdir/$subdir/cubin-sample.cubin"
+set testname "cuobjdump -l reports sm_80 for a cubin"
+remote_exec host "${CUOBJDUMP} -l $cubin" "" "/dev/null" "$outfile"
+set fi [open "$outfile" r]
+set text [read $fi]
+close $fi
+if {[string match "*arch = sm_80*" $text]} then {
+  pass $testname
+} else {
+  fail $testname
+}

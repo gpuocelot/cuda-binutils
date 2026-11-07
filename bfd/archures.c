@@ -590,6 +590,36 @@ DESCRIPTION
 .#define bfd_mach_amdgcn_gfx1201         0x04e
 .#define bfd_mach_amdgcn_gfx12_5_generic 0x05b
 .#define bfd_mach_amdgcn_gfx1250         0x049
+.  bfd_arch_cuda,       {* NVIDIA CUDA cubin.  *}
+.  {* The machine number of a CUDA object is the SM version, taken from
+.     the low byte of e_flags.  Mach 0 is the unknown/default machine.  *}
+.#define bfd_mach_cuda_unknown	0
+.#define bfd_mach_cuda_sm_20	20
+.#define bfd_mach_cuda_sm_30	30
+.#define bfd_mach_cuda_sm_32	32
+.#define bfd_mach_cuda_sm_35	35
+.#define bfd_mach_cuda_sm_37	37
+.#define bfd_mach_cuda_sm_50	50
+.#define bfd_mach_cuda_sm_52	52
+.#define bfd_mach_cuda_sm_53	53
+.#define bfd_mach_cuda_sm_60	60
+.#define bfd_mach_cuda_sm_61	61
+.#define bfd_mach_cuda_sm_62	62
+.#define bfd_mach_cuda_sm_70	70
+.#define bfd_mach_cuda_sm_72	72
+.#define bfd_mach_cuda_sm_75	75
+.#define bfd_mach_cuda_sm_80	80
+.#define bfd_mach_cuda_sm_86	86
+.#define bfd_mach_cuda_sm_87	87
+.#define bfd_mach_cuda_sm_88	88
+.#define bfd_mach_cuda_sm_89	89
+.#define bfd_mach_cuda_sm_90	90
+.#define bfd_mach_cuda_sm_100	100
+.#define bfd_mach_cuda_sm_101	101
+.#define bfd_mach_cuda_sm_103	103
+.#define bfd_mach_cuda_sm_110	110
+.#define bfd_mach_cuda_sm_120	120
+.#define bfd_mach_cuda_sm_121	121
 .  bfd_arch_last
 .  };
 */
@@ -647,6 +677,7 @@ extern const bfd_arch_info_type bfd_aarch64_arch;
 extern const bfd_arch_info_type bfd_alpha_arch;
 extern const bfd_arch_info_type bfd_amdgcn_arch;
 extern const bfd_arch_info_type bfd_arc_arch;
+extern const bfd_arch_info_type bfd_cuda_arch;
 extern const bfd_arch_info_type bfd_arm_arch;
 extern const bfd_arch_info_type bfd_avr_arch;
 extern const bfd_arch_info_type bfd_bfin_arch;
@@ -735,6 +766,7 @@ static const bfd_arch_info_type * const bfd_archures_list[] =
     &bfd_alpha_arch,
     &bfd_amdgcn_arch,
     &bfd_arc_arch,
+    &bfd_cuda_arch,
     &bfd_arm_arch,
     &bfd_avr_arch,
     &bfd_bfin_arch,
