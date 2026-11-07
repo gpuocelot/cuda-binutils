@@ -476,9 +476,11 @@ cuda_print_operand (disassemble_info *info,
 {
   const struct cuda_sass_operand *op = &ops[i];
 
-  /* Kinds introduced for masked-table families have no printer yet; the
-     caller skips them rather than printing a raw field as an operand.  */
-  if (op->kind > CUDA_SASS_OP_BAR)
+  /* Modifiers are printed as suffixes by cuda_print_mod_suffixes; tensor
+     memory and vector operands have no verified spelling yet.  */
+  if (op->kind == CUDA_SASS_OP_MODIFIER
+      || op->kind == CUDA_SASS_OP_TMEM
+      || op->kind == CUDA_SASS_OP_VECTOR)
     return;
 
   if (op->kind == CUDA_SASS_OP_GPR || op->kind == CUDA_SASS_OP_UGPR)
@@ -527,6 +529,27 @@ cuda_print_operand (disassemble_info *info,
   else if (op->kind == CUDA_SASS_OP_BAR)
     (*info->fprintf_func) (info->stream, "B%u",
 			   (unsigned int) cuda_field_value (op, lw, hw));
+  else if (op->kind == CUDA_SASS_OP_SYSREG)
+    {
+      unsigned int v = (unsigned int) cuda_field_value (op, lw, hw);
+      const char *name = cuda_sr_name (v);
+
+      if (name != NULL)
+	(*info->fprintf_func) (info->stream, "%s", name);
+      else
+	(*info->fprintf_func) (info->stream, "SR%u", v);
+    }
+  else if (op->kind == CUDA_SASS_OP_DESCRIPTOR)
+    {
+      /* A descriptor token names the uniform register holding the base;
+	 offsets and index registers are separate parts of the token.  */
+      unsigned int v = (unsigned int) cuda_field_value (op, lw, hw);
+
+      if (op->name != NULL && strstr (op->name, "_ur") != NULL)
+	(*info->fprintf_func) (info->stream, "desc[UR%u]", v);
+      else
+	(*info->fprintf_func) (info->stream, "0x%x", v);
+    }
   else if (op->kind == CUDA_SASS_OP_IMM)
     {
       unsigned long long v = cuda_field_value (op, lw, hw);
@@ -544,6 +567,243 @@ cuda_print_operand (disassemble_info *info,
       else
 	(*info->fprintf_func) (info->stream, "0x%llx", v);
     }
+}
+
+/* Constant-bank addressing.  The address of a c[bank][offset] operand is
+   encoded in instruction bits 40..53 (offset in 4-byte units) and 54..58
+   (bank); both are outside every encoder field, so the generated layouts
+   cannot describe them.  They are used by the variants whose encoding has
+   no source register (MOV/MOV32I, IMAD/IMAD.WIDE, IADD3, LEA, ULDC) and by
+   LDC, where the register is the index.  Verified against ptxas output on
+   sm_70..sm_87 and Blackwell fixtures.  */
+
+static unsigned int
+cuda_cbank_bank (unsigned long long lw)
+{
+  return (unsigned int) ((lw >> 54) & 0x1f);
+}
+
+static unsigned int
+cuda_cbank_offset (unsigned long long lw)
+{
+  return (unsigned int) (((lw >> 40) & 0x3fff) * 4);
+}
+
+/* Print c[bank][offset] or c[bank][Rn+offset].  REG is the register index
+   or -1 when the address has no register component.  */
+
+static void
+cuda_print_cbank (disassemble_info *info, unsigned int bank,
+		  unsigned int offset, int reg)
+{
+  if (reg < 0)
+    (*info->fprintf_func) (info->stream, "c[0x%x][0x%x]", bank, offset);
+  else if (offset == 0)
+    (*info->fprintf_func) (info->stream, "c[0x%x][R%u]", bank, reg);
+  else
+    (*info->fprintf_func) (info->stream, "c[0x%x][R%u+0x%x]",
+			   bank, reg, offset);
+}
+
+static bool
+cuda_operand_value (const struct cuda_sass_insn *insn,
+		    const struct cuda_sass_operand *ops, const char *name,
+		    unsigned long long lw, unsigned long long hw,
+		    unsigned int *value)
+{
+  unsigned int i;
+
+  for (i = 0; i < insn->nops; i++)
+    if (cuda_name_is (&ops[i], name))
+      {
+	*value = (unsigned int) cuda_field_value (&ops[i], lw, hw);
+	return true;
+      }
+  return false;
+}
+
+/* True when the selected encoding takes its source operand from the
+   constant bank rather than from a register or an immediate field.  Such
+   variants have no Rb/IMM operand in the table (LDC keeps the index
+   register and is always a constant-bank load).  */
+
+static bool
+cuda_is_const_form (const struct cuda_sass_insn *insn,
+		    const struct cuda_sass_operand *ops)
+{
+  const char *m = insn->mnemonic;
+  unsigned int i;
+
+  if (strcmp (m, "LDC") == 0)
+    return true;
+  if (!(strcmp (m, "MOV") == 0
+	|| strcmp (m, "MOV32I") == 0
+	|| strcmp (m, "IMAD") == 0
+	|| strcmp (m, "IMAD.WIDE") == 0
+	|| strcmp (m, "IADD3") == 0
+	|| strcmp (m, "LEA") == 0
+	|| strcmp (m, "ULDC") == 0
+	|| strcmp (m, "ULEA") == 0
+	|| strcmp (m, "SHF") == 0
+	|| strcmp (m, "ISETP") == 0
+	|| strcmp (m, "UISETP") == 0
+	|| strcmp (m, "FSETP") == 0
+	|| strcmp (m, "HSETP") == 0
+	|| strcmp (m, "JMP") == 0
+	|| strcmp (m, "JMX") == 0))
+    return false;
+
+  for (i = 0; i < insn->nops; i++)
+    if (cuda_name_is (&ops[i], "Rb") || ops[i].kind == CUDA_SASS_OP_IMM)
+      return false;
+  return true;
+}
+
+static void
+cuda_print_gpr (disassemble_info *info, unsigned int v)
+{
+  if (v == 0xff)
+    (*info->fprintf_func) (info->stream, "RZ");
+  else
+    (*info->fprintf_func) (info->stream, "R%u", v);
+}
+
+/* Print the whole operand list of a constant-bank form.  Returns true when
+   the instruction was handled.  */
+
+static bool
+cuda_print_const_form (disassemble_info *info,
+		       const struct cuda_sass_insn *insn,
+		       const struct cuda_sass_operand *ops,
+		       unsigned long long lw, unsigned long long hw)
+{
+  const char *m = insn->mnemonic;
+  unsigned int bank = cuda_cbank_bank (lw);
+  unsigned int offset = cuda_cbank_offset (lw);
+  unsigned int rd, ra, rc, pu;
+  bool has_rd = cuda_operand_value (insn, ops, "Rd", lw, hw, &rd);
+  bool has_ra = cuda_operand_value (insn, ops, "Ra", lw, hw, &ra);
+
+  if (!cuda_is_const_form (insn, ops))
+    return false;
+
+  if (strcmp (m, "MOV") == 0 || strcmp (m, "MOV32I") == 0)
+    {
+      if (has_rd)
+	{
+	  (*info->fprintf_func) (info->stream, " ");
+	  cuda_print_gpr (info, rd);
+	  (*info->fprintf_func) (info->stream, ", ");
+	}
+      cuda_print_cbank (info, bank, offset, -1);
+      return true;
+    }
+
+  if (strcmp (m, "IMAD") == 0 || strcmp (m, "IMAD.WIDE") == 0)
+    {
+      bool move_form = (has_ra && ra == 0xff);
+
+      if (has_rd)
+	{
+	  (*info->fprintf_func) (info->stream, " ");
+	  cuda_print_gpr (info, rd);
+	}
+      if (move_form)
+	(*info->fprintf_func) (info->stream, ", RZ, RZ, ");
+      else if (has_ra)
+	{
+	  (*info->fprintf_func) (info->stream, ", ");
+	  cuda_print_gpr (info, ra);
+	  (*info->fprintf_func) (info->stream, ", ");
+	}
+      cuda_print_cbank (info, bank, offset, -1);
+      if (!move_form && cuda_operand_value (insn, ops, "Rc", lw, hw, &rc))
+	{
+	  (*info->fprintf_func) (info->stream, ", ");
+	  cuda_print_gpr (info, rc);
+	}
+      return true;
+    }
+
+  if (strcmp (m, "LDC") == 0)
+    {
+      if (has_rd)
+	{
+	  (*info->fprintf_func) (info->stream, " ");
+	  cuda_print_gpr (info, rd);
+	  (*info->fprintf_func) (info->stream, ", ");
+	}
+      else
+	(*info->fprintf_func) (info->stream, " ");
+      cuda_print_cbank (info, bank, offset,
+			(has_ra && ra != 0xff) ? (int) ra : -1);
+      return true;
+    }
+
+  if (strcmp (m, "SHF") == 0)
+    {
+      if (has_rd)
+	{
+	  (*info->fprintf_func) (info->stream, " ");
+	  cuda_print_gpr (info, rd);
+	}
+      if (has_ra)
+	{
+	  (*info->fprintf_func) (info->stream, ", ");
+	  cuda_print_gpr (info, ra);
+	}
+      if (cuda_operand_value (insn, ops, "Rc", lw, hw, &rc))
+	{
+	  (*info->fprintf_func) (info->stream, ", ");
+	  cuda_print_gpr (info, rc);
+	}
+      (*info->fprintf_func) (info->stream, ", ");
+      cuda_print_cbank (info, bank, offset, -1);
+      return true;
+    }
+
+  if (strcmp (m, "ULDC") == 0 || strcmp (m, "ULEA") == 0)
+    {
+      unsigned int urd;
+
+      if (cuda_operand_value (insn, ops, "URd", lw, hw, &urd))
+	(*info->fprintf_func) (info->stream, " UR%u, ", urd);
+      cuda_print_cbank (info, bank, offset, -1);
+      return true;
+    }
+
+  /* IADD3 and LEA: [predicate], Ra, c[bank][offset], Rc.  The predicate
+     destination is printed when the encoding has one and it is not PT.  */
+  if (strcmp (m, "IADD3") == 0 || strcmp (m, "LEA") == 0)
+    {
+      if (has_rd)
+	{
+	  (*info->fprintf_func) (info->stream, " ");
+	  cuda_print_gpr (info, rd);
+	}
+      if (cuda_operand_value (insn, ops, "Pu", lw, hw, &pu) && pu != 7)
+	(*info->fprintf_func) (info->stream, ", P%u", pu);
+      if (has_ra)
+	{
+	  (*info->fprintf_func) (info->stream, ", ");
+	  cuda_print_gpr (info, ra);
+	}
+      (*info->fprintf_func) (info->stream, ", ");
+      cuda_print_cbank (info, bank, offset, -1);
+      if (cuda_operand_value (insn, ops, "Rc", lw, hw, &rc))
+	{
+	  if (strcmp (m, "LEA") == 0)
+	    (*info->fprintf_func) (info->stream, ", 0x%x", rc);
+	  else
+	    {
+	      (*info->fprintf_func) (info->stream, ", ");
+	      cuda_print_gpr (info, rc);
+	    }
+	}
+      return true;
+    }
+
+  return false;
 }
 
 /* Maxwell and Pascal (sm_50..sm_62) instructions are 8 bytes, laid out in
@@ -955,6 +1215,27 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       && strstr (info->disassembler_options, "bit91") != NULL)
     (*info->fprintf_func) (info->stream, " /* bit91 */");
 
+  /* Constant-bank forms encode their source outside the encoder fields.  */
+  if (cuda_print_const_form (info, insn, table->ops + insn->first_op, lw, hw))
+    return width;
+
+  /* BAR with barrier id and count zero is the warp-wide barrier that
+     NVIDIA prints as BAR.SYNCALL, without operands.  */
+  if (strcmp (insn->mnemonic, "BAR") == 0)
+    {
+      unsigned int bar, count;
+
+      if (cuda_operand_value (insn, table->ops + insn->first_op, "barname",
+			      lw, hw, &bar)
+	  && cuda_operand_value (insn, table->ops + insn->first_op, "Sc",
+				 lw, hw, &count)
+	  && bar == 0 && count == 0)
+	{
+	  (*info->fprintf_func) (info->stream, ".SYNCALL");
+	  return width;
+	}
+    }
+
   /* P2R <reg>, PR, <source>: the PR operand is implicit in the encoding.  */
   if (strcmp (insn->mnemonic, "P2R") == 0)
     {
@@ -1032,7 +1313,8 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 				     (unsigned int) cuda_field_value (op, lw, hw));
 	      printed = 1;
 	    }
-	  else if (op->kind == CUDA_SASS_OP_IMM)
+	  else if (op->kind == CUDA_SASS_OP_IMM
+		   || op->kind == CUDA_SASS_OP_SYSREG)
 	    {
 	      sr = cuda_field_value (op, lw, hw);
 	      have_sr = true;
@@ -1080,6 +1362,17 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	(lw >> 34) & (((unsigned long long) 1 << width_bits) - 1);
       long long off = (long long) field;
 
+      /* An indirect jump through the constant bank has no displacement;
+	 its address is the constant-bank operand.  */
+      if (cuda_is_const_form (insn, table->ops + insn->first_op))
+	{
+	  (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
+	  cuda_print_cbank (info, cuda_cbank_bank (lw),
+			    cuda_cbank_offset (lw), -1);
+	  return width;
+	}
+
+
       if ((field & ((unsigned long long) 1 << (width_bits - 1))) != 0)
 	off -= (long long) 1 << width_bits;
       for (i = 0; i < insn->nops; i++)
@@ -1090,7 +1383,9 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	      || op->kind == CUDA_SASS_OP_IMPLICIT
 	      || op->kind == CUDA_SASS_OP_IMM
 	      || (op->kind == CUDA_SASS_OP_MEM && op->base != 0xff)
-	      || op->kind > CUDA_SASS_OP_BAR
+	      || op->kind == CUDA_SASS_OP_MODIFIER
+	      || op->kind == CUDA_SASS_OP_TMEM
+	      || op->kind == CUDA_SASS_OP_VECTOR
 	      || (i > 0 && op->kind == CUDA_SASS_OP_PRED))
 	    continue;
 	  (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
@@ -1109,6 +1404,8 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   if (strcmp (insn->mnemonic, "ISETP") == 0)
     {
       const struct cuda_sass_operand *ops = table->ops + insn->first_op;
+      bool have_cbank = cuda_is_const_form (insn, ops);
+      bool cbank_done = false;
 
       /* Pu is the destination predicate, Pv the boolean operand and Pp the
 	 comparison predicate (the header's parameter names do not match
@@ -1129,6 +1426,16 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	      continue;
 	    if (pass == 3 && !cuda_name_is (op, "Pp"))
 	      continue;
+	    /* The constant-bank form replaces the missing Rb operand.  */
+	    if (pass == 3 && have_cbank && !cbank_done)
+	      {
+		(*info->fprintf_func) (info->stream, "%s",
+				       printed ? ", " : " ");
+		cuda_print_cbank (info, cuda_cbank_bank (lw),
+				  cuda_cbank_offset (lw), -1);
+		printed = 1;
+		cbank_done = true;
+	      }
 	    (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
 	    cuda_print_operand (info, insn, ops, i, lw, hw);
 	    printed = 1;
@@ -1179,7 +1486,9 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       if (op->kind == CUDA_SASS_OP_GUARD
 	  || op->kind == CUDA_SASS_OP_IMPLICIT
 	  || op->kind == CUDA_SASS_OP_PRED
-	  || op->kind > CUDA_SASS_OP_BAR)
+	  || op->kind == CUDA_SASS_OP_MODIFIER
+	  || op->kind == CUDA_SASS_OP_TMEM
+	  || op->kind == CUDA_SASS_OP_VECTOR)
 	continue;
       if (op->kind == CUDA_SASS_OP_MEM && op->base != 0xff)
 	continue;
