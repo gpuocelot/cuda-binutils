@@ -419,8 +419,9 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 		   input_bfd, input_section, rel->r_offset, true);
 	      return false;
 	    }
-	  relocation = (sec->output_section->vma + sec->output_offset
-			+ sym->st_value);
+	  /* Device sections are zero based: use the offset within the
+	     output section, not the link-time vma.  */
+	  relocation = (sec->output_offset + sym->st_value);
 	}
       else
 	{
@@ -428,6 +429,10 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 				   r_symndx, symtab_hdr, sym_hashes,
 				   h, sec, relocation,
 				   unresolved_reloc, warned, ignored);
+	  /* Device sections are zero based; the macro adds the output
+	     section vma, which must not be part of the relocated value.  */
+	  if (! unresolved_reloc && sec != NULL && sec->output_section != NULL)
+	    relocation -= sec->output_section->vma;
 	  if (unresolved_reloc)
 	    {
 	      /* UNUSED_CLEAR relocations intentionally tolerate a symbol
@@ -467,8 +472,7 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 
       value.sym = relocation;
       value.addend = addend;
-      value.place = (input_section->output_section->vma
-		     + input_section->output_offset + rel->r_offset);
+      value.place = input_section->output_offset + rel->r_offset;
       value.bank = 0;
       value.deleted = (unresolved_reloc ? 1 : 0);
 
@@ -1093,8 +1097,7 @@ elfNN_cuda_write_section (bfd *obfd, struct bfd_link_info *info,
 {
   unsigned int type;
 
-  if (! bfd_link_relocatable (info)
-      || elf_elfheader (obfd)->e_machine != EM_CUDA
+  if (elf_elfheader (obfd)->e_machine != EM_CUDA
       || isec->output_section == NULL)
     return false;
 
@@ -1325,6 +1328,11 @@ cuda_link_add_outsym (const char *name, unsigned int index)
   cuda_link_noutsyms++;
 }
 
+/* Link-time section vmas, indexed by section header index, saved before
+   the final link clears them for the device (zero-based) address model.  */
+static bfd_vma *cuda_saved_vmas;
+static unsigned int cuda_saved_vma_count;
+
 /* Record the output index of every symbol as the linker emits it.  */
 
 static int
@@ -1336,7 +1344,6 @@ elfNN_cuda_link_output_symbol_hook (struct bfd_link_info *info,
 				    ATTRIBUTE_UNUSED)
 {
   if (info->output_bfd != NULL
-      && bfd_link_relocatable (info)
       && elf_elfheader (info->output_bfd)->e_machine == EM_CUDA)
     {
       unsigned int index = bfd_get_symcount (info->output_bfd);
@@ -1349,6 +1356,24 @@ elfNN_cuda_link_output_symbol_hook (struct bfd_link_info *info,
       if (sym != NULL && sec != NULL
 	  && ELF_ST_TYPE (sym->st_info) == STT_SECTION)
 	cuda_link_add_outsym (bfd_section_name (sec), index);
+
+      /* Device sections are loaded at address zero independently of each
+	 other; after a final link the section headers are reset to vma 0
+	 (see final_write_processing), so symbol values must become
+	 section relative too.  The link-time vmas are saved before they
+	 are cleared because this hook may run after that point.  */
+      if (! bfd_link_relocatable (info) && sym != NULL
+	  && sym->st_shndx > 0 && sym->st_shndx < elf_numsections (info->output_bfd))
+	{
+	  bfd_vma vma = 0;
+	  Elf_Internal_Shdr **shdrs = elf_elfsections (info->output_bfd);
+
+	  if (cuda_saved_vmas != NULL && sym->st_shndx < cuda_saved_vma_count)
+	    vma = cuda_saved_vmas[sym->st_shndx];
+	  else if (shdrs != NULL && shdrs[sym->st_shndx] != NULL)
+	    vma = shdrs[sym->st_shndx]->sh_addr;
+	  sym->st_value -= vma;
+	}
     }
   return 1;
 }
@@ -1601,6 +1626,9 @@ cuda_link_reset (void)
   cuda_link_symtab_alloc = NULL;
   free (cuda_link_strtab_alloc);
   cuda_link_strtab_alloc = NULL;
+  free (cuda_saved_vmas);
+  cuda_saved_vmas = NULL;
+  cuda_saved_vma_count = 0;
   cuda_link_active = false;
 }
 
@@ -1968,6 +1996,46 @@ elfNN_cuda_final_write_processing (bfd *abfd)
       for (sec = abfd->sections; sec != NULL; sec = sec->next)
 	cuda_link_rewrite_section (abfd, sec,
 				   &elf_section_data (sec)->this_hdr);
+      /* The section headers were processed before .symtab existed, so
+	 the CUDA sh_link fields could not name it.  Now they can, and
+	 the metadata sections have their final indices.  */
+      for (sec = abfd->sections; sec != NULL; sec = sec->next)
+	{
+	  Elf_Internal_Shdr *shdr = &elf_section_data (sec)->this_hdr;
+	  const char *sname = bfd_section_name (sec);
+	  unsigned int symtab_index = elf_onesymtab (abfd);
+
+	  cuda_fix_section_links (abfd, sec, shdr);
+	  /* .symtab may only appear in the section list after the first
+	     pass over the headers; set the link explicitly now.  */
+	  if (symtab_index != 0
+	      && (strncmp (sname, ".text.", 6) == 0
+		  || strncmp (sname, ".nv.info", 8) == 0
+		  || strcmp (sname, ".nv.callgraph") == 0
+		  || strcmp (sname, ".nv.prototype") == 0))
+	    shdr->sh_link = symtab_index;
+	}
+      /* A device module has no host address space: every section is
+	 loaded at address zero and symbols are section relative.  Save
+	 the link-time vmas for the symbol hook before clearing them.  */
+      {
+	unsigned int n = elf_numsections (abfd);
+	Elf_Internal_Shdr **shdrs = elf_elfsections (abfd);
+	unsigned int k;
+
+	free (cuda_saved_vmas);
+	cuda_saved_vmas = bfd_malloc (n * sizeof (*cuda_saved_vmas));
+	cuda_saved_vma_count = 0;
+	if (cuda_saved_vmas != NULL)
+	  {
+	    for (k = 0; k < n; k++)
+	      cuda_saved_vmas[k] = (shdrs != NULL && shdrs[k] != NULL
+				    ? shdrs[k]->sh_addr : 0);
+	    cuda_saved_vma_count = n;
+	  }
+      }
+      for (sec = abfd->sections; sec != NULL; sec = sec->next)
+	elf_section_data (sec)->this_hdr.sh_addr = 0;
       elfNN_cuda_fix_link_entry_indices (abfd);
       for (sec = abfd->sections; sec != NULL; sec = sec->next)
 	{
