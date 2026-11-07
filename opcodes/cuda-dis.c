@@ -69,6 +69,31 @@ cuda_table_for_mach (unsigned int mach)
   return NULL;
 }
 
+/* Hopper-only opcodes that the Ampere encoder tables do not contain.
+   The layouts below are verified against NVIDIA's disassembly of real
+   sm_90 cubins: R2UR <URd>, <Rd> and the operand-less ENDCOLLECTIVE.  */
+
+static const struct cuda_sass_operand cuda_hopper_ops[] =
+{
+  { 3, 14, 12, CUDA_SASS_OP_GUARD, 0, 0, 0xff, "Pg_LO" },
+  { 8, 23, 16, CUDA_SASS_OP_UGPR, 1, 0, 0xff, "URd_LO" },
+  { 8, 31, 24, CUDA_SASS_OP_GPR, 2, 0, 0xff, "Rd_LO" },
+  { 3, 14, 12, CUDA_SASS_OP_GUARD, 0, 0, 0xff, "Pg_LO" },
+};
+
+static const struct cuda_sass_insn cuda_hopper_insns[] =
+{
+  { 0x2ca, 0xff, 3, 0, 0, 0, 0, 0, "R2UR" },
+  { 0x91b, 0xff, 1, 3, 0, 0, 0, 0, "ENDCOLLECTIVE" },
+};
+
+static const struct cuda_sass_table cuda_hopper_table =
+{
+  "hopper", cuda_hopper_insns,
+  sizeof (cuda_hopper_insns) / sizeof (cuda_hopper_insns[0]),
+  cuda_hopper_ops
+};
+
 static unsigned int
 cuda_popcount64 (unsigned long long v)
 {
@@ -216,6 +241,182 @@ cuda_sr_name (unsigned int num)
   return NULL;
 }
 
+/* Spelling of the compare/boolean/size/cache suffixes.  These are facts of
+   the ISA encoding (see gen_sass_tables.py), not assembler syntax.  */
+
+static const char *
+cuda_cmp_suffix (unsigned int v)
+{
+  static const char *const names[] =
+    { "F", "LT", "EQ", "LE", "GT", "NE", "GE", "T" };
+
+  return (v < sizeof (names) / sizeof (names[0]) ? names[v] : NULL);
+}
+
+static const char *
+cuda_bool_suffix (unsigned int v)
+{
+  static const char *const names[] = { "AND", "OR", "XOR" };
+
+  return (v < sizeof (names) / sizeof (names[0]) ? names[v] : NULL);
+}
+
+static const char *
+cuda_atom_suffix (unsigned int v)
+{
+  static const char *const names[] =
+    { "ADD", "MIN", "MAX", "INC", "DEC", "AND", "OR", "XOR",
+      "EXCH", "SAFEADD" };
+
+  return (v < sizeof (names) / sizeof (names[0]) ? names[v] : NULL);
+}
+
+static const char *
+cuda_mem_size_suffix (unsigned int v, unsigned int width)
+{
+  if (width == 4)
+    return (v == 2 ? "64" : NULL);	/* ATOM: U32 is implicit.  */
+  switch (v)
+    {
+    case 0: return "U8";
+    case 1: return "S8";
+    case 2: return "U16";
+    case 3: return "S16";
+    case 5: return "64";
+    case 6: return "128";
+    default: return NULL;
+    }
+}
+
+static bool
+cuda_mnemonic_is_mem (const char *m)
+{
+  return (strncmp (m, "LD", 2) == 0
+	  || strncmp (m, "ST", 2) == 0
+	  || strncmp (m, "ATOM", 4) == 0
+	  || strncmp (m, "RED", 3) == 0);
+}
+
+static bool
+cuda_mnemonic_is_setp (const char *m)
+{
+  return (strncmp (m, "ISETP", 5) == 0
+	  || strncmp (m, "UISETP", 6) == 0
+	  || strncmp (m, "FSETP", 5) == 0
+	  || strncmp (m, "HSETP", 5) == 0);
+}
+
+/* Print the modifier suffixes that belong to the instruction word.  The
+   order follows NVIDIA's output: compare, size, boolean, then extended
+   precision for SETP; cache, size, atomic operation and scope for memory
+   operations.  */
+
+static void
+cuda_print_mod_suffixes (disassemble_info *info,
+			 const struct cuda_sass_insn *insn,
+			 const struct cuda_sass_operand *ops,
+			 unsigned long long lw, unsigned long long hw)
+{
+  const char *m = insn->mnemonic;
+  bool mem = cuda_mnemonic_is_mem (m);
+  bool setp = cuda_mnemonic_is_setp (m);
+  bool imad = (strcmp (m, "IMAD") == 0);
+  bool atom = (strncmp (m, "ATOM", 4) == 0);
+  unsigned int i;
+  bool atom_cas = (strstr (m, ".CAS") != NULL);
+
+  for (i = 0; i < insn->nops; i++)
+    {
+      const struct cuda_sass_operand *op = &ops[i];
+      unsigned int v;
+
+      if (op->kind != CUDA_SASS_OP_MODIFIER)
+	continue;
+      v = (unsigned int) cuda_field_value (op, lw, hw);
+
+      if (op->name != NULL && strncmp (op->name, "dstfmt", 6) == 0 && setp)
+	{
+	  const char *s = cuda_cmp_suffix (v);
+
+	  if (s != NULL)
+	    (*info->fprintf_func) (info->stream, ".%s", s);
+	}
+      else if (op->name != NULL && strncmp (op->name, "iswzA", 5) == 0
+	       && setp)
+	{
+	  const char *s = cuda_bool_suffix (v);
+
+	  if (s != NULL)
+	    (*info->fprintf_func) (info->stream, ".%s", s);
+	}
+      else if (op->name != NULL && strncmp (op->name, "sz", 2) == 0)
+	{
+	  if (mem)
+	    {
+	      const char *s = cuda_mem_size_suffix (v, op->width);
+
+	      if (s != NULL)
+		(*info->fprintf_func) (info->stream, ".%s", s);
+	    }
+	  else if ((setp || imad) && v == 0)
+	    (*info->fprintf_func) (info->stream, ".U32");
+	}
+      else if (op->name != NULL && strncmp (op->name, "e", 1) == 0)
+	{
+	  if (v != 0 && (setp || mem))
+	    (*info->fprintf_func) (info->stream, "%s",
+				   setp ? ".EX" : ".E");
+	}
+      else if (op->name != NULL && strncmp (op->name, "op", 2) == 0
+	       && atom && !atom_cas)
+	{
+	  const char *s = cuda_atom_suffix (v);
+
+	  if (s != NULL)
+	    (*info->fprintf_func) (info->stream, ".%s", s);
+	}
+      else if (op->name != NULL && strncmp (op->name, "cas", 3) == 0)
+	{
+	  if (v != 0)
+	    (*info->fprintf_func) (info->stream, ".CAS");
+	}
+      else if (op->name != NULL && strncmp (op->name, "cop", 3) == 0 && mem)
+	{
+	  static const char *const cop_names[] =
+	    { "EF", NULL, "EL", "LU", "EU", "NA" };
+
+	  if (v < sizeof (cop_names) / sizeof (cop_names[0])
+	      && cop_names[v] != NULL)
+	    (*info->fprintf_func) (info->stream, ".%s", cop_names[v]);
+	}
+      else if (op->name != NULL && strncmp (op->name, "sem", 3) == 0)
+	{
+	  if (v == 1)
+	    (*info->fprintf_func) (info->stream, "%s",
+				   ((hw >> 13) & 1) != 0
+				   ? ".STRONG.GPU" : ".STRONG.SYS");
+	  else if (v == 2)
+	    (*info->fprintf_func) (info->stream, ".STRONG.SYS");
+	  else if (v == 3)
+	    (*info->fprintf_func) (info->stream, ".MMIO");
+	}
+      else if (op->name != NULL && strncmp (op->name, "ftz", 3) == 0
+	       && v != 0
+	       && (strncmp (m, "FADD", 4) == 0
+		   || strncmp (m, "FMUL", 4) == 0
+		   || strncmp (m, "FFMA", 4) == 0
+		   || strncmp (m, "FMNMX", 5) == 0
+		   || strncmp (m, "FSEL", 4) == 0))
+	(*info->fprintf_func) (info->stream, ".FTZ");
+      else if (op->name != NULL && strncmp (op->name, "fmz", 3) == 0
+	       && v != 0
+	       && (strncmp (m, "FADD", 4) == 0
+		   || strncmp (m, "FMUL", 4) == 0
+		   || strncmp (m, "FFMA", 4) == 0))
+	(*info->fprintf_func) (info->stream, ".FMZ");
+    }
+}
+
 static bool
 cuda_is_branch (const char *mnemonic)
 {
@@ -301,6 +502,9 @@ cuda_print_operand (disassemble_info *info,
 	    }
 	  else if (off == 0)
 	    (*info->fprintf_func) (info->stream, "[%s%u]", prefix, v);
+	  else if (ops[i + 1].width == 32 && (off & 0x80000000U) != 0)
+	    (*info->fprintf_func) (info->stream, "[%s%u+-0x%x]",
+				   prefix, v, 0x100000000ULL - off);
 	  else
 	    (*info->fprintf_func) (info->stream, "[%s%u+0x%x]",
 				   prefix, v, off);
@@ -320,9 +524,26 @@ cuda_print_operand (disassemble_info *info,
 
       (*info->fprintf_func) (info->stream, "[0x%x]", off);
     }
-  else if (op->kind == CUDA_SASS_OP_IMM || op->kind == CUDA_SASS_OP_BAR)
-    (*info->fprintf_func) (info->stream, "0x%llx",
-			   cuda_field_value (op, lw, hw));
+  else if (op->kind == CUDA_SASS_OP_BAR)
+    (*info->fprintf_func) (info->stream, "B%u",
+			   (unsigned int) cuda_field_value (op, lw, hw));
+  else if (op->kind == CUDA_SASS_OP_IMM)
+    {
+      unsigned long long v = cuda_field_value (op, lw, hw);
+      bool signed_imm =
+	(op->kind == CUDA_SASS_OP_IMM && op->width == 32
+	 && (strcmp (insn->mnemonic, "IADD3") == 0
+	     || strcmp (insn->mnemonic, "IMAD") == 0
+	     || strcmp (insn->mnemonic, "LEA") == 0
+	     || strcmp (insn->mnemonic, "SHF") == 0
+	     || strcmp (insn->mnemonic, "IABS") == 0));
+
+      if (signed_imm && (v & 0x80000000ULL) != 0)
+	(*info->fprintf_func) (info->stream, "-0x%llx",
+			       (unsigned long long) (0x100000000ULL - v));
+      else
+	(*info->fprintf_func) (info->stream, "0x%llx", v);
+    }
 }
 
 /* Maxwell and Pascal (sm_50..sm_62) instructions are 8 bytes, laid out in
@@ -658,6 +879,21 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
      value of bit 91 (if any) they were validated for.  */
   bit91 = (unsigned int) ((hw >> 27) & 1);
   insn = cuda_find_insn (table, opcode, bit91, lw, hw, &low_confidence);
+
+  /* Opcodes introduced by Hopper are not in the Ampere table; check the
+     small verified override table before giving up.  */
+  if (info->mach >= 90)
+    {
+      const struct cuda_sass_insn *hop =
+	cuda_find_insn (&cuda_hopper_table, opcode, bit91, lw, hw,
+			&low_confidence);
+
+      if (hop != NULL)
+	{
+	  table = &cuda_hopper_table;
+	  insn = hop;
+	}
+    }
   if (insn == NULL)
     {
       (*info->fprintf_func) (info->stream, ".word 0x%08llx, 0x%08llx",
@@ -688,6 +924,29 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
     }
 
   (*info->fprintf_func) (info->stream, "%s", insn->mnemonic);
+
+  /* IMAD aliases: with Ra == RZ it is a shift (Rb == RZ too: a move).
+     These are operand-value facts, not encoding variants.  */
+  if (strcmp (insn->mnemonic, "IMAD") == 0)
+    {
+      unsigned int ra = 0xff, rb = 0xff;
+
+      for (i = 0; i < insn->nops; i++)
+	{
+	  const struct cuda_sass_operand *op =
+	    &table->ops[insn->first_op + i];
+
+	  if (cuda_name_is (op, "Ra"))
+	    ra = (unsigned int) cuda_field_value (op, lw, hw);
+	  else if (cuda_name_is (op, "Rb"))
+	    rb = (unsigned int) cuda_field_value (op, lw, hw);
+	}
+      if (ra == 0xff)
+	(*info->fprintf_func) (info->stream, "%s",
+			       rb == 0xff ? ".MOV" : ".SHL");
+    }
+
+  cuda_print_mod_suffixes (info, insn, table->ops + insn->first_op, lw, hw);
 
   /* Opt-in diagnostic for the 12-bit fallback: -M cuda=bit91.  The default
      output never changes, but a low-confidence match can be observed.  */
@@ -791,6 +1050,25 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       return width;
     }
 
+  /* CS2R <reg>, SRZ: the second operand is the zero special register.  */
+  if (strcmp (insn->mnemonic, "CS2R") == 0)
+    {
+      for (i = 0; i < insn->nops; i++)
+	{
+	  const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+
+	  if (op->kind == CUDA_SASS_OP_GPR && !printed)
+	    {
+	      (*info->fprintf_func) (info->stream, " R%u",
+				     (unsigned int) cuda_field_value (op, lw, hw));
+	      printed = 1;
+	      break;
+	    }
+	}
+      (*info->fprintf_func) (info->stream, ", SRZ");
+      return width;
+    }
+
   /* Branch targets: 24-bit immediate at bit 34 (30 bits for BSSY/BSYNC),
      counted in 4-byte units after the 16-byte instruction.  */
   if (cuda_is_branch (insn->mnemonic)
@@ -811,7 +1089,6 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  if (op->kind == CUDA_SASS_OP_GUARD
 	      || op->kind == CUDA_SASS_OP_IMPLICIT
 	      || op->kind == CUDA_SASS_OP_IMM
-	      || op->kind == CUDA_SASS_OP_BAR
 	      || (op->kind == CUDA_SASS_OP_MEM && op->base != 0xff)
 	      || op->kind > CUDA_SASS_OP_BAR
 	      || (i > 0 && op->kind == CUDA_SASS_OP_PRED))
@@ -910,6 +1187,27 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       cuda_print_operand (info, insn, table->ops + insn->first_op, i, lw, hw);
       printed = 1;
     }
+
+  /* LOP3 ends with its boolean predicate operand; NVIDIA prints the
+     inverted form as !PT.  */
+  if (strcmp (insn->mnemonic, "LOP3.LUT") == 0)
+    for (i = 0; i < insn->nops; i++)
+      {
+	const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+
+	if (op->kind == CUDA_SASS_OP_PRED)
+	  {
+	    unsigned int v = (unsigned int) cuda_field_value (op, lw, hw);
+	    bool neg = ((hw >> 26) & 1) != 0;
+
+	    if (v == 7)
+	      (*info->fprintf_func) (info->stream, ", %sPT", neg ? "!" : "");
+	    else
+	      (*info->fprintf_func) (info->stream, ", %sP%u",
+				     neg ? "!" : "", v);
+	    break;
+	  }
+      }
 
   return width;
 }
