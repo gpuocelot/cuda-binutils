@@ -52,6 +52,9 @@ cuda_table_for_mach (unsigned int mach)
     return &cuda_sass_gv10x_table;
   if (mach == 75)
     return &cuda_sass_tu10x_table;
+  /* sm_80..89 use the Ampere tables; sm_90 is decoded through them as a
+     documented best effort (the Hopper-only opcodes observed so far are
+     handled by the override table below).  */
   if (mach >= 80 && mach <= 99)
     return &cuda_sass_ga10x_table;
 
@@ -837,12 +840,12 @@ cuda_is_const_form (const struct cuda_sass_insn *insn,
      constant-bank form.  For those tables only the instructions whose
      encoding really has no source register may use the heuristic.  */
   {
-    bool blackwell_style = true;
+    bool blackwell_style = false;
 
     for (i = 0; i < insn->nops; i++)
-      if (cuda_name_is (&ops[i], "Ra") || cuda_name_is (&ops[i], "Rb"))
+      if (cuda_name_is (&ops[i], "reg"))
 	{
-	  blackwell_style = false;
+	  blackwell_style = true;
 	  break;
 	}
     if (blackwell_style
