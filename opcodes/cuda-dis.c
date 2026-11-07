@@ -164,6 +164,91 @@ cuda_field_value (const struct cuda_sass_operand *op,
   return v & mask;
 }
 
+/* Special register names for S2R, keyed by the 8-bit SR number.  These are
+   the names NVIDIA's disassembler prints; unknown numbers stay numeric.  */
+
+struct cuda_sr_name
+{
+  unsigned int num;
+  const char *name;
+};
+
+static const struct cuda_sr_name cuda_sr_names[] =
+{
+  { 0, "SR_LANEID" },
+  { 3, "SR_VIRTID" },
+  { 32, "SR_TID" },
+  { 33, "SR_TID.X" },
+  { 34, "SR_TID.Y" },
+  { 35, "SR_TID.Z" },
+  { 37, "SR_CTAID.X" },
+  { 38, "SR_CTAID.Y" },
+  { 39, "SR_CTAID.Z" },
+  { 42, "SR_NLATC" },
+  { 50, "SR_SMEMSZ" },
+  { 61, "SR_REGALLOC" },
+  { 67, "SR_VIRTUALSMID" },
+  { 133, "SR_TTU_TICKET_INFO" },
+};
+
+static const char *
+cuda_sr_name (unsigned int num)
+{
+  unsigned int i;
+
+  for (i = 0; i < sizeof (cuda_sr_names) / sizeof (cuda_sr_names[0]); i++)
+    if (cuda_sr_names[i].num == num)
+      return cuda_sr_names[i].name;
+  return NULL;
+}
+
+static bool
+cuda_is_branch (const char *mnemonic)
+{
+  static const char *const branches[] =
+    { "BRA", "BRX", "BRXU", "JMP", "JMX", "JMXU", "CALL", "CALLABS" };
+  unsigned int i;
+
+  for (i = 0; i < sizeof (branches) / sizeof (branches[0]); i++)
+    if (strcmp (mnemonic, branches[i]) == 0)
+      return true;
+  return false;
+}
+
+static bool
+cuda_is_barrier_branch (const char *mnemonic)
+{
+  return (strcmp (mnemonic, "BSSY") == 0
+	  || strcmp (mnemonic, "BSYNC") == 0
+	  || strcmp (mnemonic, "SSY") == 0);
+}
+
+static bool
+cuda_name_is (const struct cuda_sass_operand *op, const char *name)
+{
+  size_t len = strlen (name);
+
+  /* Field names carry a _LO/_HI suffix.  */
+  return (strncmp (op->name, name, len) == 0
+	  && (op->name[len] == '\0'
+	      || strncmp (op->name + len, "_LO", 3) == 0
+	      || strncmp (op->name + len, "_HI", 3) == 0));
+}
+
+static void
+cuda_print_predicate (disassemble_info *info,
+		      const struct cuda_sass_operand *op,
+		      unsigned long long lw, unsigned long long hw)
+{
+  unsigned int v = cuda_field_value (op, lw, hw);
+  bool uniform = strncmp (op->name, "UP", 2) == 0;
+
+  if (v == 7)
+    (*info->fprintf_func) (info->stream, "%s", uniform ? "UPT" : "PT");
+  else
+    (*info->fprintf_func) (info->stream, "%s%u", uniform ? "UP" : "P", v);
+}
+
 static void
 cuda_print_operand (disassemble_info *info,
 		    const struct cuda_sass_insn *insn,
@@ -183,8 +268,20 @@ cuda_print_operand (disassemble_info *info,
 	  && ops[i + 1].base == i)
 	{
 	  unsigned int off = cuda_field_value (&ops[i + 1], lw, hw);
-	  (*info->fprintf_func) (info->stream, "[%s%u+0x%x]",
-				 prefix, v, off);
+
+	  if (v == 0xff)
+	    {
+	      /* A memory operand without a base register.  */
+	      if (off == 0)
+		(*info->fprintf_func) (info->stream, "[RZ]");
+	      else
+		(*info->fprintf_func) (info->stream, "[0x%x]", off);
+	    }
+	  else if (off == 0)
+	    (*info->fprintf_func) (info->stream, "[%s%u]", prefix, v);
+	  else
+	    (*info->fprintf_func) (info->stream, "[%s%u+0x%x]",
+				   prefix, v, off);
 	  return;
 	}
 
@@ -192,6 +289,14 @@ cuda_print_operand (disassemble_info *info,
 	(*info->fprintf_func) (info->stream, "RZ");
       else
 	(*info->fprintf_func) (info->stream, "%s%u", prefix, v);
+    }
+  else if (op->kind == CUDA_SASS_OP_PRED)
+    cuda_print_predicate (info, op, lw, hw);
+  else if (op->kind == CUDA_SASS_OP_MEM)
+    {
+      unsigned int off = cuda_field_value (op, lw, hw);
+
+      (*info->fprintf_func) (info->stream, "[0x%x]", off);
     }
   else if (op->kind == CUDA_SASS_OP_IMM || op->kind == CUDA_SASS_OP_BAR)
     (*info->fprintf_func) (info->stream, "0x%llx",
@@ -262,8 +367,17 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	continue;
       {
 	unsigned int v = cuda_field_value (op, lw, hw);
-	if (v != 7)
-	  (*info->fprintf_func) (info->stream, "@P%u ", v);
+	/* Bit 15 is Pg_not for predicate and uniform-predicate guards.  */
+	bool neg = ((lw >> 15) & 1) != 0;
+
+	if (v == 7)
+	  {
+	    if (neg)
+	      (*info->fprintf_func) (info->stream, "@!PT ");
+	  }
+	else
+	  (*info->fprintf_func) (info->stream, "@%sP%u ",
+				 neg ? "!" : "", v);
       }
     }
 
@@ -275,6 +389,204 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       && info->disassembler_options != NULL
       && strstr (info->disassembler_options, "bit91") != NULL)
     (*info->fprintf_func) (info->stream, " /* bit91 */");
+
+  /* P2R <reg>, PR, <source>: the PR operand is implicit in the encoding.  */
+  if (strcmp (insn->mnemonic, "P2R") == 0)
+    {
+      for (i = 0; i < insn->nops; i++)
+	{
+	  const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+
+	  if (op->kind == CUDA_SASS_OP_GUARD
+	      || op->kind == CUDA_SASS_OP_IMPLICIT)
+	    continue;
+	  (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
+	  cuda_print_operand (info, insn, table->ops + insn->first_op, i,
+			      lw, hw);
+	  printed = 1;
+	  if (i == 0)
+	    {
+	      /* The first operand is the destination register.  */
+	      (*info->fprintf_func) (info->stream, ", PR");
+	    }
+	}
+      return width;
+    }
+
+  /* RET <reg> <value>: the second operand is a 32-bit value, not a branch
+     target.  */
+  if (strcmp (insn->mnemonic, "RET") == 0)
+    {
+      for (i = 0; i < insn->nops; i++)
+	{
+	  const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+
+	  if (op->kind == CUDA_SASS_OP_GPR)
+	    {
+	      (*info->fprintf_func) (info->stream, " R%u",
+				     cuda_field_value (op, lw, hw));
+	      break;
+	    }
+	}
+      (*info->fprintf_func) (info->stream, " 0x%llx",
+			     (lw >> 32) & 0xffffffffULL);
+      return width;
+    }
+
+  /* R2P writes the predicate register file PR; the source is Ra.  */
+  if (strcmp (insn->mnemonic, "R2P") == 0)
+    {
+      (*info->fprintf_func) (info->stream, " PR");
+      for (i = 0; i < insn->nops; i++)
+	{
+	  const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+
+	  if (op->kind == CUDA_SASS_OP_GPR)
+	    {
+	      (*info->fprintf_func) (info->stream, ", R%u",
+				     cuda_field_value (op, lw, hw));
+	      break;
+	    }
+	}
+      return width;
+    }
+
+  /* S2R <reg>, <special register>: print the SR name when known.  */
+  if (strcmp (insn->mnemonic, "S2R") == 0)
+    {
+      unsigned int sr = 0;
+      bool have_sr = false;
+
+      for (i = 0; i < insn->nops; i++)
+	{
+	  const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+
+	  if (op->kind == CUDA_SASS_OP_GPR && !printed)
+	    {
+	      (*info->fprintf_func) (info->stream, " R%u",
+				     cuda_field_value (op, lw, hw));
+	      printed = 1;
+	    }
+	  else if (op->kind == CUDA_SASS_OP_IMM)
+	    {
+	      sr = cuda_field_value (op, lw, hw);
+	      have_sr = true;
+	    }
+	}
+      if (have_sr)
+	{
+	  const char *name = cuda_sr_name (sr);
+
+	  if (name != NULL)
+	    (*info->fprintf_func) (info->stream, ", %s", name);
+	  else
+	    (*info->fprintf_func) (info->stream, ", 0x%x", sr);
+	}
+      return width;
+    }
+
+  /* Branch targets: 24-bit immediate at bit 34 (30 bits for BSSY/BSYNC),
+     counted in 4-byte units after the 16-byte instruction.  */
+  if (cuda_is_branch (insn->mnemonic)
+      || cuda_is_barrier_branch (insn->mnemonic))
+    {
+      unsigned int width_bits =
+	cuda_is_barrier_branch (insn->mnemonic) ? 30 : 24;
+      unsigned long long field =
+	(lw >> 34) & (((unsigned long long) 1 << width_bits) - 1);
+      long long off = (long long) field;
+
+      if ((field & ((unsigned long long) 1 << (width_bits - 1))) != 0)
+	off -= (long long) 1 << width_bits;
+      for (i = 0; i < insn->nops; i++)
+	{
+	  const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+
+	  if (op->kind == CUDA_SASS_OP_GUARD
+	      || op->kind == CUDA_SASS_OP_IMPLICIT
+	      || op->kind == CUDA_SASS_OP_IMM
+	      || op->kind == CUDA_SASS_OP_BAR
+	      || (op->kind == CUDA_SASS_OP_MEM && op->base != 0xff)
+	      || (i > 0 && op->kind == CUDA_SASS_OP_PRED))
+	    continue;
+	  (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
+	  cuda_print_operand (info, insn, table->ops + insn->first_op, i, lw, hw);
+	  printed = 1;
+	}
+      (*info->fprintf_func) (info->stream, "%s0x%llx",
+			     printed ? ", " : " ",
+			     (unsigned long long) (pc + 16 + 4 * off));
+      return width;
+    }
+
+  /* ISETP: destination predicate, boolean predicate, sources, then the
+     comparison predicate.  PLOP3: predicate operands in the same order,
+     with the two register fields interpreted as predicate registers.  */
+  if (strcmp (insn->mnemonic, "ISETP") == 0)
+    {
+      const struct cuda_sass_operand *ops = table->ops + insn->first_op;
+
+      /* Pu is the destination predicate, Pv the boolean operand and Pp the
+	 comparison predicate (the header's parameter names do not match
+	 NVIDIA's output order).  */
+      for (int pass = 0; pass < 4; pass++)
+	for (i = 0; i < insn->nops; i++)
+	  {
+	    const struct cuda_sass_operand *op = &ops[i];
+
+	    if (pass == 0 && !cuda_name_is (op, "Pu"))
+	      continue;
+	    if (pass == 1
+		&& !cuda_name_is (op, "Pv") && !cuda_name_is (op, "cop"))
+	      continue;
+	    if (pass == 2
+		&& (op->kind != CUDA_SASS_OP_GPR
+		    && op->kind != CUDA_SASS_OP_IMM))
+	      continue;
+	    if (pass == 3 && !cuda_name_is (op, "Pp"))
+	      continue;
+	    (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
+	    cuda_print_operand (info, insn, ops, i, lw, hw);
+	    printed = 1;
+	  }
+      return width;
+    }
+
+  if (strcmp (insn->mnemonic, "PLOP3") == 0)
+    {
+      const struct cuda_sass_operand *ops = table->ops + insn->first_op;
+
+      for (int pass = 0; pass < 4; pass++)
+	for (i = 0; i < insn->nops; i++)
+	  {
+	    const struct cuda_sass_operand *op = &ops[i];
+
+	    if (pass == 0 && !cuda_name_is (op, "Pp"))
+	      continue;
+	    if (pass == 1 && !cuda_name_is (op, "Pu"))
+	      continue;
+	    if (pass == 2
+		&& (op->kind != CUDA_SASS_OP_GPR
+		    && op->kind != CUDA_SASS_OP_IMM))
+	      continue;
+	    if (pass == 3 && !cuda_name_is (op, "Pr"))
+	      continue;
+	    (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
+	    if (pass == 2 && op->kind == CUDA_SASS_OP_GPR)
+	      {
+		unsigned int v = cuda_field_value (op, lw, hw);
+
+		if (v == 7)
+		  (*info->fprintf_func) (info->stream, "PT");
+		else
+		  (*info->fprintf_func) (info->stream, "P%u", v);
+	      }
+	    else
+	      cuda_print_operand (info, insn, ops, i, lw, hw);
+	    printed = 1;
+	  }
+      return width;
+    }
 
   for (i = 0; i < insn->nops; i++)
     {
