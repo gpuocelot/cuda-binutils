@@ -35,6 +35,9 @@
 #define SHT_CUDA_RESOLVED_RELA	0x70000003 /* .nv.resolvedrela.<target> */
 #define SHT_CUDA_METADATA	0x70000004 /* .nv.metadata[.<entry>] */
 #define SHT_CUDA_PGO_INFO	0x70000005 /* .nv.pgoinfo.<target> */
+/* Used for .nv.constant<bank>[.<entry>] by recent toolchains; most
+   cubins still mark their constant sections SHT_PROGBITS.  */
+#define SHT_CUDA_CONSTANT	0x70000006
 
 /* Always the section named .nv.rel.action: a per-toolkit relocation
    action template, added by nvlink and not rewritten by it.  Each record

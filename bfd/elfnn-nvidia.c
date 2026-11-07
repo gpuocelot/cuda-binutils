@@ -227,6 +227,729 @@ elfNN_cuda_print_private_bfd_data (bfd *abfd, void *ptr)
   return true;
 }
 
+/* Writing a cubin.
+
+   The generic ELF writer does not understand the CUDA-specific meaning
+   of sh_link and sh_info, cannot emit both a SHT_REL and a SHT_RELA
+   section for one section, and resets e_version to EV_CURRENT.  The
+   hooks below restore those fields when a cubin is copied (objcopy) or
+   otherwise rewritten.  Relocations are still never applied.
+
+   The conventions restored here, measured over the cubin corpus:
+
+     .text.<entry>            sh_link = .symtab
+                              sh_info = regcount << 24 | entry symbol
+     .nv.info.<entry>         sh_link = .symtab
+                              sh_info = index of .text.<entry>
+     .nv.shared.<entry>       sh_link = 0, sh_info = index of .text.<entry>
+     .nv.constant<bank>.<e>   sh_link = 0, sh_info = index of .text.<entry>
+     .nv.info                 sh_link = .symtab or 0, sh_info = 0
+     .nv.callgraph            sh_link = .symtab, sh_info = 0
+     .nv.prototype            sh_link = .symtab, sh_info = 0
+
+   Note that sh_info of .nv.info.<entry> and of the constant and shared
+   sections is a *section* index, while for .text.<entry> the low 24
+   bits are a symbol index.  */
+
+struct cuda_section_info
+{
+  /* sh_info of the input section.  For .text.<entry> this is
+     regcount << 24 | entry symbol index.  */
+  unsigned int orig_sh_info;
+  /* Number of entries in an input SHT_REL / SHT_RELA section.  */
+  unsigned int rel_count;
+  unsigned int rela_count;
+  /* Whether the input section linked to the symbol table.  */
+  bool had_sh_link;
+  /* Set when the input used both REL and RELA for this section.  */
+  bool split_relocs;
+  /* The REL part of the relocation list passed to
+     bfd_finalize_section_relocs; the RELA part follows it.  */
+  arelent **rel_relocs;
+};
+
+struct cuda_output_info
+{
+  unsigned int e_version;
+  bool have_e_version;
+  /* Whether a section stores offsets into .strtab.  */
+  bool strtab_users;
+  /* Raw input symbol and string tables, used to detect symbol
+     renumbering and to preserve the string table.  */
+  bfd_byte *orig_symtab;
+  bfd_size_type orig_symtab_size;
+  unsigned int orig_sym_entsize;
+  bfd_byte *orig_strtab;
+  bfd_size_type orig_strtab_size;
+};
+
+/* Create the second relocation section header of a section that has
+   both REL and RELA relocations.  This mirrors the static
+   _bfd_elf_init_reloc_shdr in elf.c, which is not exported.  */
+
+static Elf_Internal_Shdr *
+cuda_make_reloc_hdr (bfd *abfd, struct bfd_elf_section_reloc_data *rd,
+		     const char *sec_name, bool use_rela_p)
+{
+  elf_backend_data *bed = get_elf_backend_data (abfd);
+  Elf_Internal_Shdr *hdr;
+  char *name;
+
+  BFD_ASSERT (rd->hdr == NULL);
+  hdr = bfd_zalloc (abfd, sizeof (*hdr));
+  if (hdr == NULL)
+    return NULL;
+  name = bfd_alloc (abfd, sizeof ".rela" + strlen (sec_name));
+  if (name == NULL)
+    return NULL;
+  sprintf (name, "%s%s", use_rela_p ? ".rela" : ".rel", sec_name);
+  hdr->sh_name = _bfd_elf_strtab_add (elf_shstrtab (abfd), name, false);
+  if (hdr->sh_name == (unsigned int) -1)
+    return NULL;
+  rd->hdr = hdr;
+  hdr->sh_type = use_rela_p ? SHT_RELA : SHT_REL;
+  hdr->sh_entsize = use_rela_p ? bed->s->sizeof_rela : bed->s->sizeof_rel;
+  hdr->sh_addralign = (bfd_vma) 1 << bed->s->log_file_align;
+  return hdr;
+}
+
+/* Record the input section's sh_info, relocation split and link flag
+   while objcopy creates the output section.  */
+
+static bool
+elfNN_cuda_copy_private_section_data (bfd *ibfd, asection *isec,
+				      bfd *obfd, asection *osec,
+				      struct bfd_link_info *info)
+{
+  struct bfd_elf_section_data *isd;
+  struct cuda_section_info *ci;
+
+  if (! _bfd_elf_copy_private_section_data (ibfd, isec, obfd, osec, info))
+    return false;
+
+  /* Only the objcopy path is handled here; a relocatable link has its
+     own relocation accounting.  */
+  if (info != NULL
+      || bfd_get_flavour (ibfd) != bfd_target_elf_flavour
+      || elf_elfheader (ibfd)->e_machine != EM_CUDA)
+    return true;
+
+  isd = elf_section_data (isec);
+  ci = bfd_alloc (obfd, sizeof (*ci));
+  if (ci == NULL)
+    return false;
+  ci->orig_sh_info = isd->this_hdr.sh_info;
+  ci->rel_count = isd->rel.hdr != NULL
+    ? NUM_SHDR_ENTRIES (isd->rel.hdr) : 0;
+  ci->rela_count = isd->rela.hdr != NULL
+    ? NUM_SHDR_ENTRIES (isd->rela.hdr) : 0;
+  ci->had_sh_link = isd->this_hdr.sh_link != 0;
+  ci->split_relocs = false;
+  ci->rel_relocs = NULL;
+  bfd_set_section_userdata (osec, ci);
+  return true;
+}
+
+/* Split a flat list of REL and RELA relocations.  elf_slurp_reloc_table
+   puts the REL entries first, so the split is by count.  The generic
+   writer then emits the RELA section; the REL section is written by
+   elfNN_cuda_section_processing.  If objcopy filtered relocations the
+   counts no longer add up and the old (merged) behaviour is kept.  */
+
+static bool
+elfNN_cuda_finalize_section_relocs (bfd *abfd, asection *sec,
+				    arelent **relptr, unsigned int count)
+{
+  struct cuda_section_info *ci = bfd_section_userdata (sec);
+
+  if (ci == NULL || relptr == NULL
+      || ci->rel_count == 0 || ci->rela_count == 0
+      || ci->rel_count + ci->rela_count != count)
+    return _bfd_generic_finalize_section_relocs (abfd, sec, relptr, count);
+
+  ci->split_relocs = true;
+  ci->rel_relocs = relptr;
+  return _bfd_generic_finalize_section_relocs (abfd, sec,
+					       relptr + ci->rel_count,
+					       ci->rela_count);
+}
+
+/* Make sure both relocation section headers exist when the input had
+   both kinds of relocation section.  */
+
+static bool
+elfNN_cuda_fake_sections (bfd *abfd, Elf_Internal_Shdr *this_hdr
+			  ATTRIBUTE_UNUSED, asection *asect)
+{
+  struct cuda_section_info *ci = bfd_section_userdata (asect);
+  struct bfd_elf_section_data *esd;
+
+  if (ci == NULL || !ci->split_relocs)
+    return true;
+
+  esd = elf_section_data (asect);
+  if (esd->rel.hdr == NULL)
+    {
+      if (cuda_make_reloc_hdr (abfd, &esd->rel, asect->name, false) == NULL)
+	return false;
+      esd->rel.hdr->sh_size = ci->rel_count * esd->rel.hdr->sh_entsize;
+    }
+  if (esd->rela.hdr == NULL)
+    {
+      if (cuda_make_reloc_hdr (abfd, &esd->rela, asect->name, true) == NULL)
+	return false;
+      esd->rela.hdr->sh_size = ci->rela_count * esd->rela.hdr->sh_entsize;
+    }
+  return true;
+}
+
+/* Write the SHT_REL section that the generic writer skipped.  The
+   addend of a REL relocation lives in the relocated word, which has
+   been copied unchanged, so only r_offset and r_info are emitted.  */
+
+static bool
+cuda_write_rel_section (bfd *abfd, asection *sec, Elf_Internal_Shdr *hdr,
+			struct cuda_section_info *ci)
+{
+  elf_backend_data *bed = get_elf_backend_data (abfd);
+  bfd_size_type size;
+  bfd_byte *contents;
+  bfd_vma addr_offset;
+  asymbol *last_sym = NULL;
+  int last_sym_idx = 0;
+  unsigned int i;
+
+  if (ci->rel_count == 0)
+    {
+      hdr->sh_size = 0;
+      return true;
+    }
+  if (_bfd_mul_overflow (ci->rel_count, bed->s->sizeof_rel, &size))
+    {
+      bfd_set_error (bfd_error_file_too_big);
+      return false;
+    }
+  contents = bfd_zalloc (abfd, size);
+  if (contents == NULL)
+    return false;
+  hdr->contents = contents;
+  hdr->sh_size = size;
+
+  /* Section relative for a relocatable object, absolute for an
+     executable one; this matches elf_write_relocs.  */
+  addr_offset = ((abfd->flags & (EXEC_P | DYNAMIC)) != 0) ? sec->vma : 0;
+
+  for (i = 0; i < ci->rel_count; i++)
+    {
+      arelent *ptr = ci->rel_relocs[i];
+      Elf_Internal_Rela rel;
+      asymbol *sym;
+      int n;
+
+      if (ptr == NULL || ptr->howto == NULL
+	  || ptr->sym_ptr_ptr == NULL || *ptr->sym_ptr_ptr == NULL)
+	{
+	  /* xgettext:c-format */
+	  _bfd_error_handler (_("%pB(%pA): malformed relocation"),
+			      abfd, sec);
+	  bfd_set_error (bfd_error_bad_value);
+	  return false;
+	}
+
+      sym = *ptr->sym_ptr_ptr;
+      if (sym == last_sym)
+	n = last_sym_idx;
+      else if (bfd_is_abs_section (sym->section)
+	       && sym->value == 0 && (sym->flags & BSF_RELC) == 0)
+	n = STN_UNDEF;
+      else
+	{
+	  n = _bfd_elf_symbol_from_bfd_symbol (abfd, &sym);
+	  if (n < 0)
+	    return false;
+	  last_sym = sym;
+	  last_sym_idx = n;
+	}
+
+      rel.r_offset = ptr->address + addr_offset;
+      rel.r_info = ELFNN_R_INFO ((bfd_vma) n, (bfd_vma) ptr->howto->type);
+      rel.r_addend = 0;
+      bed->s->swap_reloc_out (abfd, &rel,
+			      contents + i * bed->s->sizeof_rel);
+    }
+  return true;
+}
+
+/* Return the output section index of .text.<func>, or 0.  */
+
+static unsigned int
+cuda_text_section_index (bfd *abfd, const char *func)
+{
+  asection *sec;
+
+  for (sec = abfd->sections; sec != NULL; sec = sec->next)
+    {
+      const char *name = bfd_section_name (sec);
+
+      if (strncmp (name, ".text.", 6) == 0 && strcmp (name + 6, func) == 0)
+	return _bfd_elf_section_from_bfd_section (abfd, sec);
+    }
+  return 0;
+}
+
+/* Find the output symbol index of the canonical entry of .text.<func>.
+   The entry symbol is the one marked STO_CUDA_ENTRY; device functions
+   that are not entry points have no such symbol and keep index 0.  */
+
+static unsigned int
+cuda_find_entry_symbol (bfd *abfd, asection *sec, const char *func,
+			unsigned int orig_low)
+{
+  asymbol **syms = bfd_get_outsymbols (abfd);
+  long count = bfd_get_symcount (abfd);
+  unsigned int by_name = 0;
+  long i;
+
+  for (i = 0; i < count; i++)
+    {
+      asymbol *sym = syms[i];
+      elf_symbol_type *type;
+
+      /* objcopy hands the output BFD the input symbols, so their
+	 section points at the input section and must be mapped.  */
+      if (sym->udata.i == 0 || sym->section == NULL
+	  || (sym->section != sec
+	      && sym->section->output_section != sec))
+	continue;
+      type = elf_symbol_from (sym);
+      if (type != NULL
+	  && (type->internal_elf_sym.st_other & STO_CUDA_ENTRY) != 0)
+	return sym->udata.i & 0xffffffu;
+      if (by_name == 0 && strcmp (bfd_asymbol_name (sym), func) == 0)
+	by_name = sym->udata.i & 0xffffffu;
+    }
+
+  if (orig_low == 0)
+    return 0;
+  return by_name;
+}
+
+/* Restore the CUDA-specific sh_link and sh_info fields.  */
+
+static void
+cuda_fix_section_links (bfd *abfd, asection *sec, Elf_Internal_Shdr *hdr)
+{
+  struct cuda_section_info *ci = bfd_section_userdata (sec);
+  const char *name = bfd_section_name (sec);
+  unsigned int link = 0;
+  unsigned int info = 0;
+
+  if (strncmp (name, ".text.", 6) == 0)
+    {
+      link = elf_onesymtab (abfd);
+      info = ((ci->orig_sh_info & 0xff000000u)
+	      | cuda_find_entry_symbol (abfd, sec, name + 6,
+					ci->orig_sh_info & 0xffffffu));
+    }
+  else if (strncmp (name, ".nv.info", 8) == 0
+	   && (name[8] == '\0' || name[8] == '.'))
+    {
+      link = ci->had_sh_link ? elf_onesymtab (abfd) : 0;
+      if (name[8] == '.')
+	info = cuda_text_section_index (abfd, name + 9);
+    }
+  else if (strncmp (name, ".nv.shared.", 11) == 0)
+    info = cuda_text_section_index (abfd, name + 11);
+  else if (strncmp (name, ".nv.constant", 12) == 0)
+    {
+      const char *p = name + 12;
+
+      while (*p >= '0' && *p <= '9')
+	p++;
+      if (*p == '.')
+	info = cuda_text_section_index (abfd, p + 1);
+    }
+  else if (strncmp (name, ".nv.callgraph", 13) == 0
+	   || strncmp (name, ".nv.prototype", 13) == 0)
+    link = ci->had_sh_link ? elf_onesymtab (abfd) : 0;
+  else
+    return;
+
+  hdr->sh_link = link;
+  hdr->sh_info = info;
+}
+
+static bool
+elfNN_cuda_section_processing (bfd *abfd, Elf_Internal_Shdr *hdr)
+{
+  asection *sec;
+
+  /* A SHT_REL header without a BFD section is the one created in
+     elfNN_cuda_fake_sections.  */
+  if (hdr->sh_type == SHT_REL && hdr->bfd_section == NULL)
+    {
+      for (sec = abfd->sections; sec != NULL; sec = sec->next)
+	{
+	  struct cuda_section_info *ci = bfd_section_userdata (sec);
+
+	  if (ci != NULL && ci->split_relocs
+	      && elf_section_data (sec)->rel.hdr == hdr)
+	    return cuda_write_rel_section (abfd, sec, hdr, ci);
+	}
+      return true;
+    }
+
+  sec = hdr->bfd_section;
+  if (sec != NULL && bfd_section_userdata (sec) != NULL
+      && &elf_section_data (sec)->this_hdr == hdr)
+    cuda_fix_section_links (abfd, sec, hdr);
+  return true;
+}
+
+/* Sections that store offsets into .strtab instead of symbol names.  */
+
+static bool
+cuda_has_strtab_users (bfd *abfd)
+{
+  Elf_Internal_Shdr **shdrs = elf_elfsections (abfd);
+  unsigned int n = elf_numsections (abfd);
+  unsigned int i;
+
+  if (shdrs == NULL)
+    return false;
+  for (i = 1; i < n; i++)
+    {
+      Elf_Internal_Shdr *h = shdrs[i];
+
+      if (h != NULL
+	  && (h->sh_type == SHT_CUDA_PROTOTYPE
+	      || h->sh_type == SHT_CUDA_CALLGRAPH
+	      || h->sh_type == SHT_CUDA_METADATA))
+	return true;
+    }
+  return false;
+}
+
+/* Remember e_version: a cubin records the toolkit version multiplied
+   by ten there, while _bfd_elf_init_file_header resets it to
+   EV_CURRENT.  Also keep the input string table when sections store
+   offsets into it: the writer regenerates .strtab from symbol names
+   only, which would leave those offsets dangling.  */
+
+static bool
+elfNN_cuda_copy_private_bfd_data (bfd *ibfd, bfd *obfd)
+{
+  if (! _bfd_elf_copy_private_bfd_data (ibfd, obfd))
+    return false;
+
+  if (bfd_get_flavour (ibfd) == bfd_target_elf_flavour
+      && elf_elfheader (ibfd)->e_machine == EM_CUDA)
+    {
+      struct cuda_output_info *oi = bfd_usrdata (obfd);
+      int symtab_index;
+
+      if (oi == NULL)
+	{
+	  oi = bfd_alloc (obfd, sizeof (*oi));
+	  if (oi == NULL)
+	    return false;
+	  bfd_set_usrdata (obfd, oi);
+	  oi->have_e_version = false;
+	  oi->strtab_users = false;
+	  oi->orig_symtab = NULL;
+	  oi->orig_symtab_size = 0;
+	  oi->orig_sym_entsize = 0;
+	  oi->orig_strtab = NULL;
+	  oi->orig_strtab_size = 0;
+	}
+      oi->e_version = elf_elfheader (ibfd)->e_version;
+      oi->have_e_version = true;
+      oi->strtab_users = cuda_has_strtab_users (ibfd);
+
+      symtab_index = elf_onesymtab (ibfd);
+      if (symtab_index != 0
+	  && (unsigned int) symtab_index < elf_numsections (ibfd))
+	{
+	  Elf_Internal_Shdr *symh
+	    = elf_elfsections (ibfd)[symtab_index];
+	  Elf_Internal_Shdr *strh = NULL;
+
+	  if (symh != NULL && symh->sh_link != 0
+	      && symh->sh_link < elf_numsections (ibfd))
+	    strh = elf_elfsections (ibfd)[symh->sh_link];
+	  if (symh != NULL && symh->sh_size != 0 && strh != NULL
+	      && strh->sh_size != 0)
+	    {
+	      bfd_byte *symbuf = bfd_alloc (obfd, symh->sh_size);
+	      bfd_byte *strbuf = bfd_alloc (obfd, strh->sh_size);
+
+	      if (symbuf == NULL || strbuf == NULL)
+		return false;
+	      if (bfd_seek (ibfd, symh->sh_offset, SEEK_SET) != 0
+		  || bfd_read (symbuf, symh->sh_size, ibfd) != symh->sh_size
+		  || bfd_seek (ibfd, strh->sh_offset, SEEK_SET) != 0
+		  || bfd_read (strbuf, strh->sh_size, ibfd) != strh->sh_size)
+		return false;
+	      oi->orig_symtab = symbuf;
+	      oi->orig_symtab_size = symh->sh_size;
+	      oi->orig_sym_entsize = symh->sh_entsize;
+	      oi->orig_strtab = strbuf;
+	      oi->orig_strtab_size = strh->sh_size;
+	    }
+	}
+    }
+  return true;
+}
+
+/* Name of input symbol INDEX, or NULL.  A cubin is little endian, so the
+   symbol name is always a little endian 32-bit field at offset 0.  */
+
+static const char *
+cuda_input_sym_name (struct cuda_output_info *oi, unsigned int index)
+{
+  const bfd_byte *p;
+  unsigned int nameoff;
+  bfd_size_type count;
+
+  if (oi->orig_symtab == NULL || oi->orig_sym_entsize == 0)
+    return NULL;
+  count = oi->orig_symtab_size / oi->orig_sym_entsize;
+  if (index >= count)
+    return NULL;
+  p = oi->orig_symtab + (bfd_size_type) index * oi->orig_sym_entsize;
+  nameoff = (unsigned int) p[0] | ((unsigned int) p[1] << 8)
+    | ((unsigned int) p[2] << 16) | ((unsigned int) p[3] << 24);
+  if (nameoff >= oi->orig_strtab_size)
+    return NULL;
+  return (const char *) (oi->orig_strtab + nameoff);
+}
+
+/* True if the generic writer renumbered the symbol table.  It sorts
+   locals before globals and may add section symbols, which invalidates
+   every symbol index embedded in section contents.  */
+
+static bool
+cuda_symbols_renumbered (bfd *abfd, struct cuda_output_info *oi)
+{
+  asymbol **syms;
+  long symcount;
+  long origcount;
+  long i;
+
+  if (oi->orig_symtab == NULL)
+    return false;
+  /* The input table includes the null symbol; bfd_get_symcount does
+     not.  */
+  origcount = oi->orig_symtab_size / oi->orig_sym_entsize;
+  symcount = bfd_get_symcount (abfd);
+  if (symcount + 1 != origcount)
+    return true;
+  syms = bfd_get_outsymbols (abfd);
+  if (syms == NULL)
+    return false;
+  for (i = 0; i < symcount; i++)
+    {
+      unsigned int idx = syms[i]->udata.i;
+      const char *name;
+      const char *oname;
+
+      /* The writer emits unnamed local section symbols; their names
+	 are not part of the symbol identity we compare.  */
+      if (idx == 0 || (syms[i]->flags & BSF_SECTION_SYM) != 0)
+	continue;
+      name = bfd_asymbol_name (syms[i]);
+      oname = cuda_input_sym_name (oi, idx);
+      if (oname == NULL || strcmp (name, oname) != 0)
+	return true;
+    }
+  return false;
+}
+
+/* Find NAME in a string table, returning its offset or -1.  */
+
+static bfd_size_type
+cuda_strtab_lookup (const bfd_byte *tab, bfd_size_type size,
+		    const char *name)
+{
+  bfd_size_type off = 0;
+  size_t len = strlen (name);
+
+  while (off < size)
+    {
+      const bfd_byte *nul = memchr (tab + off, 0, size - off);
+      size_t entry_len;
+
+      if (nul == NULL)
+	break;
+      entry_len = nul - (tab + off);
+      if (entry_len == len && memcmp (tab + off, name, len) == 0)
+	return off;
+      off += entry_len + 1;
+    }
+  return (bfd_size_type) -1;
+}
+
+/* Put the original string table at the end of the file, point .strtab
+   at it and rewrite the symbol names to use the original offsets.
+   Names that are not in the original table (synthetic section symbols
+   are the only ones expected) are appended, so the offsets recorded by
+   .nv.prototype, .nv.callgraph and .nv.metadata stay valid.  */
+
+static bool
+cuda_preserve_strtab (bfd *abfd, struct cuda_output_info *oi)
+{
+  Elf_Internal_Shdr *symtab = &elf_tdata (abfd)->symtab_hdr;
+  Elf_Internal_Shdr *strtab = &elf_tdata (abfd)->strtab_hdr;
+  Elf_Internal_Ehdr *ehdr = elf_elfheader (abfd);
+  elf_backend_data *bed = get_elf_backend_data (abfd);
+  asymbol **syms;
+  long symcount;
+  bfd_size_type *offs;
+  bfd_size_type total;
+  bfd_byte *buf;
+  file_ptr at;
+  long i;
+
+  if (! oi->strtab_users || oi->orig_strtab == NULL
+      || symtab->contents == NULL
+      || symtab->sh_size == 0 || strtab->sh_size == 0)
+    return true;
+
+  syms = bfd_get_outsymbols (abfd);
+  symcount = bfd_get_symcount (abfd);
+  if (syms == NULL || symcount <= 0)
+    return true;
+
+  offs = bfd_alloc (abfd, ((size_t) symcount + 1) * sizeof (*offs));
+  if (offs == NULL)
+    return false;
+  for (i = 0; i <= symcount; i++)
+    offs[i] = 0;
+
+  /* Locate every symbol name in the input string table.  */
+  total = oi->orig_strtab_size;
+  for (i = 0; i < symcount; i++)
+    {
+      const char *name = bfd_asymbol_name (syms[i]);
+      unsigned int idx = syms[i]->udata.i;
+      bfd_size_type off;
+
+      if (name == NULL || *name == '\0' || idx == 0
+	  || idx > (unsigned int) symcount)
+	continue;
+      off = cuda_strtab_lookup (oi->orig_strtab, oi->orig_strtab_size, name);
+      if (off == (bfd_size_type) -1)
+	{
+	  off = total;
+	  total += strlen (name) + 1;
+	}
+      offs[idx] = off;
+    }
+
+  buf = bfd_alloc (abfd, total);
+  if (buf == NULL)
+    return false;
+  memcpy (buf, oi->orig_strtab, oi->orig_strtab_size);
+
+  /* Copy the names that had to be appended, in the same order.  */
+  {
+    bfd_size_type fill = oi->orig_strtab_size;
+
+    for (i = 0; i < symcount; i++)
+      {
+	const char *name = bfd_asymbol_name (syms[i]);
+	unsigned int idx = syms[i]->udata.i;
+
+	if (name == NULL || *name == '\0' || idx == 0
+	    || idx > (unsigned int) symcount)
+	  continue;
+	if (offs[idx] >= oi->orig_strtab_size)
+	  {
+	    size_t len = strlen (name) + 1;
+
+	    memcpy (buf + fill, name, len);
+	    fill += len;
+	  }
+      }
+  }
+
+  /* st_name is the first four bytes of either Elf32_Sym or Elf64_Sym.  */
+  for (i = 0; i < symcount; i++)
+    {
+      unsigned int idx = syms[i]->udata.i;
+
+      if (idx == 0 || idx > (unsigned int) symcount)
+	continue;
+      bfd_put_32 (abfd, offs[idx],
+		  symtab->contents + (bfd_size_type) idx * bed->s->sizeof_sym);
+    }
+
+  if (bfd_seek (abfd, symtab->sh_offset, SEEK_SET) != 0
+      || bfd_write (symtab->contents, symtab->sh_size, abfd)
+	 != symtab->sh_size)
+    return false;
+
+  /* The section headers have not been written yet; e_shoff currently
+     points at the end of the file.  Put the string table there and
+     move the headers behind it.  */
+  at = ehdr->e_shoff;
+  if (bfd_seek (abfd, at, SEEK_SET) != 0
+      || bfd_write (buf, total, abfd) != total)
+    return false;
+  strtab->sh_offset = at;
+  strtab->sh_size = total;
+  ehdr->e_shoff = (at + total + 7) & ~(bfd_vma) 7;
+  return true;
+}
+
+/* True if the file has a section of TYPE.  */
+
+static bool
+cuda_has_section_type (bfd *abfd, unsigned int type)
+{
+  Elf_Internal_Shdr **shdrs = elf_elfsections (abfd);
+  unsigned int n = elf_numsections (abfd);
+  unsigned int i;
+
+  if (shdrs == NULL)
+    return false;
+  for (i = 1; i < n; i++)
+    if (shdrs[i] != NULL && shdrs[i]->sh_type == type)
+      return true;
+  return false;
+}
+
+static bool
+elfNN_cuda_final_write_processing (bfd *abfd)
+{
+  struct cuda_output_info *oi = bfd_usrdata (abfd);
+
+  if (! _bfd_elf_final_write_processing (abfd))
+    return false;
+  if (oi != NULL && oi->have_e_version)
+    {
+      /* Section contents that embed symbol indices -- .nv.info
+	 attributes, call graph and prototype records -- become invalid
+	 when the generic writer renumbers symbols.  This happens for
+	 cubins from old toolkits whose symbol table is not sorted with
+	 the locals first; warn rather than quietly produce a cubin that
+	 may not load.  */
+      if (cuda_has_section_type (abfd, SHT_CUDA_INFO)
+	  && cuda_symbols_renumbered (abfd, oi))
+	_bfd_error_handler
+	  /* xgettext:c-format */
+	  (_("%pB: warning: symbol table renumbered; symbol indices "
+	     "stored in CUDA section contents (.nv.info, .nv.callgraph, "
+	     ".nv.prototype) were not updated and the result may not "
+	     "load"), abfd);
+
+      elf_elfheader (abfd)->e_version = oi->e_version;
+      if (! cuda_preserve_strtab (abfd, oi))
+	return false;
+    }
+  return true;
+}
+
 #define TARGET_LITTLE_SYM	nvidia_elfNN_le_vec
 #define TARGET_LITTLE_NAME	"elfNN-nvidia"
 
@@ -249,15 +972,28 @@ elfNN_cuda_print_private_bfd_data (bfd *abfd, void *ptr)
 #define elf_backend_object_p	elfNN_cuda_object_p
 
 /* A cubin may contain both SHT_REL and SHT_RELA sections, even in the
-   same file.  */
+   same file.  A section that only has REL relocations must not be
+   turned into a RELA section on the way out, so RELA is not the
+   default; the input parser sets use_rela_p when it sees a SHT_RELA
+   section.  */
 #define elf_backend_may_use_rel_p	1
 #define elf_backend_may_use_rela_p	1
-#define elf_backend_default_use_rela_p	1
+#define elf_backend_default_use_rela_p	0
 
 #define elf_backend_can_gc_sections	0
 
 #define bfd_elfNN_bfd_reloc_type_lookup elfNN_cuda_reloc_type_lookup
 #define bfd_elfNN_bfd_reloc_name_lookup elfNN_cuda_reloc_name_lookup
 #define bfd_elfNN_bfd_print_private_bfd_data elfNN_cuda_print_private_bfd_data
+
+/* Writer hooks.  */
+#define bfd_elfNN_bfd_copy_private_bfd_data elfNN_cuda_copy_private_bfd_data
+#define bfd_elfNN_bfd_copy_private_section_data \
+  elfNN_cuda_copy_private_section_data
+#define bfd_elfNN_finalize_section_relocs elfNN_cuda_finalize_section_relocs
+#define elf_backend_fake_sections	elfNN_cuda_fake_sections
+#define elf_backend_section_processing	elfNN_cuda_section_processing
+#define elf_backend_final_write_processing \
+  elfNN_cuda_final_write_processing
 
 #include "elfNN-target.h"
