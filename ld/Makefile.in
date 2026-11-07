@@ -945,6 +945,7 @@ ALL_64_EMULATION_SOURCES = \
 	eelf64alpha_nbsd.c \
 	eelf64bmip.c \
 	eelf64bpf.c \
+	eelf64nvptx.c \
 	eelf64briscv.c \
 	eelf64briscv_lp64.c \
 	eelf64briscv_lp64f.c \

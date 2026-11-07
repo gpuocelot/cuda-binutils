@@ -28,6 +28,48 @@
 #include "libbfd.h"
 #include "elf-bfd.h"
 #include "elf/nvidia.h"
+#include "cuda-reloc.h"
+
+/* Section userdata shared by the writer and linker paths.  */
+#define CUDA_SECTION_INFO_MAGIC 0x43554441u
+
+struct cuda_section_info
+{
+  /* Tags the structure: the linker also uses section userdata, so a
+     non-NULL pointer is not enough to recognise our own record.  */
+  unsigned int magic;
+  /* sh_info of the input section.  For .text.<entry> this is
+     regcount << 24 | entry symbol index.  */
+  unsigned int orig_sh_info;
+  /* Number of entries in an input SHT_REL / SHT_RELA section.  */
+  unsigned int rel_count;
+  unsigned int rela_count;
+  /* Whether the input section linked to the symbol table.  */
+  bool had_sh_link;
+  /* Set when the input used both REL and RELA for this section.  */
+  bool split_relocs;
+  /* The REL part of the relocation list passed to
+     bfd_finalize_section_relocs; the RELA part follows it.  */
+  arelent **rel_relocs;
+};
+
+#define CUDA_OUTPUT_INFO_MAGIC 0x43554442u
+
+struct cuda_output_info
+{
+  unsigned int magic;
+  unsigned int e_version;
+  bool have_e_version;
+  /* Whether a section stores offsets into .strtab.  */
+  bool strtab_users;
+  /* Raw input symbol and string tables, used to detect symbol
+     renumbering and to preserve the string table.  */
+  bfd_byte *orig_symtab;
+  bfd_size_type orig_symtab_size;
+  unsigned int orig_sym_entsize;
+  bfd_byte *orig_strtab;
+  bfd_size_type orig_strtab_size;
+};
 
 /* Relocations are never applied by this backend; a cubin is an input
    format for dumping.  The howto entries exist so that objdump -r and
@@ -235,6 +277,313 @@ elfNN_cuda_allow_non_load_phdr (bfd *abfd ATTRIBUTE_UNUSED,
   return true;
 }
 
+/* Apply the CUDA relocations of one input section during a final link.
+
+   A relocatable link does not come here: the generic ELF linker keeps the
+   relocations in the output, which is exactly what a partial link must do.
+   For a final link the pure engine in cuda-reloc.c patches the instruction
+   fields.  SHT_REL entries carry their addend in the field, SHT_RELA
+   entries in r_addend.  */
+
+static bool
+elfNN_cuda_relocate_section (struct bfd_link_info *info,
+			     bfd *input_bfd,
+			     asection *input_section,
+			     bfd_byte *contents,
+			     Elf_Internal_Rela *relocs,
+			     Elf_Internal_Sym *local_syms,
+			     asection **local_sections)
+{
+  struct elf_backend_data *bed = get_elf_backend_data (input_bfd);
+  Elf_Internal_Shdr *symtab_hdr = &elf_symtab_hdr (input_bfd);
+  struct elf_link_hash_entry **sym_hashes = elf_sym_hashes (input_bfd);
+  struct bfd_elf_section_data *esd = elf_section_data (input_section);
+  bfd_size_type size = bfd_section_size (input_section);
+  unsigned int elfclass = (bed->s->elfclass == ELFCLASS64 ? 64 : 32);
+  unsigned long rel_count = 0;
+  Elf_Internal_Rela *rel;
+  unsigned long i;
+
+  /* A relocatable link keeps the relocations, but the output header
+     still has to remember the input architecture flags.  */
+  if (info->output_bfd != NULL)
+    {
+      Elf_Internal_Ehdr *ohdr = elf_elfheader (info->output_bfd);
+      Elf_Internal_Ehdr *ihdr = elf_elfheader (input_bfd);
+
+      if (ohdr->e_flags == 0)
+	ohdr->e_flags = ihdr->e_flags;
+      if (ohdr->e_ident[EI_OSABI] == ELFOSABI_NONE)
+	ohdr->e_ident[EI_OSABI] = ihdr->e_ident[EI_OSABI];
+      if (ohdr->e_ident[EI_ABIVERSION] == 0)
+	ohdr->e_ident[EI_ABIVERSION] = ihdr->e_ident[EI_ABIVERSION];
+    }
+
+  /* Remember the register count of a merged .text section: sh_info of
+     the input is regcount << 24 | entry symbol.  The output section
+     keeps the high byte so that the writer can restore it even though
+     the symbol index has to be recomputed.  */
+  if (input_section->output_section != NULL
+      && strncmp (bfd_section_name (input_section), ".text.", 6) == 0)
+    {
+      struct cuda_section_info *ci
+	= bfd_section_userdata (input_section->output_section);
+
+      if (ci == NULL || ci->magic != CUDA_SECTION_INFO_MAGIC)
+	{
+	  ci = bfd_alloc (info->output_bfd, sizeof (*ci));
+	  if (ci != NULL)
+	    {
+	      ci->magic = CUDA_SECTION_INFO_MAGIC;
+	      ci->orig_sh_info
+		= elf_section_data (input_section)->this_hdr.sh_info;
+	      ci->rel_count = 0;
+	      ci->rela_count = 0;
+	      ci->had_sh_link = true;
+	      ci->split_relocs = false;
+	      ci->rel_relocs = NULL;
+	      bfd_set_section_userdata (input_section->output_section, ci);
+	    }
+	}
+    }
+
+  if (bfd_link_relocatable (info))
+    return true;
+
+  if (esd->rel.hdr != NULL)
+    rel_count = NUM_SHDR_ENTRIES (esd->rel.hdr);
+
+  for (i = 0, rel = relocs; i < input_section->reloc_count; i++, rel++)
+    {
+      unsigned long r_symndx = ELFNN_R_SYM (rel->r_info);
+      unsigned int r_type = ELFNN_R_TYPE (rel->r_info);
+      Elf_Internal_Sym *sym = NULL;
+      asection *sec = NULL;
+      struct elf_link_hash_entry *h = NULL;
+      bfd_vma relocation = 0;
+      bool unresolved_reloc = false;
+      bool warned = false;
+      bool ignored = false;
+      bfd_signed_vma addend = rel->r_addend;
+      const char *errmsg = NULL;
+      cuda_reloc_value value;
+
+      if (r_type == R_CUDA_NONE)
+	continue;
+
+      if (!cuda_reloc_type_supported (r_type))
+	{
+	  const char *why = cuda_reloc_unsupported_reason (r_type);
+
+	  _bfd_error_handler
+	    /* xgettext:c-format */
+	    (_("%pB: cannot link relocation type %u in section %pA: %s"),
+	     input_bfd, r_type, input_section,
+	     why != NULL ? why : _("unsupported relocation"));
+	  return false;
+	}
+
+      /* YIELD relocations refer to no symbol: they add a small opcode
+	 or clear a predicate field.  */
+      if (r_type == R_CUDA_YIELD_OPCODE9_0
+	  || r_type == R_CUDA_YIELD_CLEAR_PRED4_87)
+	{
+	  value.sym = 0;
+	  value.addend = addend;
+	  value.place = 0;
+	  value.bank = 0;
+	  value.deleted = 0;
+	  if (!cuda_apply_reloc_at (contents, size, elfclass, r_type,
+				    rel->r_offset, &value, &errmsg))
+	    {
+	      _bfd_error_handler
+		(_("%pB: cannot apply relocation type %u in %pA at %#lx: %s"),
+		 input_bfd, r_type, input_section,
+		 (unsigned long) rel->r_offset,
+		 errmsg != NULL ? errmsg : _("unknown error"));
+	      return false;
+	    }
+	  continue;
+	}
+
+      if (r_symndx < symtab_hdr->sh_info)
+	{
+	  sym = local_syms + r_symndx;
+	  sec = local_sections[r_symndx];
+	  if (sec == NULL || bfd_is_und_section (sec))
+	    {
+	      if (info->callbacks->undefined_symbol != NULL)
+		(*info->callbacks->undefined_symbol)
+		  (info, bfd_elf_string_from_elf_section
+		   (input_bfd, symtab_hdr->sh_link, sym->st_name),
+		   input_bfd, input_section, rel->r_offset, true);
+	      return false;
+	    }
+	  relocation = (sec->output_section->vma + sec->output_offset
+			+ sym->st_value);
+	}
+      else
+	{
+	  RELOC_FOR_GLOBAL_SYMBOL (info, input_bfd, input_section, rel,
+				   r_symndx, symtab_hdr, sym_hashes,
+				   h, sec, relocation,
+				   unresolved_reloc, warned, ignored);
+	  if (unresolved_reloc)
+	    {
+	      /* UNUSED_CLEAR relocations intentionally tolerate a symbol
+		 that the linker dropped: they clear the field instead.  */
+	      if (r_type == R_CUDA_UNUSED_CLEAR32
+		  || r_type == R_CUDA_UNUSED_CLEAR64)
+		{
+		  relocation = 0;
+		  unresolved_reloc = false;
+		}
+	      else
+		{
+		  if (info->callbacks->undefined_symbol != NULL)
+		    (*info->callbacks->undefined_symbol)
+		      (info, h->root.root.string, input_bfd, input_section,
+		       rel->r_offset, true);
+		  return false;
+		}
+	    }
+	}
+
+      /* SHT_REL keeps the addend in the instruction field; the merged
+	 relocation list holds REL entries first.  */
+      if (i < rel_count)
+	{
+	  if (!cuda_reloc_read_addend_at (contents, size, r_type,
+					  rel->r_offset, &addend, &errmsg))
+	    {
+	      _bfd_error_handler
+		(_("%pB: cannot read the implicit addend of relocation type %u in %pA at %#lx: %s"),
+		 input_bfd, r_type, input_section,
+		 (unsigned long) rel->r_offset,
+		 errmsg != NULL ? errmsg : _("unknown error"));
+	      return false;
+	    }
+	}
+
+      value.sym = relocation;
+      value.addend = addend;
+      value.place = (input_section->output_section->vma
+		     + input_section->output_offset + rel->r_offset);
+      value.bank = 0;
+      value.deleted = (unresolved_reloc ? 1 : 0);
+
+      if (!cuda_apply_reloc_at (contents, size, elfclass, r_type,
+				rel->r_offset, &value, &errmsg))
+	{
+	  _bfd_error_handler
+	    (_("%pB: cannot apply relocation type %u in %pA at %#lx: %s"),
+	     input_bfd, r_type, input_section,
+	     (unsigned long) rel->r_offset,
+	     errmsg != NULL ? errmsg : _("unknown error"));
+	  return false;
+	}
+    }
+
+  return true;
+}
+
+/* Keep the CUDA-specific st_other bits when global symbols are merged.
+   The generic visibility merge only looks at the low two bits; without
+   this an entry symbol loses STO_CUDA_ENTRY and nvlink no longer sees a
+   kernel.  */
+
+static void
+elfNN_cuda_merge_symbol_attribute (struct elf_link_hash_entry *h,
+				   unsigned int st_other,
+				   bool is_definition ATTRIBUTE_UNUSED,
+				   bool copy ATTRIBUTE_UNUSED)
+{
+  h->other |= (st_other
+	       & (STO_CUDA_ENTRY | STO_CUDA_MANAGED
+		  | STO_CUDA_OBSCURED | STO_CUDA_MEMSPACE));
+}
+
+/* After a link, .text.<func> must name the output symbol table index of
+   the entry symbol in the low 24 bits of sh_info.  The linker has
+   already written the symbol table when this runs, so read it back and
+   match the entry flag and the function name.  */
+
+static void
+elfNN_cuda_fix_link_entry_indices (bfd *abfd)
+{
+  elf_backend_data *bed = get_elf_backend_data (abfd);
+  asection *symsec = bfd_get_section_by_name (abfd, ".symtab");
+  asection *strsec = bfd_get_section_by_name (abfd, ".strtab");
+  bfd_byte *symtab;
+  bfd_byte *strtab;
+  bfd_size_type symsize, strsize;
+  bfd_size_type entsize;
+  asection *sec;
+
+  if (symsec == NULL || strsec == NULL)
+    return;
+  symsize = bfd_section_size (symsec);
+  strsize = bfd_section_size (strsec);
+  entsize = (bfd_size_type) bed->s->sizeof_sym;
+  if (entsize == 0 || symsize == 0 || strsize == 0)
+    return;
+
+  /* The output BFD is open for writing, so reading the sections back
+     through bfd_get_section_contents may fail.  Prefer the raw buffers
+     that the linker cached in the ELF data.  */
+  if (elf_symtab_hdr (abfd).contents != NULL
+      && elf_tdata (abfd)->strtab_hdr.contents != NULL)
+    {
+      symtab = (bfd_byte *) elf_symtab_hdr (abfd).contents;
+      strtab = (bfd_byte *) elf_tdata (abfd)->strtab_hdr.contents;
+    }
+  else
+    {
+      symtab = bfd_malloc (symsize);
+      strtab = bfd_malloc (strsize);
+      if (symtab == NULL || strtab == NULL
+	  || !bfd_get_section_contents (abfd, symsec, symtab, 0, symsize)
+	  || !bfd_get_section_contents (abfd, strsec, strtab, 0, strsize))
+	{
+	  free (symtab);
+	  free (strtab);
+	  return;
+	}
+    }
+
+  for (sec = abfd->sections; sec != NULL; sec = sec->next)
+    {
+      const char *name = bfd_section_name (sec);
+      Elf_Internal_Shdr *hdr;
+      bfd_size_type i;
+
+      if (strncmp (name, ".text.", 6) != 0)
+	continue;
+      hdr = &elf_section_data (sec)->this_hdr;
+      for (i = 0; i < symsize / entsize; i++)
+	{
+	  Elf_Internal_Sym sym;
+
+	  if (!bed->s->swap_symbol_in (abfd, symtab + i * entsize,
+				       strtab, &sym))
+	    continue;
+	  if ((sym.st_other & STO_CUDA_ENTRY) != 0
+	      && sym.st_name < strsize
+	      && strcmp ((const char *) strtab + sym.st_name, name + 6) == 0)
+	    {
+	      hdr->sh_info = ((hdr->sh_info & 0xff000000u)
+			      | ((unsigned int) i & 0xffffffu));
+	      break;
+	    }
+	}
+    }
+
+  if (symtab != (bfd_byte *) elf_symtab_hdr (abfd).contents)
+    free (symtab);
+  if (strtab != (bfd_byte *) elf_tdata (abfd)->strtab_hdr.contents)
+    free (strtab);
+}
+
 /* Add a short CUDA-specific block to objdump -p output.  */
 
 static bool
@@ -277,38 +626,6 @@ elfNN_cuda_print_private_bfd_data (bfd *abfd, void *ptr)
    Note that sh_info of .nv.info.<entry> and of the constant and shared
    sections is a *section* index, while for .text.<entry> the low 24
    bits are a symbol index.  */
-
-struct cuda_section_info
-{
-  /* sh_info of the input section.  For .text.<entry> this is
-     regcount << 24 | entry symbol index.  */
-  unsigned int orig_sh_info;
-  /* Number of entries in an input SHT_REL / SHT_RELA section.  */
-  unsigned int rel_count;
-  unsigned int rela_count;
-  /* Whether the input section linked to the symbol table.  */
-  bool had_sh_link;
-  /* Set when the input used both REL and RELA for this section.  */
-  bool split_relocs;
-  /* The REL part of the relocation list passed to
-     bfd_finalize_section_relocs; the RELA part follows it.  */
-  arelent **rel_relocs;
-};
-
-struct cuda_output_info
-{
-  unsigned int e_version;
-  bool have_e_version;
-  /* Whether a section stores offsets into .strtab.  */
-  bool strtab_users;
-  /* Raw input symbol and string tables, used to detect symbol
-     renumbering and to preserve the string table.  */
-  bfd_byte *orig_symtab;
-  bfd_size_type orig_symtab_size;
-  unsigned int orig_sym_entsize;
-  bfd_byte *orig_strtab;
-  bfd_size_type orig_strtab_size;
-};
 
 /* Create the second relocation section header of a section that has
    both REL and RELA relocations.  This mirrors the static
@@ -365,6 +682,7 @@ elfNN_cuda_copy_private_section_data (bfd *ibfd, asection *isec,
   ci = bfd_alloc (obfd, sizeof (*ci));
   if (ci == NULL)
     return false;
+  ci->magic = CUDA_SECTION_INFO_MAGIC;
   ci->orig_sh_info = isd->this_hdr.sh_info;
   ci->rel_count = isd->rel.hdr != NULL
     ? NUM_SHDR_ENTRIES (isd->rel.hdr) : 0;
@@ -537,6 +855,12 @@ cuda_find_entry_symbol (bfd *abfd, asection *sec, const char *func,
   unsigned int by_name = 0;
   long i;
 
+  /* A linker output does not keep its symbols in the objcopy-style
+     outsymbols array; the entry index is then unknown here, so keep the
+     input value rather than dereferencing a null array.  */
+  if (syms == NULL || count <= 0)
+    return orig_low;
+
   for (i = 0; i < count; i++)
     {
       asymbol *sym = syms[i];
@@ -561,6 +885,17 @@ cuda_find_entry_symbol (bfd *abfd, asection *sec, const char *func,
   return by_name;
 }
 
+/* Output section index of .symtab, or 0 when there is none.  */
+
+static unsigned int
+cuda_symtab_index (bfd *abfd)
+{
+  asection *symtab = bfd_get_section_by_name (abfd, ".symtab");
+
+  return symtab != NULL
+    ? _bfd_elf_section_from_bfd_section (abfd, symtab) : 0;
+}
+
 /* Restore the CUDA-specific sh_link and sh_info fields.  */
 
 static void
@@ -570,6 +905,38 @@ cuda_fix_section_links (bfd *abfd, asection *sec, Elf_Internal_Shdr *hdr)
   const char *name = bfd_section_name (sec);
   unsigned int link = 0;
   unsigned int info = 0;
+
+  /* The writer records the input fields in section userdata; a linker
+     output either has none or uses the field for its own data.  Restore
+     the parts that can be derived from the output sections.  The
+     register count of a merged function is not available here; a
+     relocatable link leaves it zero and a later metadata pass (L2.2)
+     fills it in.  */
+  if (ci == NULL || ci->magic != CUDA_SECTION_INFO_MAGIC)
+    {
+      if (strncmp (name, ".text.", 6) == 0)
+	{
+	  hdr->sh_link = cuda_symtab_index (abfd);
+	  hdr->sh_info = 0;
+	}
+      else if (strncmp (name, ".nv.info.", 9) == 0)
+	{
+	  hdr->sh_link = cuda_symtab_index (abfd);
+	  hdr->sh_info = cuda_text_section_index (abfd, name + 9);
+	}
+      else if (strncmp (name, ".nv.shared.", 11) == 0)
+	hdr->sh_info = cuda_text_section_index (abfd, name + 11);
+      else if (strncmp (name, ".nv.constant", 12) == 0)
+	{
+	  const char *p = name + 12;
+
+	  while (*p >= '0' && *p <= '9')
+	    p++;
+	  if (*p == '.')
+	    hdr->sh_info = cuda_text_section_index (abfd, p + 1);
+	}
+      return;
+    }
 
   if (strncmp (name, ".text.", 6) == 0)
     {
@@ -619,7 +986,8 @@ elfNN_cuda_section_processing (bfd *abfd, Elf_Internal_Shdr *hdr)
 	{
 	  struct cuda_section_info *ci = bfd_section_userdata (sec);
 
-	  if (ci != NULL && ci->split_relocs
+	  if (ci != NULL && ci->magic == CUDA_SECTION_INFO_MAGIC
+	      && ci->split_relocs
 	      && elf_section_data (sec)->rel.hdr == hdr)
 	    return cuda_write_rel_section (abfd, sec, hdr, ci);
 	}
@@ -628,6 +996,8 @@ elfNN_cuda_section_processing (bfd *abfd, Elf_Internal_Shdr *hdr)
 
   sec = hdr->bfd_section;
   if (sec != NULL && bfd_section_userdata (sec) != NULL
+      && ((struct cuda_section_info *) bfd_section_userdata (sec))->magic
+	 == CUDA_SECTION_INFO_MAGIC
       && &elf_section_data (sec)->this_hdr == hdr)
     cuda_fix_section_links (abfd, sec, hdr);
   return true;
@@ -675,12 +1045,13 @@ elfNN_cuda_copy_private_bfd_data (bfd *ibfd, bfd *obfd)
       struct cuda_output_info *oi = bfd_usrdata (obfd);
       int symtab_index;
 
-      if (oi == NULL)
+      if (oi == NULL || oi->magic != CUDA_OUTPUT_INFO_MAGIC)
 	{
 	  oi = bfd_alloc (obfd, sizeof (*oi));
 	  if (oi == NULL)
 	    return false;
 	  bfd_set_usrdata (obfd, oi);
+	  oi->magic = CUDA_OUTPUT_INFO_MAGIC;
 	  oi->have_e_version = false;
 	  oi->strtab_users = false;
 	  oi->orig_symtab = NULL;
@@ -953,6 +1324,29 @@ elfNN_cuda_final_write_processing (bfd *abfd)
 
   if (! _bfd_elf_final_write_processing (abfd))
     return false;
+
+  /* A linker output starts with a zero e_flags.  Reconstruct the SASS and
+     virtual SM fields from the selected architecture and the ABI bits.  */
+  /* A linker output has no objcopy-style outsymbols; its .text sh_info
+     low bits still name the input symbol index and must be rewritten to
+     the output index.  */
+  if (bfd_get_outsymbols (abfd) == NULL)
+    elfNN_cuda_fix_link_entry_indices (abfd);
+
+  if (oi == NULL || oi->magic != CUDA_OUTPUT_INFO_MAGIC)
+    {
+      unsigned long mach = bfd_get_mach (abfd);
+
+      if (mach != 0 && mach < 256)
+	elf_elfheader (abfd)->e_flags =
+	  (elf_elfheader (abfd)->e_flags
+	   | (unsigned int) mach
+	   | ((unsigned int) mach << EF_CUDA_VIRTUAL_MACH_SHIFT)
+	   | EF_CUDA_TEXMODE_UNIFIED
+	   | (get_elf_backend_data (abfd)->s->elfclass == ELFCLASS64
+	      ? EF_CUDA_64BIT_ADDRESS : 0));
+    }
+
   if (oi != NULL && oi->have_e_version)
     {
       /* Section contents that embed symbol indices -- .nv.info
@@ -999,6 +1393,8 @@ elfNN_cuda_final_write_processing (bfd *abfd)
 
 #define elf_backend_object_p	elfNN_cuda_object_p
 #define elf_backend_allow_non_load_phdr elfNN_cuda_allow_non_load_phdr
+#define elf_backend_relocate_section	elfNN_cuda_relocate_section
+#define elf_backend_merge_symbol_attribute elfNN_cuda_merge_symbol_attribute
 
 /* A cubin may contain both SHT_REL and SHT_RELA sections, even in the
    same file.  A section that only has REL relocations must not be

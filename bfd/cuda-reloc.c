@@ -434,6 +434,95 @@ cuda_apply_reloc_at (unsigned char *contents, size_t size,
   return 1;
 }
 
+/* Read the implicit addend of a SHT_REL relocation.  */
+
+static uint64_t
+cuda_read_bits (const unsigned char *contents, uint64_t offset,
+		unsigned int dst, unsigned int nbits)
+{
+  uint64_t v = 0;
+  unsigned int i;
+
+  for (i = 0; i < nbits; i++)
+    {
+      unsigned int bit = dst + i;
+
+      if ((contents[offset + bit / 8] & (1u << (bit % 8))) != 0)
+	v |= (uint64_t) 1 << i;
+    }
+  return v;
+}
+
+int
+cuda_reloc_read_addend_at (const unsigned char *contents, size_t size,
+			   unsigned int type, uint64_t offset,
+			   int64_t *addend, const char **errmsg)
+{
+  const struct cuda_reloc_op *op;
+  uint64_t v = 0;
+  unsigned int covered = 0;
+  unsigned int i;
+
+  if (errmsg)
+    *errmsg = NULL;
+  if (addend == NULL || contents == NULL)
+    {
+      if (errmsg)
+	*errmsg = "missing addend output or section contents";
+      return 0;
+    }
+  if (type == R_CUDA_NONE)
+    {
+      *addend = 0;
+      return 1;
+    }
+  if (type >= CUDA_RELOC_OPS_COUNT
+      || !cuda_reloc_type_supported (type))
+    {
+      if (errmsg)
+	*errmsg = "relocation type cannot carry an implicit addend";
+      return 0;
+    }
+
+  op = &cuda_reloc_ops[type];
+  switch (op->kind)
+    {
+    case K_CBANK:
+    case K_HDRIDX:
+    case K_BINDLESS:
+    case K_INSTR:
+    case K_SPECIAL:
+      if (errmsg)
+	*errmsg = "relocation type has no readable implicit addend";
+      return 0;
+    default:
+      break;
+    }
+
+  for (i = 0; i < 2; i++)
+    {
+      const struct cuda_action *act = &op->action[i];
+      uint64_t part;
+
+      if (act->num_bits == 0)
+	continue;
+      if (!cuda_check_field (size, offset, act->dst_start, act->num_bits,
+			     errmsg))
+	return 0;
+      part = cuda_read_bits (contents, offset, act->dst_start,
+			     act->num_bits);
+      v |= part << act->src_start;
+      if (act->src_start + act->num_bits > covered)
+	covered = act->src_start + act->num_bits;
+    }
+
+  if (covered > 0 && covered < 64 && ((v >> (covered - 1)) & 1) != 0)
+    v |= ~cuda_mask (covered);
+
+  *addend = (int64_t) v;
+  return 1;
+}
+
 /* -------------------- SHT_CUDA_RELOCINFO -------------------- */
 
 /* The section starts with a 16-byte header (the first word is 75, the

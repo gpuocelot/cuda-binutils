@@ -71,6 +71,17 @@ extern int cuda_apply_reloc_at (unsigned char *contents, size_t size,
 				const cuda_reloc_value *value,
 				const char **errmsg);
 
+/* Read the implicit addend of a SHT_REL relocation from the instruction
+   field(s) it occupies.  The field holds bits [src_start, src_start+nbits)
+   of S+A; the function reconstructs them in value order and sign-extends
+   from the highest covered source bit.  Returns 0 for types whose addend
+   cannot be recovered (driver-assigned fields, instruction replacement,
+   constant-bank forms).  */
+extern int cuda_reloc_read_addend_at (const unsigned char *contents,
+				      size_t size, unsigned int type,
+				      uint64_t offset, int64_t *addend,
+				      const char **errmsg);
+
 /* Whether CUDA_APPLY_RELOC_AT can handle TYPE.  */
 extern int cuda_reloc_type_supported (unsigned int type);
 
