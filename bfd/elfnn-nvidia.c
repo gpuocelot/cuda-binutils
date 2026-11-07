@@ -208,6 +208,20 @@ elfNN_cuda_object_p (bfd *abfd)
   return true;
 }
 
+/* Some cubins place PT_PHDR outside every PT_LOAD segment.  The device
+   loader maps sections, not segments, so accept that layout instead of
+   rejecting the file (the generic check is meant for host executables
+   where the kernel must map the program headers).  */
+
+static bool
+elfNN_cuda_allow_non_load_phdr (bfd *abfd ATTRIBUTE_UNUSED,
+				const Elf_Internal_Phdr *phdrs
+				ATTRIBUTE_UNUSED,
+				unsigned int count ATTRIBUTE_UNUSED)
+{
+  return true;
+}
+
 /* Add a short CUDA-specific block to objdump -p output.  */
 
 static bool
@@ -970,6 +984,7 @@ elfNN_cuda_final_write_processing (bfd *abfd)
 #define elf_info_to_howto_rel	elfNN_cuda_info_to_howto
 
 #define elf_backend_object_p	elfNN_cuda_object_p
+#define elf_backend_allow_non_load_phdr elfNN_cuda_allow_non_load_phdr
 
 /* A cubin may contain both SHT_REL and SHT_RELA sections, even in the
    same file.  A section that only has REL relocations must not be
