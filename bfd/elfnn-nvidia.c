@@ -371,24 +371,24 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
   if (input_section->output_section != NULL
       && strncmp (bfd_section_name (input_section), ".text.", 6) == 0)
     {
-      struct cuda_section_info *ci
-	= bfd_section_userdata (input_section->output_section);
+      struct cuda_section_info *ci;
 
-      if (ci == NULL || ci->magic != CUDA_SECTION_INFO_MAGIC)
+      /* Always install a fresh record owned by the output BFD.  The
+	 existing userdata may still name a record allocated in an input
+	 BFD (the objcopy path does that); reading it after the input is
+	 closed is a use-after-free.  */
+      ci = bfd_alloc (info->output_bfd, sizeof (*ci));
+      if (ci != NULL)
 	{
-	  ci = bfd_alloc (info->output_bfd, sizeof (*ci));
-	  if (ci != NULL)
-	    {
-	      ci->magic = CUDA_SECTION_INFO_MAGIC;
-	      ci->orig_sh_info
-		= elf_section_data (input_section)->this_hdr.sh_info;
-	      ci->rel_count = 0;
-	      ci->rela_count = 0;
-	      ci->had_sh_link = true;
-	      ci->split_relocs = false;
-	      ci->rel_relocs = NULL;
-	      bfd_set_section_userdata (input_section->output_section, ci);
-	    }
+	  ci->magic = CUDA_SECTION_INFO_MAGIC;
+	  ci->orig_sh_info
+	    = elf_section_data (input_section)->this_hdr.sh_info;
+	  ci->rel_count = 0;
+	  ci->rela_count = 0;
+	  ci->had_sh_link = true;
+	  ci->split_relocs = false;
+	  ci->rel_relocs = NULL;
+	  bfd_set_section_userdata (input_section->output_section, ci);
 	}
     }
 
@@ -1070,7 +1070,13 @@ cuda_symtab_index (bfd *abfd)
 static void
 cuda_fix_section_links (bfd *abfd, asection *sec, Elf_Internal_Shdr *hdr)
 {
-  struct cuda_section_info *ci = bfd_section_userdata (sec);
+  /* A final-link output section may carry userdata inherited from an
+     input BFD that has since been closed; never dereference it.  A
+     fresh record is installed by the relocation hook for .text
+     sections, but the generic writer fields can be derived anyway.  */
+  struct cuda_section_info *ci
+    = (abfd->flags & (EXEC_P | DYNAMIC)) != 0
+      ? NULL : bfd_section_userdata (sec);
   const char *name = bfd_section_name (sec);
   unsigned int link = 0;
   unsigned int info = 0;
@@ -1340,7 +1346,7 @@ cuda_link_check_undefined (bfd *obfd, struct bfd_link_info *info)
       n = bfd_canonicalize_symtab (ibfd, NULL);
       if (n <= 0)
 	continue;
-      syms = bfd_alloc (obfd, (bfd_size_type) n * sizeof (*syms));
+      syms = bfd_alloc (obfd, (bfd_size_type) (n + 1) * sizeof (*syms));
       if (syms == NULL)
 	return false;
       n = bfd_canonicalize_symtab (ibfd, syms);
@@ -2409,7 +2415,8 @@ elfNN_cuda_section_processing (bfd *abfd, Elf_Internal_Shdr *hdr)
 
   /* A SHT_REL header without a BFD section is the one created in
      elfNN_cuda_fake_sections.  */
-  if (hdr->sh_type == SHT_REL && hdr->bfd_section == NULL)
+  if (hdr->sh_type == SHT_REL && hdr->bfd_section == NULL
+      && (abfd->flags & (EXEC_P | DYNAMIC)) == 0)
     {
       for (sec = abfd->sections; sec != NULL; sec = sec->next)
 	{
@@ -2918,7 +2925,7 @@ elfNN_cuda_gc_mark_extra_sections (struct bfd_link_info *info,
       nsyms = bfd_canonicalize_symtab (sub, NULL);
       if (nsyms > 0)
 	{
-	  syms = bfd_malloc ((bfd_size_type) nsyms * sizeof (*syms));
+	  syms = bfd_malloc ((bfd_size_type) (nsyms + 1) * sizeof (*syms));
 	  if (syms == NULL)
 	    return false;
 	  nsyms = bfd_canonicalize_symtab (sub, syms);
@@ -3046,7 +3053,7 @@ elfNN_cuda_gc_mark_extra_sections (struct bfd_link_info *info,
 	  syms = NULL;
 	  if (nsyms > 0)
 	    {
-	      syms = bfd_malloc ((bfd_size_type) nsyms * sizeof (*syms));
+	      syms = bfd_malloc ((bfd_size_type) (nsyms + 1) * sizeof (*syms));
 	      if (syms == NULL)
 		return false;
 	      nsyms = bfd_canonicalize_symtab (sub, syms);
@@ -3124,7 +3131,7 @@ bfd_cuda_prune_unreachable (struct bfd_link_info *info)
       nsyms = bfd_canonicalize_symtab (sub, NULL);
       if (nsyms > 0)
 	{
-	  syms = bfd_malloc ((bfd_size_type) nsyms * sizeof (*syms));
+	  syms = bfd_malloc ((bfd_size_type) (nsyms + 1) * sizeof (*syms));
 	  if (syms == NULL)
 	    return false;
 	  nsyms = bfd_canonicalize_symtab (sub, syms);
@@ -3143,7 +3150,7 @@ bfd_cuda_prune_unreachable (struct bfd_link_info *info)
 
 	      if (nf == NULL)
 		{
-		  free (syms);
+		  /* syms are referenced by the cached reloc table */
 		  return false;
 		}
 	      if (funcs != NULL)
@@ -3170,7 +3177,7 @@ bfd_cuda_prune_unreachable (struct bfd_link_info *info)
 	    }
 	  nfuncs++;
 	}
-      free (syms);
+      /* syms are referenced by the cached reloc table */
     }
 
   /* Follow the relocation graph from live text sections.  */
@@ -3190,7 +3197,7 @@ bfd_cuda_prune_unreachable (struct bfd_link_info *info)
 	  syms = NULL;
 	  if (nsyms > 0)
 	    {
-	      syms = bfd_malloc ((bfd_size_type) nsyms * sizeof (*syms));
+	      syms = bfd_malloc ((bfd_size_type) (nsyms + 1) * sizeof (*syms));
 	      if (syms == NULL)
 		return false;
 	      nsyms = bfd_canonicalize_symtab (sub, syms);
@@ -3198,13 +3205,13 @@ bfd_cuda_prune_unreachable (struct bfd_link_info *info)
 	  n = funcs[i].text->reloc_count;
 	  if (n <= 0)
 	    {
-	      free (syms);
+	      /* syms are referenced by the cached reloc table */
 	      continue;
 	    }
 	  rels = bfd_malloc ((bfd_size_type) (n + 1) * sizeof (*rels));
 	  if (rels == NULL)
 	    {
-	      free (syms);
+	      /* syms are referenced by the cached reloc table */
 	      return false;
 	    }
 	  n = bfd_canonicalize_reloc (sub, funcs[i].text, rels, syms);
@@ -3235,7 +3242,7 @@ bfd_cuda_prune_unreachable (struct bfd_link_info *info)
 		  }
 	    }
 	  free (rels);
-	  free (syms);
+	  /* syms are referenced by the cached reloc table */
 	}
     }
   while (changed);
