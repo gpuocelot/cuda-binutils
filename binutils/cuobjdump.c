@@ -58,6 +58,19 @@
 #define ACTION_LIST_PTX	(1 << 9)
 #define ACTION_EXTRACT_PTX (1 << 10)
 #define ACTION_DUMP_NVVM	(1 << 11)
+#define ACTION_WRITE_FATBIN	(1 << 12)
+
+/* An image to store in a container being written.  */
+
+struct write_image
+{
+  unsigned int kind;		/* FATBIN kind: 1 = PTX, 2 = ELF, 8 = NVVM.  */
+  unsigned int sm;
+  unsigned int seed;
+  char *file;
+  bfd_byte *data;
+  bfd_size_type size;
+};
 
 enum nv_image_kind
 {
@@ -98,6 +111,11 @@ static const char *output_dir = ".";
 static const char *target_option;
 static bool had_error;
 static bool ptx_dumped;
+
+/* Images to store in a container being written.  */
+static struct write_image *write_images;
+static unsigned int num_write_images;
+static const char *write_output_name = "out.fatbin";
 
 /* Defined below; used when trimming a stored cubin payload to the size the
    ELF headers declare.  */
@@ -2020,6 +2038,311 @@ process_file (const char *name)
   return true;
 }
 
+/* Parse one --image3= argument into a write_image.  The accepted forms
+   are the ones NVIDIA's fatbinary takes, plus the names we agreed with
+   the CUDA frontend team:
+
+     kind=ptx,sm=NN,file=X       a PTX image, normalised like NVIDIA does
+     kind=cubin|elf,sm=NN,file=X  an ELF image, stored as it is
+     kind=nvvm,sm=NN,file=X       an LLVM module, wrapped in the envelope
+                                   NVIDIA's packer uses
+     kind=lto,sm=NN,file=X        an LLVM module, stored verbatim
+
+   The seed of a kind 8 image may be given with seed=VALUE; it is
+   recorded in the entry header and is what a reader needs to undo the
+   stream cipher.  When it is not given, the seed is derived from the
+   file contents so that writing the same input twice gives the same
+   container.  */
+
+static bool
+parse_write_image (const char *spec, struct write_image *out)
+{
+  const char *p = spec;
+  char kind[32] = "";
+  char file[4096] = "";
+  unsigned long sm = 0;
+  unsigned long seed = 0;
+  bool have_sm = false;
+  bool have_seed = false;
+
+  while (*p)
+    {
+      const char *key = p;
+      const char *eq;
+      size_t keylen;
+      char value[4096];
+      const char *val;
+
+      while (*p && *p != ',')
+	p++;
+      keylen = (size_t) (p - key);
+      eq = memchr (key, '=', keylen);
+      if (eq == NULL)
+	{
+	  non_fatal (_("%s: bad --image3 field %s"), program_name, spec);
+	  return false;
+	}
+
+      keylen = (size_t) (eq - key);
+      val = eq + 1;
+      {
+	size_t valmax = (size_t) (p - val);
+
+	if (valmax >= sizeof (value))
+	  valmax = sizeof (value) - 1;
+	memcpy (value, val, valmax);
+	value[valmax] = '\0';
+      }
+
+      if (keylen == 4 && memcmp (key, "kind", keylen) == 0)
+	snprintf (kind, sizeof (kind), "%s", value);
+      else if (keylen == 4 && memcmp (key, "file", keylen) == 0)
+	snprintf (file, sizeof (file), "%s", value);
+      else if (keylen == 2 && memcmp (key, "sm", 2) == 0)
+	{
+	  char *end;
+
+	  sm = strtoul (value, &end, 10);
+	  if (*end != '\0')
+	    {
+	      non_fatal (_("%s: bad sm value %s"), program_name, value);
+	      return false;
+	    }
+	  have_sm = true;
+	}
+      else if (keylen == 4 && memcmp (key, "seed", 4) == 0)
+	{
+	  char *end;
+
+	  seed = strtoul (value, &end, 0);
+	  if (*end != '\0')
+	    {
+	      non_fatal (_("%s: bad seed value %s"), program_name, value);
+	      return false;
+	    }
+	  have_seed = true;
+	}
+      else
+	{
+	  non_fatal (_("%s: unknown --image3 field %.*s"), program_name,
+		     (int) keylen, key);
+	  return false;
+	}
+
+      if (*p == ',')
+	p++;
+    }
+
+  if (kind[0] == '\0' || file[0] == '\0' || !have_sm)
+    {
+      non_fatal (_("%s: --image3 needs kind=, sm= and file=: %s"),
+		 program_name, spec);
+      return false;
+    }
+
+  if (strcmp (kind, "ptx") == 0)
+    out->kind = NVIDIA_FATBIN_KIND_PTX;
+  else if (strcmp (kind, "cubin") == 0 || strcmp (kind, "elf") == 0)
+    out->kind = NVIDIA_FATBIN_KIND_ELF;
+  else if (strcmp (kind, "nvvm") == 0 || strcmp (kind, "lto") == 0)
+    out->kind = NVIDIA_FATBIN_KIND_NVVM;
+  else
+    {
+      non_fatal (_("%s: unknown image kind %s"), program_name, kind);
+      return false;
+    }
+
+  /* The "lto" name means "store the bytes as they are", while "nvvm"
+     means "wrap them the way NVIDIA's packer does".  */
+  if (strcmp (kind, "lto") == 0)
+    out->kind = NVIDIA_FATBIN_KIND_NVVM | 0x100;
+
+  out->sm = (unsigned int) sm;
+  out->seed = have_seed ? (unsigned int) seed : 0;
+  out->file = xstrdup (file);
+  out->data = NULL;
+  out->size = 0;
+  return true;
+}
+
+/* Read the file of one image.  */
+
+static bool
+read_write_image (struct write_image *img)
+{
+  FILE *fh;
+  long size;
+  bfd_byte *buf;
+
+  fh = fopen (img->file, "rb");
+  if (fh == NULL)
+    {
+      non_fatal (_("%s: cannot open %s"), program_name, img->file);
+      return false;
+    }
+  if (fseek (fh, 0, SEEK_END) != 0)
+    {
+      fclose (fh);
+      non_fatal (_("%s: cannot read %s"), program_name, img->file);
+      return false;
+    }
+  size = ftell (fh);
+  if (size < 0)
+    {
+      fclose (fh);
+      non_fatal (_("%s: cannot read %s"), program_name, img->file);
+      return false;
+    }
+  rewind (fh);
+  buf = (bfd_byte *) xmalloc (size ? (size_t) size : 1);
+  if (size > 0 && fread (buf, 1, (size_t) size, fh) != (size_t) size)
+    {
+      fclose (fh);
+      free (buf);
+      non_fatal (_("%s: cannot read %s"), program_name, img->file);
+      return false;
+    }
+  fclose (fh);
+
+  img->data = buf;
+  img->size = (bfd_size_type) size;
+  return true;
+}
+
+/* Write the container described by the --image3 arguments.  */
+
+static bool
+write_fatbin (void)
+{
+  struct bfd_nvidia_fatbin_image *imgs;
+  bfd_byte **payloads = NULL;
+  bfd_byte *out = NULL;
+  bfd_size_type out_size = 0;
+  unsigned int i;
+  bool ok = true;
+
+  imgs = (struct bfd_nvidia_fatbin_image *)
+    xcalloc (num_write_images ? num_write_images : 1,
+	     sizeof (struct bfd_nvidia_fatbin_image));
+  payloads = (bfd_byte **) xcalloc (num_write_images ? num_write_images : 1,
+				    sizeof (bfd_byte *));
+  if (imgs == NULL || payloads == NULL)
+    return false;
+
+  for (i = 0; i < num_write_images; i++)
+    {
+      struct write_image *w = &write_images[i];
+      unsigned int kind = w->kind & 0xff;
+
+      if (!read_write_image (w))
+	{
+	  ok = false;
+	  break;
+	}
+
+      /* The seed of a kind 8 image is derived from the contents when
+	 the caller did not give one, so that the same input always
+	 produces the same container.  */
+      if (kind == NVIDIA_FATBIN_KIND_NVVM && w->seed == 0)
+	{
+	  unsigned int h = 0xc3f28492u;
+	  bfd_size_type k;
+
+	  for (k = 0; k < w->size; k++)
+	    h = (h << 5) - h + w->data[k];
+	  w->seed = h;
+	}
+
+      imgs[i].kind = kind;
+      imgs[i].sm = w->sm;
+      imgs[i].seed = w->seed;
+      imgs[i].data = w->data;
+      imgs[i].size = w->size;
+      imgs[i].name = w->file;
+      imgs[i].payload_slot = &payloads[i];
+    }
+
+  if (ok)
+    {
+      /* The writer needs a BFD only for diagnostics and for the
+	 allocator, so a scratch one is enough.  It needs a real file:
+	 bfd_openw opens the name it is given.  */
+      char tmpl[] = "/tmp/cuobjdump-fatbin-XXXXXX";
+      int fd = mkstemp (tmpl);
+      bfd *abfd;
+
+      if (fd < 0)
+	{
+	  non_fatal (_("%s: cannot create a temporary file"), program_name);
+	  ok = false;
+	  abfd = NULL;
+	}
+      else
+	{
+	  close (fd);
+	  abfd = bfd_openw (tmpl, 0);
+	  unlink (tmpl);
+	}
+
+      if (abfd == NULL)
+	{
+	  non_fatal (_("%s: cannot create a BFD for writing"), program_name);
+	  ok = false;
+	}
+      else
+	{
+	  /* A kind 8 image named "lto" is stored verbatim; one named
+	     "nvvm" gets the envelope and the cipher.  */
+	  bool encoding = true;
+	  unsigned int k;
+
+	  for (k = 0; k < num_write_images; k++)
+	    if ((write_images[k].kind & 0x100) != 0)
+	      encoding = false;
+
+	  ok = bfd_nvidia_fatbin_write (abfd, imgs, num_write_images, true,
+					 encoding, &out, &out_size);
+	  bfd_close (abfd);
+	}
+    }
+
+  if (ok && out != NULL)
+    {
+      FILE *fh = fopen (write_output_name, "wb");
+
+      if (fh == NULL)
+	{
+	  non_fatal (_("%s: cannot create %s"), program_name,
+		     write_output_name);
+	  ok = false;
+	}
+      else
+	{
+	  if (fwrite (out, 1, (size_t) out_size, fh) != (size_t) out_size)
+	    {
+	      non_fatal (_("%s: cannot write %s"), program_name,
+			 write_output_name);
+	      ok = false;
+	    }
+	  fclose (fh);
+	}
+    }
+
+  if (out != NULL)
+    free (out);
+  for (i = 0; i < num_write_images; i++)
+    {
+      free (write_images[i].file);
+      free (write_images[i].data);
+    }
+  free (write_images);
+  write_images = NULL;
+  num_write_images = 0;
+  free (imgs);
+  free (payloads);
+  return ok;
+}
+
 static void
 usage (FILE *stream, int status)
 {
@@ -2040,6 +2363,10 @@ usage (FILE *stream, int status)
       --extract-ptx         Extract PTX images to files\n\
       --dump-nvvm           Extract NVVM IR (LTO) images to files\n\
       --sass                Disassemble SASS code\n\
+      --write-fatbin        Write a fatbin container from --image3 images\n\
+      --image3=SPEC         Image to store: kind=ptx|cubin|nvvm|lto,sm=NN,\n\
+                            file=PATH[,seed=VALUE]\n\
+      --output-fatbin=FILE  Where --write-fatbin writes the container\n\
   -a, --arch=sm_NN          Restrict to images for one SM version\n\
   -o, --output=DIR          Directory for extracted files (default: .)\n\
   -b, --target=BFDNAME      Specify the input object format\n\
@@ -2071,6 +2398,9 @@ main (int argc, char **argv)
     {"extract-ptx", no_argument, 0, 1004},
     {"dump-nvvm", no_argument, 0, 1007},
     {"sass", no_argument, 0, 1005},
+    {"write-fatbin", no_argument, 0, 1008},
+    {"image3", required_argument, 0, 1009},
+    {"output-fatbin", required_argument, 0, 1010},
     {"arch", required_argument, 0, 'a'},
     {"gpu-architecture", required_argument, 0, 'a'},
     {"output", required_argument, 0, 'o'},
@@ -2157,6 +2487,28 @@ main (int argc, char **argv)
 	case 1007:
 	  actions |= ACTION_DUMP_NVVM;
 	  break;
+	case 1008:
+	  actions |= ACTION_WRITE_FATBIN;
+	  break;
+	case 1009:
+	  {
+	    struct write_image *img;
+
+	    write_images = (struct write_image *)
+	      xrealloc (write_images, (num_write_images + 1) * sizeof (*img));
+	    img = &write_images[num_write_images++];
+	    memset (img, 0, sizeof (*img));
+	    if (! parse_write_image (optarg, img))
+	      {
+		had_error = true;
+		num_write_images--;
+		usage (stderr, 1);
+	      }
+	  }
+	  break;
+	case 1010:
+	  write_output_name = optarg;
+	  break;
 	case 'a':
 	  arch_filter = optarg;
 	  break;
@@ -2180,6 +2532,19 @@ main (int argc, char **argv)
 	  usage (stderr, 1);
 	  break;
 	}
+    }
+
+  if (actions & ACTION_WRITE_FATBIN)
+    {
+      if (num_write_images == 0)
+	{
+	  non_fatal (_("%s: --write-fatbin needs at least one --image3"),
+		     program_name);
+	  return 1;
+	}
+      if (! write_fatbin ())
+	had_error = true;
+      return had_error ? 2 : 0;
     }
 
   if (optind >= argc)
