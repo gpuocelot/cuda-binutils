@@ -59,6 +59,8 @@ struct cuda_output_info
 {
   unsigned int magic;
   unsigned int e_version;
+  unsigned int e_osabi;
+  unsigned int e_abiversion;
   bool have_e_version;
   bool checked_undef;
   /* Whether a section stores offsets into .strtab.  */
@@ -284,7 +286,11 @@ elfNN_cuda_object_p (bfd *abfd)
     return false;
 
   if (abi == ELFOSABI_CUDA_ABI8)
-    mach = (flags & EF_CUDA_SASS_MACH_V2) >> EF_CUDA_SASS_MACH_V2_SHIFT;
+    {
+      /* ABI 8 places local symbols after globals.  */
+      elf_tdata (abfd)->bad_symtab = 1;
+      mach = (flags & EF_CUDA_SASS_MACH_V2) >> EF_CUDA_SASS_MACH_V2_SHIFT;
+    }
   else
     mach = flags & EF_CUDA_SASS_MACH;
 
@@ -351,10 +357,9 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 
       if (ohdr->e_flags == 0)
 	ohdr->e_flags = ihdr->e_flags;
-      if (ohdr->e_ident[EI_OSABI] == ELFOSABI_NONE)
-	ohdr->e_ident[EI_OSABI] = ihdr->e_ident[EI_OSABI];
-      if (ohdr->e_ident[EI_ABIVERSION] == 0)
-	ohdr->e_ident[EI_ABIVERSION] = ihdr->e_ident[EI_ABIVERSION];
+      /* OSABI and ABIVERSION are propagated from the ABI chosen by
+	 cuda_link_choose_version so that they cannot disagree with
+	 e_version in a mixed-ABI link.  */
       /* e_version is chosen from all inputs in cuda_link_choose_version,
 	 not here: this hook only runs for sections that carry relocations.  */
     }
@@ -1268,6 +1273,8 @@ cuda_link_choose_version (bfd *obfd, struct bfd_link_info *info)
   bfd *ibfd;
   unsigned int best_abi = 0;
   unsigned int best_ver = EV_CURRENT;
+  unsigned int best_osabi = ELFOSABI_CUDA;
+  unsigned int best_abiversion = 0;
 
   if (oi == NULL || oi->have_e_version)
     return;
@@ -1287,12 +1294,16 @@ cuda_link_choose_version (bfd *obfd, struct bfd_link_info *info)
 	{
 	  best_abi = abi;
 	  best_ver = ver;
+	  best_osabi = elf_elfheader (ibfd)->e_ident[EI_OSABI];
+	  best_abiversion = elf_elfheader (ibfd)->e_ident[EI_ABIVERSION];
 	}
     }
 
   if (best_abi != 0)
     {
       oi->e_version = best_ver;
+      oi->e_osabi = best_osabi;
+      oi->e_abiversion = best_abiversion;
       oi->have_e_version = true;
     }
 }
@@ -2725,6 +2736,319 @@ cuda_has_section_type (bfd *abfd, unsigned int type)
   return false;
 }
 
+/* Return the function that owns a section, or NULL for a global
+   section.  A cubin gives every function its own .text.<func> and
+   .nv.info.<func> / .nv.constant<bank>.<func> / .nv.shared.<func>
+   sections; relocation sections follow their target.  Only sections
+   owned by a function may be discarded by dead-code elimination.  */
+
+static const char *
+cuda_section_func_name (const char *name)
+{
+  const char *p;
+
+  if (name == NULL)
+    return NULL;
+
+  /* .rel<target> and .rela<target> belong to the target's function.  */
+  if (strncmp (name, ".rela", 5) == 0)
+    name += 5;
+  else if (strncmp (name, ".rel", 4) == 0)
+    name += 4;
+
+  if (strncmp (name, ".text.", 6) == 0)
+    p = name + 6;
+  else if (strncmp (name, ".nv.info.", 9) == 0)
+    p = name + 9;
+  else if (strncmp (name, ".nv.shared.", 11) == 0)
+    p = name + 11;
+  else if (strncmp (name, ".nv.local.", 10) == 0)
+    p = name + 10;
+  else if (strncmp (name, ".nv.constant", 12) == 0)
+    {
+      const char *q = name + 12;
+
+      if (*q < '0' || *q > '9')
+	return NULL;
+      while (*q >= '0' && *q <= '9')
+	q++;
+      if (*q != '.')
+	return NULL;
+      p = q + 1;
+    }
+  else
+    return NULL;
+
+  return *p != '\0' ? p : NULL;
+}
+
+/* Remove relocations against functions that garbage collection is
+   dropping from a raw relocation-section header.  Returns false only
+   on a memory/IO error; KEPT_OUT receives the new record count.  */
+
+static bool
+cuda_gc_filter_reloc_header (bfd *abfd, asection *target,
+			     Elf_Internal_Shdr *hdr,
+			     asymbol **syms, long nsyms,
+			     unsigned int *kept_out)
+{
+  bfd *owner = target->owner;
+  bfd_size_type entsize = hdr->sh_entsize;
+  bfd_size_type count, kept = 0, i;
+  bfd_byte *buf, *out;
+  asection *relsec = hdr->bfd_section;
+  bool is64 = get_elf_backend_data (abfd)->s->arch_size == 64;
+
+  *kept_out = 0;
+  if (hdr->sh_size == 0 || entsize == 0 || relsec == NULL)
+    return true;
+  count = hdr->sh_size / entsize;
+  buf = bfd_malloc (hdr->sh_size);
+  out = bfd_alloc (abfd, hdr->sh_size);
+  if (buf == NULL || out == NULL)
+    {
+      free (buf);
+      return false;
+    }
+  if (! bfd_get_section_contents (owner, relsec, buf, 0, hdr->sh_size))
+    {
+      free (buf);
+      return false;
+    }
+  for (i = 0; i < count; i++)
+    {
+      bfd_byte *p = buf + i * entsize;
+      unsigned long long info = is64
+	? bfd_get_64 (owner, p + 8) : bfd_get_32 (owner, p + 4);
+      unsigned int sym = is64
+	? (unsigned int) (info >> 32) : (unsigned int) (info >> 8);
+      bool drop = false;
+
+      if (sym != 0 && syms != NULL && sym <= (unsigned int) nsyms)
+	{
+	  asymbol *s = syms[sym - 1];
+	  asection *ts = s != NULL ? s->section : NULL;
+
+	  if (ts != NULL && !ts->gc_mark
+	      && cuda_section_func_name (bfd_section_name (ts)) != NULL)
+	    drop = true;
+	}
+      if (!drop)
+	{
+	  memcpy (out + kept * entsize, p, entsize);
+	  kept++;
+	}
+    }
+  if (strcmp (bfd_section_name (target), ".debug_frame") == 0)
+    fprintf (stderr, "DBG filter %s relsec=%s count=%lu kept=%lu hdr=%p\n",
+	     bfd_section_name (target),
+	     relsec ? bfd_section_name (relsec) : "-",
+	     (unsigned long) count, (unsigned long) kept, (void *) hdr);
+  if (kept != count)
+    {
+      hdr->sh_size = kept * entsize;
+      hdr->contents = out;
+      relsec->size = kept * entsize;
+      relsec->contents = out;
+    }
+  free (buf);
+  *kept_out = (unsigned int) kept;
+  return true;
+}
+
+/* Mark the sections nvlink keeps for a final cubin.
+
+   Roots are the kernel entry points (STO_CUDA_ENTRY) and every global
+   section (debug info, relocation sections of live functions, notes,
+   symbol tables).  Function-owned sections follow their .text.<func>:
+   a function is live when a kernel or a relocation reaches it.  The
+   per-function metadata and relocation sections are marked with it.  */
+
+static bool
+elfNN_cuda_gc_mark_extra_sections (struct bfd_link_info *info,
+				   elf_gc_mark_hook_fn gc_mark_hook)
+{
+  bfd *sub;
+  bool changed;
+
+  /* A kernel is a root regardless of references.  */
+  for (sub = info->input_bfds; sub != NULL; sub = sub->link.next)
+    {
+      asection *sec;
+      asymbol **syms = NULL;
+      long nsyms = 0;
+
+      if (bfd_get_flavour (sub) != bfd_target_elf_flavour)
+	continue;
+
+      nsyms = bfd_canonicalize_symtab (sub, NULL);
+      if (nsyms > 0)
+	{
+	  syms = bfd_malloc ((bfd_size_type) nsyms * sizeof (*syms));
+	  if (syms == NULL)
+	    return false;
+	  nsyms = bfd_canonicalize_symtab (sub, syms);
+	}
+
+      for (sec = sub->sections; sec != NULL; sec = sec->next)
+	{
+	  const char *name = bfd_section_name (sec);
+	  unsigned int idx;
+
+	  if (name == NULL || strncmp (name, ".text.", 6) != 0)
+	    continue;
+	  idx = elf_section_data (sec)->this_hdr.sh_info & 0xffffffu;
+	  if (syms == NULL || idx == 0 || idx > (unsigned int) nsyms)
+	    continue;
+	  {
+	    elf_symbol_type *es = elf_symbol_from (syms[idx - 1]);
+
+	    if (es != NULL
+		&& (es->internal_elf_sym.st_other & STO_CUDA_ENTRY) != 0
+		&& !sec->gc_mark
+		&& !_bfd_elf_gc_mark (info, sec, gc_mark_hook))
+	      {
+		free (syms);
+		return false;
+	      }
+	  }
+	}
+      free (syms);
+    }
+
+  /* Per-function sections follow their text.  A companion can pull in
+     more text through its own relocations, so iterate to a fixed
+     point.  */
+  do
+    {
+      changed = false;
+      for (sub = info->input_bfds; sub != NULL; sub = sub->link.next)
+	{
+	  asection *sec;
+
+	  if (bfd_get_flavour (sub) != bfd_target_elf_flavour)
+	    continue;
+	  for (sec = sub->sections; sec != NULL; sec = sec->next)
+	    {
+	      const char *name = bfd_section_name (sec);
+	      const char *func = cuda_section_func_name (name);
+	      char *text_name;
+	      asection *text;
+
+	      if (func == NULL || sec->gc_mark
+		  || strncmp (name, ".text.", 6) == 0)
+		continue;
+	      text_name = bfd_malloc (strlen (func) + 7);
+	      if (text_name == NULL)
+		return false;
+	      sprintf (text_name, ".text.%s", func);
+	      text = bfd_get_section_by_name (sub, text_name);
+	      free (text_name);
+	      if (text != NULL && text->gc_mark)
+		{
+		  if (!_bfd_elf_gc_mark (info, sec, gc_mark_hook))
+		    return false;
+		  changed = true;
+		}
+	    }
+	}
+    }
+  while (changed);
+
+  /* Everything that is not owned by a function survives.  Mark these
+     directly: processing their relocations would pull dead functions
+     back in through .debug_frame.  */
+  for (sub = info->input_bfds; sub != NULL; sub = sub->link.next)
+    {
+      asection *sec;
+
+      if (bfd_get_flavour (sub) != bfd_target_elf_flavour)
+	continue;
+      for (sec = sub->sections; sec != NULL; sec = sec->next)
+	if (!sec->gc_mark
+	    && cuda_section_func_name (bfd_section_name (sec)) == NULL)
+	  sec->gc_mark = 1;
+    }
+
+  /* Debug sections survive even when the functions they describe do
+     not; their relocations against removed functions must go, or the
+     writer rejects the output (nvlink keeps the bytes and drops those
+     relocations).  The generic linker reads the raw relocation-section
+     header, so compact that header and its contents; the cached
+     canonical table is rebuilt from it.  */
+  for (sub = info->input_bfds; sub != NULL; sub = sub->link.next)
+    {
+      asection *sec;
+
+      if (bfd_get_flavour (sub) != bfd_target_elf_flavour)
+	continue;
+      for (sec = sub->sections; sec != NULL; sec = sec->next)
+	{
+	  const char *name = bfd_section_name (sec);
+	  asymbol **syms;
+	  long nsyms;
+	  unsigned int kept_rel = 0, kept_rela = 0;
+	  bool changed = false;
+	  struct bfd_elf_section_data *d;
+
+	  if (name != NULL && strncmp (name, ".debug", 6) == 0)
+	    fprintf (stderr, "DBG sec %s flags=%lx rc=%u rel=%p rela=%p\n",
+		     name, (unsigned long) sec->flags, sec->reloc_count,
+		     (void *) (sec->owner ? elf_section_data (sec)->rel.hdr
+			       : NULL),
+		     (void *) (sec->owner ? elf_section_data (sec)->rela.hdr
+			       : NULL));
+	  if (name == NULL || strncmp (name, ".debug", 6) != 0
+	      || (sec->flags & SEC_RELOC) == 0 || sec->reloc_count == 0)
+	    continue;
+	  nsyms = bfd_canonicalize_symtab (sub, NULL);
+	  syms = NULL;
+	  if (nsyms > 0)
+	    {
+	      syms = bfd_malloc ((bfd_size_type) nsyms * sizeof (*syms));
+	      if (syms == NULL)
+		return false;
+	      nsyms = bfd_canonicalize_symtab (sub, syms);
+	    }
+	  d = elf_section_data (sec);
+	  if (d->rel.hdr != NULL)
+	    {
+	      bfd_size_type before = d->rel.hdr->sh_size;
+	      if (!cuda_gc_filter_reloc_header (sub, sec, d->rel.hdr,
+						syms, nsyms, &kept_rel))
+		{
+		  free (syms);
+		  return false;
+		}
+	      if (d->rel.hdr->sh_size != before)
+		changed = true;
+	    }
+	  if (d->rela.hdr != NULL)
+	    {
+	      bfd_size_type before = d->rela.hdr->sh_size;
+	      if (!cuda_gc_filter_reloc_header (sub, sec, d->rela.hdr,
+						syms, nsyms, &kept_rela))
+		{
+		  free (syms);
+		  return false;
+		}
+	      if (d->rela.hdr->sh_size != before)
+		changed = true;
+	    }
+	  if (changed)
+	    {
+	      sec->reloc_count = kept_rel + kept_rela;
+	      /* The table was allocated by bfd_alloc; simply forget it so
+		 that the generic linker re-reads the compacted header.  */
+	      sec->relocation = NULL;
+	    }
+	  free (syms);
+	}
+    }
+
+  return true;
+}
+
 static bool
 elfNN_cuda_final_write_processing (bfd *abfd)
 {
@@ -2868,6 +3192,11 @@ elfNN_cuda_final_write_processing (bfd *abfd)
 	     "load"), abfd);
 
       elf_elfheader (abfd)->e_version = oi->e_version;
+      if (oi->e_osabi != 0)
+	{
+	  elf_elfheader (abfd)->e_ident[EI_OSABI] = oi->e_osabi;
+	  elf_elfheader (abfd)->e_ident[EI_ABIVERSION] = oi->e_abiversion;
+	}
       if (! cuda_preserve_strtab (abfd, oi))
 	return false;
     }
@@ -2930,7 +3259,12 @@ elfNN_cuda_final_write_processing (bfd *abfd)
 #define elf_backend_may_use_rela_p	1
 #define elf_backend_default_use_rela_p	0
 
-#define elf_backend_can_gc_sections	0
+/* Dead-code elimination: nvlink keeps only functions reachable from a
+   kernel entry or another reachable function.  The ld emulation turns
+   gc_sections on for final cubin links; --no-cuda-dce disables it.  */
+#define elf_backend_can_gc_sections	1
+#define elf_backend_gc_mark_extra_sections \
+  elfNN_cuda_gc_mark_extra_sections
 
 #define bfd_elfNN_bfd_reloc_type_lookup elfNN_cuda_reloc_type_lookup
 #define bfd_elfNN_bfd_reloc_name_lookup elfNN_cuda_reloc_name_lookup
@@ -2943,6 +3277,7 @@ elfNN_cuda_final_write_processing (bfd *abfd)
 #define bfd_elfNN_finalize_section_relocs elfNN_cuda_finalize_section_relocs
 #define elf_backend_fake_sections	elfNN_cuda_fake_sections
 #define elf_backend_section_processing	elfNN_cuda_section_processing
+#define elf_backend_update_relocs elfNN_cuda_update_relocs
 #define elf_backend_final_write_processing \
   elfNN_cuda_final_write_processing
 

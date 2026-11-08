@@ -11,6 +11,10 @@ fragment <<EOF
 extern void bfd_cuda_set_apply_relocs (bool);
 extern bool bfd_cuda_get_apply_relocs (void);
 
+/* nvlink removes functions that no kernel can reach.  Do the same for
+   a final cubin; --no-cuda-dce keeps every input function.  */
+static bool cuda_dce = true;
+
 /* elf.em defines this inside the block that is skipped when AFTER_OPEN is
    overridden.  Plugins are irrelevant for a cubin, but the entry must
    exist.  */
@@ -39,6 +43,7 @@ gld${EMULATION_NAME}_after_open (void)
 {
   bfd *abfd;
   bool all_cuda = true;
+  bool user_emit = link_info.emitrelocations;
 
   after_open_default ();
 
@@ -49,7 +54,13 @@ gld${EMULATION_NAME}_after_open (void)
 	break;
       }
 
-  link_info.emitrelocations = all_cuda && !bfd_cuda_get_apply_relocs ();
+  link_info.emitrelocations
+    = user_emit || (all_cuda && !bfd_cuda_get_apply_relocs ());
+
+  /* A final cubin is dead-code eliminated like nvlink.  A relocatable
+     link keeps every section.  */
+  if (all_cuda && cuda_dce && !bfd_link_relocatable (&link_info))
+    link_info.gc_sections = true;
 }
 
 EOF
@@ -58,16 +69,21 @@ LDEMUL_AFTER_OPEN=gld"${EMULATION_NAME}"_after_open
 
 PARSE_AND_LIST_LONGOPTS=${PARSE_AND_LIST_LONGOPTS}'
   { "apply-cuda-relocs", no_argument, NULL, OPTION_APPLY_CUDA_RELOCS },
+  { "no-cuda-dce", no_argument, NULL, OPTION_NO_CUDA_DCE },
 '
 
 PARSE_AND_LIST_OPTIONS=${PARSE_AND_LIST_OPTIONS}'
   fprintf (file, _("\
   --apply-cuda-relocs         apply CUDA relocations eagerly and omit\n\
-                              relocation sections (diagnostics)\n"));
+                              relocation sections (diagnostics)\n\
+  --no-cuda-dce               keep functions unreachable from kernels\n"));
 '
 
 PARSE_AND_LIST_ARGS_CASES=${PARSE_AND_LIST_ARGS_CASES}'
     case OPTION_APPLY_CUDA_RELOCS:
       bfd_cuda_set_apply_relocs (true);
+      break;
+    case OPTION_NO_CUDA_DCE:
+      cuda_dce = false;
       break;
 '
