@@ -145,8 +145,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       if (g >= req->nops)
 	{
 	  /* BRA/CALL print only the target; the predicate is implicit PT.  */
-	  if ((strcasecmp (insn->mnemonic, "BRA") == 0
-	       || strcasecmp (insn->mnemonic, "CALL") == 0)
+	  if ((insn->flags & CUDA_ENC_F_IMPLICIT_PT)
 	      && grp->kind == K_PRED && g == req->nops)
 	    {
 	      for (i = 0; i < grp->nf; i++)
@@ -220,9 +219,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	    {
 	      int64_t vv = op->imm;
 	      /* Branch operands are absolute; encode the displacement.  */
-	      if (strcmp (insn->mnemonic, "BRA") == 0
-		  || strcmp (insn->mnemonic, "BRX") == 0
-		  || strcmp (insn->mnemonic, "CALL") == 0)
+	      if (insn->flags & CUDA_ENC_F_BRANCH)
 		{
 		  int64_t target = vv;
 		  int64_t unit = branch_unit (req->mach);
@@ -239,6 +236,18 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		      return false;
 		    }
 		  vv = delta / unit;
+		  if (vv < -(1LL << 23) || vv > (1LL << 23) - 1)
+		    {
+		      snprintf (enc_err, sizeof (enc_err),
+				"branch displacement %lld out of range "
+				"[-8388608, 8388607] for target 0x%llx "
+				"at pc 0x%llx",
+				(long long) vv,
+				(unsigned long long) target,
+				(unsigned long long) req->pc);
+		      enc_err_fatal = true;
+		      return false;
+		    }
 		}
 	      v = (uint64_t) vv;
 	    }
@@ -318,6 +327,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
   unsigned int count, i;
   uint64_t best_lo = 0, best_hi = 0, lo, hi;
   unsigned int best_cost = 0;
+  const struct cuda_enc_insn *chosen = NULL;
   bool found = false, ambiguous = false;
 
   res->len = 0;
@@ -342,8 +352,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
       if (strcasecmp (insn->mnemonic, req->mnemonic) != 0)
 	continue;
       if (insn->nops != req->nops
-	  && !((strcasecmp (insn->mnemonic, "BRA") == 0
-		|| strcasecmp (insn->mnemonic, "CALL") == 0)
+	  && !((insn->flags & CUDA_ENC_F_IMPLICIT_PT)
 	       && insn->nops == req->nops + 1))
 	continue;
       /* A MEMDESC form needs descriptor operands; without them the
@@ -373,6 +382,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	  best_lo = lo;
 	  best_hi = hi;
 	  best_cost = cost;
+	  chosen = insn;
 	  found = true;
 	  ambiguous = false;
 	}
@@ -401,8 +411,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
       *err = enc_err;
       return false;
     }
-  if ((strcmp (req->mnemonic, "bra") == 0
-       || strcmp (req->mnemonic, "call") == 0))
+  if (chosen != NULL && (chosen->flags & CUDA_ENC_F_BRANCH))
     {
       if (!req->has_bra32)
 	{

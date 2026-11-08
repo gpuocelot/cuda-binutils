@@ -34,6 +34,7 @@ struct cuda_enc_insn
   uint16_t first_group;
   uint16_t nfields;
   uint16_t first_field;
+  uint8_t flags;
   uint64_t match, value;
   const char *mnemonic;
   const char *name;
@@ -61,5 +62,9 @@ extern const struct cuda_enc_insn cuda_enc_ga10x_insns[];
 extern const unsigned int cuda_enc_ga10x_count;
 extern const struct cuda_enc_default cuda_enc_defaults[];
 extern const unsigned int cuda_enc_defaults_count;
+
+/* Row flags.  */
+#define CUDA_ENC_F_BRANCH     1	/* PC-relative branch immediate */
+#define CUDA_ENC_F_IMPLICIT_PT 2	/* printer omits the PT predicate */
 
 #endif
