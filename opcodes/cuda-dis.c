@@ -1666,8 +1666,12 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
     }
 
   /* Branch targets: a signed immediate at bit 34 after the 16-byte
-     instruction (24 bits for branches, 30 for BSSY/SSY; BSYNC has no
-     immediate at all and is handled below by the sImm scan).
+     instruction.  Whether an instruction has one is a property of its
+     table entry, not of its mnemonic: the generator names the field
+     sImm_LO for branches and Sa_LO for BSSY/SSY, and BSYNC has no such
+     field at all (its operands are Pg, barReg and Pp).  Scanning for the
+     field makes the print opt-out rather than opt-in, so an instruction
+     added to either mnemonic list later cannot print a fake target.
 
      The displacement unit changed with Hopper: every mach below 90 uses
      4-byte units, and every mach from 90 on uses 16-byte units.  The
@@ -1683,18 +1687,51 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   if (cuda_is_branch (insn->mnemonic)
       || cuda_is_barrier_branch (insn->mnemonic))
     {
-      unsigned int width_bits =
+      const struct cuda_sass_operand *ops = table->ops + insn->first_op;
+      const struct cuda_sass_operand *disp = NULL;
+      unsigned int family_bits =
 	cuda_is_barrier_branch (insn->mnemonic) ? 30 : 24;
+      unsigned int width_bits;
       unsigned int unit =
 	(info->mach >= 90 && cuda_is_branch (insn->mnemonic)) ? 16 : 4;
-      unsigned long long field =
-	(lw >> 34) & (((unsigned long long) 1 << width_bits) - 1);
-      long long off = (long long) field;
-      /* BSYNC is the one instruction in this block without a
-	 displacement: its operands are Pg, barReg and Pp, and bits 34..
-	 are zero, so printing a target there invents a bogus second
-	 operand.  BSSY and SSY do carry one (table field Sa_LO).  */
-      bool has_target = (strcmp (insn->mnemonic, "BSYNC") != 0);
+      unsigned long long field;
+      long long off;
+      bool has_target;
+
+      for (i = 0; i < insn->nops; i++)
+	if (ops[i].kind == CUDA_SASS_OP_IMM
+	    && ops[i].lo >= 34 && ops[i].width >= 8)
+	  {
+	    disp = &ops[i];
+	    break;
+	  }
+      /* Field presence decides, with one documented fallback: on sm_121a
+	 a register-form row wins over the immediate-form row for words
+	 that are plain `BRA 0x...` (e.g. 0xfffffffc00fc7947), so the
+	 operands printed before the target are spurious (R224,
+	 R4294967295 — an all-ones field read as a register).  The target
+	 itself is still printed by the fallback below.  The sm_100a table
+	 has the clean guard + imm_shr2 (8@16) + imm_shr10 (48@34) row;
+	 the sm_121a JSON encodes the same word through rows whose
+	 operands are ureg+imm and reg+reg(48 bits)+guard+imm, and the
+	 2-operand row has the more specific mask (0x7947 vs 0x947), so
+	 scoring alone cannot prefer the clean form.  The real fix is a
+	 table-level discriminator (DEC.2); until then a branch without a
+	 modelled immediate field still prints its target.  Barrier
+	 instructions get no fallback, which is what keeps BSYNC clean.  */
+      has_target = (disp != NULL) || cuda_is_branch (insn->mnemonic);
+
+      /* The table says how wide the immediate really is (sImm_LO is 48
+	 bits in BRA, Sa_LO is 30 in BSSY/SSY), but the assembler's
+	 contract is signed 24 for branches and signed 30 for barrier
+	 branches (gas/config/cuda-enc.c), so mask to the smaller of the
+	 two.  The truncation is deliberate: bits above it are zero in
+	 every corpus word we have, and widening it would change printed
+	 targets that are currently verified against the oracle.  */
+      width_bits = (disp != NULL && disp->width < family_bits)
+	? disp->width : family_bits;
+      field = (lw >> 34) & (((unsigned long long) 1 << width_bits) - 1);
+      off = (long long) field;
 
       /* An indirect jump through the constant bank has no displacement;
 	 its address is the constant-bank operand.  */
@@ -1706,12 +1743,11 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  return width;
 	}
 
-
       if ((field & ((unsigned long long) 1 << (width_bits - 1))) != 0)
 	off -= (long long) 1 << width_bits;
       for (i = 0; i < insn->nops; i++)
 	{
-	  const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+	  const struct cuda_sass_operand *op = &ops[i];
 
 	  if (op->kind == CUDA_SASS_OP_GUARD
 	      || op->kind == CUDA_SASS_OP_IMPLICIT
