@@ -742,20 +742,30 @@ cuda_parse_guard (char **pp, struct cuda_insn_request *req)
 }
 
 /* Section-relative offset of the next instruction byte.  Gas fragments
-   reset frag_now_fix () to zero whenever a new fragment starts, so the
-   target keeps its own byte counter per section; instructions and the
-   space directives below advance it.  */
-static segT cuda_pc_seg;
-static addressT cuda_pc_count;
-
-static void
-cuda_sync_pc (void)
+   reset frag_now_fix () when a new fragment starts, so keep one byte
+   counter per section, advanced by every instruction and data directive
+   the target emits.  Revisiting a section resumes its counter.  */
+#define CUDA_PC_SLOTS 32
+static struct
 {
-  if (now_seg != cuda_pc_seg)
-    {
-      cuda_pc_seg = now_seg;
-      cuda_pc_count = 0;
-    }
+  segT seg;
+  addressT count;
+} cuda_pc_slots[CUDA_PC_SLOTS];
+static unsigned int cuda_pc_nslots;
+
+static addressT *
+cuda_pc_slot (void)
+{
+  unsigned int i;
+
+  for (i = 0; i < cuda_pc_nslots; i++)
+    if (cuda_pc_slots[i].seg == now_seg)
+      return &cuda_pc_slots[i].count;
+  if (cuda_pc_nslots == CUDA_PC_SLOTS)
+    as_fatal (_("too many CUDA sections for the pc counter"));
+  cuda_pc_slots[cuda_pc_nslots].seg = now_seg;
+  cuda_pc_slots[cuda_pc_nslots].count = 0;
+  return &cuda_pc_slots[cuda_pc_nslots++].count;
 }
 
 static bfd_vma
@@ -763,12 +773,11 @@ cuda_current_pc (void)
 {
   if (now_seg == absolute_section)
     return abs_section_offset;
-  cuda_sync_pc ();
-  return cuda_pc_count;
+  return *cuda_pc_slot ();
 }
 
-/* .zero/.space/.skip and .org participate in the byte counter; without
-   this a branch after them would see a fragment-relative pc.  */
+/* Data and space directives must advance the same counter, otherwise a
+   later branch sees a stale pc.  */
 static void
 cuda_directive_zero (int ignore ATTRIBUTE_UNUSED)
 {
@@ -779,12 +788,11 @@ cuda_directive_zero (int ignore ATTRIBUTE_UNUSED)
       as_bad (_("negative size for .zero/.space"));
       return;
     }
-  cuda_sync_pc ();
   if (n != 0)
     {
       char *p = frag_more (n);
       memset (p, 0, n);
-      cuda_pc_count += n;
+      *cuda_pc_slot () += n;
     }
 }
 
@@ -792,20 +800,99 @@ static void
 cuda_directive_org (int ignore ATTRIBUTE_UNUSED)
 {
   offsetT target = get_absolute_expression ();
+  addressT *pc = cuda_pc_slot ();
 
-  cuda_sync_pc ();
-  if (target < 0 || (addressT) target < cuda_pc_count)
+  if (target < 0 || (addressT) target < *pc)
     {
       as_bad (_(".org target is before the current location"));
       return;
     }
-  if ((addressT) target > cuda_pc_count)
+  if ((addressT) target > *pc)
     {
-      addressT n = target - cuda_pc_count;
+      addressT n = target - *pc;
       char *p = frag_more (n);
       memset (p, 0, n);
-      cuda_pc_count += n;
+      *pc += n;
     }
+}
+
+static void
+cuda_directive_align (int ignore ATTRIBUTE_UNUSED)
+{
+  offsetT n = get_absolute_expression ();
+  addressT align, pc, pad;
+
+  if (n < 0 || n > 20)
+    {
+      as_bad (_(".align value out of range"));
+      return;
+    }
+  align = (addressT) 1 << n;
+  pc = *cuda_pc_slot ();
+  pad = (align - (pc % align)) % align;
+  if (pad != 0)
+    {
+      char *p = frag_more (pad);
+      memset (p, 0, pad);
+      *cuda_pc_slot () += pad;
+    }
+}
+
+static void
+cuda_directive_fill (int ignore ATTRIBUTE_UNUSED)
+{
+  offsetT repeat = get_absolute_expression ();
+  offsetT size = 1;
+  offsetT value = 0;
+  char pattern[8];
+  addressT *pc = cuda_pc_slot ();
+  addressT i;
+
+  if (*input_line_pointer == ',')
+    {
+      input_line_pointer++;
+      size = get_absolute_expression ();
+      if (*input_line_pointer == ',')
+	{
+	  input_line_pointer++;
+	  value = get_absolute_expression ();
+	}
+    }
+  if (repeat < 0 || size <= 0 || size > (offsetT) sizeof (pattern))
+    {
+      as_bad (_("invalid .fill operands"));
+      return;
+    }
+  md_number_to_chars (pattern, (valueT) value, size);
+  for (i = 0; i < (addressT) repeat; i++)
+    {
+      char *p = frag_more (size);
+      memcpy (p, pattern, size);
+    }
+  *pc += (addressT) repeat * size;
+}
+
+/* .byte/.short/.long/.quad keep gas' cons semantics; count the values
+   syntactically and advance the counter by the bytes they emit.  */
+static void
+cuda_directive_cons (int nbytes)
+{
+  char *p = input_line_pointer;
+  int depth = 0;
+  int count = 1;
+
+  while (*p != '\0' && *p != ';')
+    {
+      if (*p == '(' || *p == '[')
+	depth++;
+      else if (*p == ')' || *p == ']')
+	depth--;
+      else if (*p == ',' && depth == 0)
+	count++;
+      p++;
+    }
+  cons (nbytes);
+  *cuda_pc_slot () += (addressT) count * nbytes;
 }
 
 static void
@@ -1080,8 +1167,7 @@ md_assemble (char *str)
       }
     out = frag_more (res.len);
     memcpy (out, res.bytes, res.len);
-    cuda_sync_pc ();
-    cuda_pc_count += res.len;
+    *cuda_pc_slot () += res.len;
     for (i = 0; i < res.nrelocs; i++)
       {
 	const struct cuda_reloc_request *r = &res.relocs[i];
@@ -1319,11 +1405,17 @@ const pseudo_typeS md_pseudo_table[] =
   { "space", cuda_directive_zero, 0 },
   { "skip", cuda_directive_zero, 0 },
   { "org", cuda_directive_org, 0 },
+  { "align", cuda_directive_align, 0 },
+  { "fill", cuda_directive_fill, 0 },
+  { "byte", cuda_directive_cons, 1 },
+  { "short", cuda_directive_cons, 2 },
+  { "word", cuda_directive_cons, 2 },
+  { "long", cuda_directive_cons, 4 },
+  { "quad", cuda_directive_cons, 8 },
   { NULL, NULL, 0 }
 };
 
-/* The CUDA target keeps its optional helpers in separate translation units
-   for clarity, but the gas build links only config/tc-<cpu>.o.  Include them
-   here so a plain `--target=cuda` build always has the encoder and metadata
-   builder available; the Makefile list is for source provenance.  */
+/* The gas build links only config/tc-<cpu>.o, so include the encoder here.
+   The metadata builder is a separate translation unit listed in the
+   Makefile.  */
 #include "cuda-enc.c"

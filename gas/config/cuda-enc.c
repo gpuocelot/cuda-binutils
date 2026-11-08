@@ -27,6 +27,7 @@
 #define K_BAR		7
 
 static char enc_err[192];
+static bool enc_err_fatal;
 
 static uint64_t
 mask_width (unsigned int width)
@@ -222,6 +223,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		      snprintf (enc_err, sizeof (enc_err),
 				"branch target 0x%llx is not 4-byte aligned",
 				(unsigned long long) target);
+		      enc_err_fatal = true;
 		      return false;
 		    }
 		  vv = (target - (int64_t) (req->pc + 0x10)) >> 2;
@@ -308,6 +310,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 
   res->len = 0;
   res->nrelocs = 0;
+  enc_err_fatal = false;
   family = family_for_mach (req->mach, &fields, &groups, &insns, &count);
   if (family == NULL)
     {
@@ -345,7 +348,14 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	    continue;
 	}
       if (!encode_one (req, family, fields, groups, insn, &lo, &hi, &cost))
-	continue;
+	{
+	  if (enc_err_fatal)
+	    {
+	      *err = enc_err;
+	      return false;
+	    }
+	  continue;
+	}
       if (!found || cost > best_cost)
 	{
 	  best_lo = lo;
