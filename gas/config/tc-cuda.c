@@ -293,6 +293,21 @@ cuda_parse_long (const char *s, long long *out)
   return true;
 }
 
+/* The number of general purpose registers the target architecture has.
+   Every Volta+ encoding table carries the GPR fields eight bits wide, so
+   the count is 256 there; the Maxwell/Pascal generations have fewer.  The
+   corpus uses registers up to R255 on sm_80, so a hardcoded R0..R63 limit
+   rejected valid instructions.  */
+static unsigned int
+cuda_gpr_count (void)
+{
+  if (cuda_mach >= 70)
+    return 256;
+  if (cuda_mach >= 50)
+    return 64;
+  return 32;
+}
+
 static bool
 cuda_parse_reg (const char *s, const char *prefix, unsigned int max,
 		unsigned int *out, const char **rest)
@@ -349,6 +364,14 @@ cuda_parse_mem (char *s, struct cuda_operand *op, const char *tok)
       op->reg = r;
       op->flags |= CUDA_OPF_UNIFORM;
       s = (char *) rest;
+    }
+  else if (strcasecmp (s, "RZ") == 0)
+    {
+      /* The zero register is the all-ones encoding (0xff), the same
+	 value the disassembler prints as RZ.  The closing bracket has
+	 already been cut by the caller.  */
+      op->reg = 0xff;
+      s += 2;
     }
   else if (cuda_parse_reg (s, "R", 255, &r, &rest))
     {
@@ -603,10 +626,11 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
     }
   else if (cuda_parse_reg (s, "R", 255, &r, &rest))
     {
-      if (r > 63)
+      if (r >= cuda_gpr_count ())
 	{
-	  cuda_op_error (tok, _("GPR R%u is outside the supported range R0..R63"),
-			 r);
+	  cuda_op_error (tok,
+			 _("GPR R%u is outside the supported range R0..R%u"),
+			 r, cuda_gpr_count () - 1);
 	  return false;
 	}
       op->kind = CUDA_OP_GPR;
@@ -1249,9 +1273,19 @@ md_assemble (char *str)
 
   req.mnemonic = p;
   while (*p != '\0' && !isspace ((unsigned char) *p)
-	 && *p != ';' && *p != ',')
+	 && *p != ';' && *p != ',' && *p != '[')
     p++;
-  if (*p != '\0')
+  if (*p == '[')
+    {
+      /* The mnemonic runs straight into a bracketed operand (NVIDIA prints
+	 "ST.STRONG.SYS [R17+0xa8]").  Make room for the terminator by
+	 shifting the operand one byte to the right; the line buffer is a
+	 private copy, so this is safe.  */
+      memmove (p + 1, p, strlen (p) + 1);
+      *p = '\0';
+      p++;
+    }
+  else if (*p != '\0')
     *p++ = '\0';
   orig_mnemonic = xstrdup (req.mnemonic);
   /* Gas folds mnemonics to lower case in most contexts, but not after a
