@@ -1314,7 +1314,8 @@ print_banner (const struct nv_image *im)
 {
   printf (_("Fatbin %s code:\n"),
 	  im->kind == NV_IMAGE_CUBIN ? "elf"
-	  : im->kind == NV_IMAGE_PTX ? "ptx" : "nvvm");
+	  : im->kind == NV_IMAGE_PTX ? "ptx"
+	  : im->fatbin_kind == 8 ? "nvvm" : "unknown");
   printf ("================\n");
   if (im->sm != 0)
     printf (_("arch = sm_%u\n"), im->sm);
