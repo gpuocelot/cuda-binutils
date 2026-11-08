@@ -741,31 +741,34 @@ cuda_parse_guard (char **pp, struct cuda_insn_request *req)
   return true;
 }
 
-/* Section-relative offset of the next instruction byte.  Gas fragments
-   reset frag_now_fix () when a new fragment starts, so keep one byte
-   counter per section, advanced by every instruction and data directive
-   the target emits.  Revisiting a section resumes its counter.  */
-#define CUDA_PC_SLOTS 32
-static struct
+/* Section-relative offset of the next instruction byte.  Gas keeps the
+   section contents in one obstack; subtracting the fragment headers from
+   the allocated size counts every byte emitted by any directive without a
+   hand-maintained list, including alignment padding and revisited
+   sections.  */
+struct cuda_pc_entry
 {
   segT seg;
   addressT count;
-} cuda_pc_slots[CUDA_PC_SLOTS];
-static unsigned int cuda_pc_nslots;
+  struct cuda_pc_entry *next;
+};
+
+static struct cuda_pc_entry *cuda_pc_entries;
 
 static addressT *
 cuda_pc_slot (void)
 {
-  unsigned int i;
+  struct cuda_pc_entry *e;
 
-  for (i = 0; i < cuda_pc_nslots; i++)
-    if (cuda_pc_slots[i].seg == now_seg)
-      return &cuda_pc_slots[i].count;
-  if (cuda_pc_nslots == CUDA_PC_SLOTS)
-    as_fatal (_("too many CUDA sections for the pc counter"));
-  cuda_pc_slots[cuda_pc_nslots].seg = now_seg;
-  cuda_pc_slots[cuda_pc_nslots].count = 0;
-  return &cuda_pc_slots[cuda_pc_nslots++].count;
+  for (e = cuda_pc_entries; e != NULL; e = e->next)
+    if (e->seg == now_seg)
+      return &e->count;
+  e = XNEW (struct cuda_pc_entry);
+  e->seg = now_seg;
+  e->count = 0;
+  e->next = cuda_pc_entries;
+  cuda_pc_entries = e;
+  return &e->count;
 }
 
 static bfd_vma
@@ -776,24 +779,25 @@ cuda_current_pc (void)
   return *cuda_pc_slot ();
 }
 
-/* Data and space directives must advance the same counter, otherwise a
-   later branch sees a stale pc.  */
+static void
+cuda_emit_pad (addressT n, int fill)
+{
+  if (n != 0)
+    {
+      char *p = frag_more (n);
+      memset (p, fill, n);
+      *cuda_pc_slot () += n;
+    }
+}
+
 static void
 cuda_directive_zero (int ignore ATTRIBUTE_UNUSED)
 {
   offsetT n = get_absolute_expression ();
-
   if (n < 0)
-    {
-      as_bad (_("negative size for .zero/.space"));
-      return;
-    }
-  if (n != 0)
-    {
-      char *p = frag_more (n);
-      memset (p, 0, n);
-      *cuda_pc_slot () += n;
-    }
+    as_bad (_("negative size for .zero/.space"));
+  else
+    cuda_emit_pad ((addressT) n, 0);
 }
 
 static void
@@ -803,39 +807,62 @@ cuda_directive_org (int ignore ATTRIBUTE_UNUSED)
   addressT *pc = cuda_pc_slot ();
 
   if (target < 0 || (addressT) target < *pc)
-    {
-      as_bad (_(".org target is before the current location"));
-      return;
-    }
-  if ((addressT) target > *pc)
-    {
-      addressT n = target - *pc;
-      char *p = frag_more (n);
-      memset (p, 0, n);
-      *pc += n;
-    }
+    as_bad (_(".org target is before the current location"));
+  else if ((addressT) target > *pc)
+    cuda_emit_pad (target - *pc, 0);
 }
 
 static void
 cuda_directive_align (int ignore ATTRIBUTE_UNUSED)
 {
   offsetT n = get_absolute_expression ();
+  int fill = 0;
   addressT align, pc, pad;
 
+  if (*input_line_pointer == ',')
+    {
+      input_line_pointer++;
+      fill = (int) get_absolute_expression ();
+    }
   if (n < 0 || n > 20)
     {
       as_bad (_(".align value out of range"));
       return;
     }
   align = (addressT) 1 << n;
+  record_alignment (now_seg, (unsigned int) n);
   pc = *cuda_pc_slot ();
   pad = (align - (pc % align)) % align;
-  if (pad != 0)
+  cuda_emit_pad (pad, fill);
+}
+
+static void
+cuda_directive_balign (int ignore ATTRIBUTE_UNUSED)
+{
+  offsetT n = get_absolute_expression ();
+  int fill = 0;
+  addressT align, pc, pad;
+
+  if (*input_line_pointer == ',')
     {
-      char *p = frag_more (pad);
-      memset (p, 0, pad);
-      *cuda_pc_slot () += pad;
+      input_line_pointer++;
+      fill = (int) get_absolute_expression ();
     }
+  if (n <= 0)
+    {
+      as_bad (_(".balign value out of range"));
+      return;
+    }
+  align = (addressT) n;
+  {
+    unsigned int bits = 0;
+    while (((addressT) 1 << bits) < align && bits < 20)
+      bits++;
+    record_alignment (now_seg, bits);
+  }
+  pc = *cuda_pc_slot ();
+  pad = (align - (pc % align)) % align;
+  cuda_emit_pad (pad, fill);
 }
 
 static void
@@ -872,8 +899,6 @@ cuda_directive_fill (int ignore ATTRIBUTE_UNUSED)
   *pc += (addressT) repeat * size;
 }
 
-/* .byte/.short/.long/.quad keep gas' cons semantics; count the values
-   syntactically and advance the counter by the bytes they emit.  */
 static void
 cuda_directive_cons (int nbytes)
 {
@@ -893,6 +918,61 @@ cuda_directive_cons (int nbytes)
     }
   cons (nbytes);
   *cuda_pc_slot () += (addressT) count * nbytes;
+}
+
+/* .ds/.dcb use gas' default element size of two bytes.  */
+static void
+cuda_directive_ds (int ignore ATTRIBUTE_UNUSED)
+{
+  offsetT n = get_absolute_expression ();
+  if (n < 0)
+    as_bad (_("negative .ds size"));
+  else
+    cuda_emit_pad ((addressT) n * 2, 0);
+}
+
+static void
+cuda_directive_dcb (int ignore ATTRIBUTE_UNUSED)
+{
+  offsetT n = get_absolute_expression ();
+  int fill = 0;
+  addressT i;
+
+  if (*input_line_pointer == ',')
+    {
+      input_line_pointer++;
+      fill = (int) get_absolute_expression ();
+    }
+  if (n < 0)
+    {
+      as_bad (_("negative .dcb count"));
+      return;
+    }
+  for (i = 0; i < (addressT) n * 2; i++)
+    cuda_emit_pad (1, fill);
+}
+
+static void
+cuda_directive_string (int append_zero)
+{
+  char *p = input_line_pointer;
+  addressT n = 0;
+
+  while (isspace ((unsigned char) *p))
+    p++;
+  if (*p == '"')
+    {
+      p++;
+      while (*p != '\0' && *p != '"')
+	{
+	  if (*p == '\\' && p[1] != '\0')
+	    p++;
+	  n++;
+	  p++;
+	}
+    }
+  stringer (8 + append_zero);
+  *cuda_pc_slot () += n + (append_zero ? 1 : 0);
 }
 
 static void
@@ -1406,12 +1486,19 @@ const pseudo_typeS md_pseudo_table[] =
   { "skip", cuda_directive_zero, 0 },
   { "org", cuda_directive_org, 0 },
   { "align", cuda_directive_align, 0 },
+  { "p2align", cuda_directive_align, 0 },
+  { "balign", cuda_directive_balign, 0 },
   { "fill", cuda_directive_fill, 0 },
   { "byte", cuda_directive_cons, 1 },
   { "short", cuda_directive_cons, 2 },
   { "word", cuda_directive_cons, 4 },
   { "long", cuda_directive_cons, 4 },
   { "quad", cuda_directive_cons, 8 },
+  { "ds", cuda_directive_ds, 0 },
+  { "dcb", cuda_directive_dcb, 0 },
+  { "ascii", cuda_directive_string, 0 },
+  { "asciz", cuda_directive_string, 1 },
+  { "string", cuda_directive_string, 1 },
   { NULL, NULL, 0 }
 };
 
