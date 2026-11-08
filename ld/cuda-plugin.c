@@ -663,6 +663,7 @@ cuda_claim_file (const struct ld_plugin_input_file *file, int *claimed)
       free (data);
       return LDPS_ERR;
     }
+
   free (data);
 
   cl = cuda_calloc (1, sizeof *cl);
@@ -758,6 +759,8 @@ cuda_all_symbols_read (void)
     }
   argv[argc++] = "-o";
   argv[argc++] = reg_obj;
+  /* One --module= per extracted payload and one --object= per claimed
+     object, matched pairwise by position.  */
   for (cl = cuda_claimed_list; cl != NULL; cl = cl->next)
     {
       argv[argc] = cuda_asprintf ("--module=%s", cl->module);
