@@ -1662,12 +1662,17 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
     }
 
   /* Branch targets: 24-bit immediate at bit 34 (30 bits for BSSY/BSYNC),
-     counted in 4-byte units after the 16-byte instruction.  */
+     after the 16-byte instruction.  The displacement unit changed with
+     Hopper: sm_70..86 count it in 4-byte units, sm_90 and newer in 16-byte
+     units.  BSSY/BSYNC keep 4-byte units on every generation (verified
+     against every barrier branch in the sm_90 corpus).  */
   if (cuda_is_branch (insn->mnemonic)
       || cuda_is_barrier_branch (insn->mnemonic))
     {
       unsigned int width_bits =
 	cuda_is_barrier_branch (insn->mnemonic) ? 30 : 24;
+      unsigned int unit =
+	(info->mach >= 90 && cuda_is_branch (insn->mnemonic)) ? 16 : 4;
       unsigned long long field =
 	(lw >> 34) & (((unsigned long long) 1 << width_bits) - 1);
       long long off = (long long) field;
@@ -1704,7 +1709,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	}
       (*info->fprintf_func) (info->stream, "%s0x%llx",
 			     printed ? ", " : " ",
-			     (unsigned long long) (pc + 16 + 4 * off));
+			     (unsigned long long) (pc + 16 + unit * off));
       return width;
     }
 
