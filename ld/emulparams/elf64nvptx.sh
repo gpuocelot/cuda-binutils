@@ -3,6 +3,7 @@
 # linker script is only used for the metadata sections and the text start
 # address is zero.
 TEMPLATE_NAME=elf
+EXTRA_EM_FILE=elf64nvptx
 SCRIPT_NAME=elf64nvptx
 OUTPUT_FORMAT="elf64-nvidia"
 ARCH=cuda

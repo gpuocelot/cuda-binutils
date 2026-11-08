@@ -351,6 +351,13 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 	ohdr->e_ident[EI_OSABI] = ihdr->e_ident[EI_OSABI];
       if (ohdr->e_ident[EI_ABIVERSION] == 0)
 	ohdr->e_ident[EI_ABIVERSION] = ihdr->e_ident[EI_ABIVERSION];
+      /* nvlink writes the toolkit's own e_version constant (0x73 for
+	 CUDA 11.5, 1 for ABI 8) and rejects inputs newer than the toolkit.
+	 We have no toolkit version of our own: use the highest input value
+	 and document that this can differ from nvlink when the inputs mix
+	 toolkits.  Verified against nvlink 11.5/13.5 by NL.1.  */
+      if (ihdr->e_version > ohdr->e_version)
+	ohdr->e_version = ihdr->e_version;
     }
 
   /* Remember the register count of a merged .text section: sh_info of
@@ -390,7 +397,56 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
      linker then copies the input REL/RELA sections.  --apply-cuda-relocs
      turns this off for diagnostics.  */
   if (info->emitrelocations)
-    return true;
+    {
+      unsigned long j;
+
+      /* Relocations are not applied, but undefined global references are
+	 still link errors (nvlink rejects them, and so must we).  Weak
+	 undefined symbols and the relocations that tolerate a missing
+	 symbol (YIELD/UNUSED_CLEAR) are allowed to survive.  */
+      for (j = 0, rel = relocs; j < input_section->reloc_count; j++, rel++)
+	{
+	  unsigned long r_symndx = ELFNN_R_SYM (rel->r_info);
+	  unsigned int r_type = ELFNN_R_TYPE (rel->r_info);
+
+	  if (r_type == R_CUDA_NONE
+	      || r_type == R_CUDA_YIELD_OPCODE9_0
+	      || r_type == R_CUDA_YIELD_CLEAR_PRED4_87
+	      || r_type == R_CUDA_UNUSED_CLEAR32
+	      || r_type == R_CUDA_UNUSED_CLEAR64)
+	    continue;
+	  if (r_symndx < symtab_hdr->sh_info)
+	    {
+	      Elf_Internal_Sym *sym = local_syms + r_symndx;
+
+	      if (sym->st_shndx == SHN_UNDEF
+		  && ELF_ST_BIND (sym->st_info) != STB_WEAK)
+		{
+		  if (info->callbacks->undefined_symbol != NULL)
+		    (*info->callbacks->undefined_symbol)
+		      (info, bfd_elf_string_from_elf_section
+		       (input_bfd, symtab_hdr->sh_link, sym->st_name),
+		       input_bfd, input_section, rel->r_offset, true);
+		  return false;
+		}
+	    }
+	  else if (sym_hashes != NULL)
+	    {
+	      struct elf_link_hash_entry *h
+		= sym_hashes[r_symndx - symtab_hdr->sh_info];
+
+	      if (h != NULL && h->root.type == bfd_link_hash_undefined)
+		{
+		  if (info->callbacks->undefined_symbol != NULL)
+		    (*info->callbacks->undefined_symbol)
+		      (info, h->root.root.string, input_bfd,
+		       input_section, rel->r_offset, true);
+		  return false;
+		}
+	    }
+	}
+      return true;
+    }
 
   if (esd->rel.hdr != NULL)
     rel_count = NUM_SHDR_ENTRIES (esd->rel.hdr);
@@ -2063,6 +2119,12 @@ elfNN_cuda_final_write_processing (bfd *abfd)
 		  || strcmp (sname, ".nv.callgraph") == 0
 		  || strcmp (sname, ".nv.prototype") == 0))
 	    shdr->sh_link = symtab_index;
+	  /* nvlink writes constant banks as SHT_PROGBITS even when the
+	     input used the CUDA-specific section type.  The loader keys on
+	     the name and flags, but downstream tools compare the type.  */
+	  if (strncmp (sname, ".nv.constant", 12) == 0
+	      && shdr->sh_type == SHT_CUDA_CONSTANT)
+	    shdr->sh_type = SHT_PROGBITS;
 	}
       /* A device module has no host address space: every section is
 	 loaded at address zero and symbols are section relative.  Save
