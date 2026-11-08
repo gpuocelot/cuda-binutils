@@ -74,7 +74,7 @@ family_for_mach (unsigned int mach, const struct cuda_enc_field **fields,
       *count = cuda_enc_tu10x_count;
       return "tu10x";
     }
-  if (mach >= 80 && mach <= 99)
+  if (mach >= 80 && mach <= 90)
     {
       *fields = cuda_enc_ga10x_fields;
       *groups = cuda_enc_ga10x_groups;
@@ -215,7 +215,17 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	      if (strcmp (insn->mnemonic, "BRA") == 0
 		  || strcmp (insn->mnemonic, "BRX") == 0
 		  || strcmp (insn->mnemonic, "CALL") == 0)
-		vv = (vv - (int64_t) (req->pc + 0x10)) >> 2;
+		{
+		  int64_t target = vv;
+		  if ((target & 3) != 0)
+		    {
+		      snprintf (enc_err, sizeof (enc_err),
+				"branch target 0x%llx is not 4-byte aligned",
+				(unsigned long long) target);
+		      return false;
+		    }
+		  vv = (target - (int64_t) (req->pc + 0x10)) >> 2;
+		}
 	      v = (uint64_t) vv;
 	    }
 	  for (i = 0; i < grp->nf; i++)
@@ -302,8 +312,8 @@ cuda_encode_insn (const struct cuda_insn_request *req,
   if (family == NULL)
     {
       snprintf (enc_err, sizeof (enc_err),
-		"no encoder for sm_%u (sm_70..sm_90 and sm_80..sm_89 family "
-		"are supported; sm_76..sm_79 are not)",
+		"no encoder for sm_%u (supported: sm_70..sm_75 and sm_80..sm_90; "
+		"sm_76..sm_79 and sm_91..sm_99 are unsupported)",
 		req->mach);
       *err = enc_err;
       return false;
@@ -350,6 +360,19 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 
   if (!found)
     {
+      {
+	unsigned int si;
+	for (si = 0; si < req->nops; si++)
+	  if (req->ops[si].kind == CUDA_OP_SYMBOL
+	      && req->ops[si].name != NULL)
+	    {
+	      snprintf (enc_err, sizeof (enc_err),
+			"symbolic operand `%s' needs a relocation; "
+			"not supported yet", req->ops[si].name);
+	      *err = enc_err;
+	      return false;
+	    }
+      }
       snprintf (enc_err, sizeof (enc_err),
 		"no encoding for `%s' with %u operand(s) on sm_%u",
 		req->mnemonic, req->nops, req->mach);

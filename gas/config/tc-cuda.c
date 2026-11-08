@@ -54,9 +54,9 @@ cuda_target_format (void)
   return cuda_64bit ? "elf64-nvidia" : "elf32-nvidia";
 }
 
-/* Optional scheduling/control word for the next instructions (0..2^23-1).
-   Gas does not schedule: without .control the encoder emits zero control
-   bits, which differs from ptxas output for every instruction.  */
+/* Sticky scheduling/control word applied to subsequent instructions
+   (0..2^23-1).  Gas does not schedule: without .control the encoder emits
+   zero control bits, which differs from ptxas output for every instruction.  */
 static unsigned long long cuda_control_value;
 static bool cuda_control_set;
 static unsigned int cuda_bra32;
@@ -464,6 +464,7 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
   memset (op, 0, sizeof (*op));
   op->reg = ~0U;
   op->bank = ~0U;
+  op->column = (unsigned int) (tok - cuda_stmt_start) + 1;
   if (*s == '\0')
     {
       cuda_op_error (tok, _("empty operand"));
@@ -507,7 +508,8 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
     }
   if (strncasecmp (s, "tmem[", 5) == 0 || strncasecmp (s, "vec[", 4) == 0)
     {
-      op->kind = (s[0] == 't' ? CUDA_OP_TMEM : CUDA_OP_VECTOR);
+      op->kind = (toupper ((unsigned char) s[0]) == 'T'
+		  ? CUDA_OP_TMEM : CUDA_OP_VECTOR);
       op->name = xstrdup (s);
       return true;
     }
@@ -598,27 +600,45 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
       cuda_op_error (tok, _("malformed floating-point immediate"));
       return false;
     }
-  else if (((toupper ((unsigned char) s[0]) == 'R'
-	     || toupper ((unsigned char) s[0]) == 'P'
-	     || toupper ((unsigned char) s[0]) == 'B')
-	    && isdigit ((unsigned char) s[1]))
-	   || (toupper ((unsigned char) s[0]) == 'U'
-	       && (toupper ((unsigned char) s[1]) == 'R'
-		   || toupper ((unsigned char) s[1]) == 'P')
-	       && isdigit ((unsigned char) s[2])))
-    {
-      cuda_op_error (tok, _("invalid register or register number out of range"));
-      return false;
-    }
-  else if (isalpha ((unsigned char) *s) || *s == '_' || *s == '.'
-	   || *s == '$')
-    {
-      op->kind = CUDA_OP_SYMBOL;
-      op->name = xstrdup (s);
-      return true;
-    }
   else
     {
+      const char *p = s;
+      bool reglike = false;
+
+      if (strncasecmp (p, "UR", 2) == 0 || strncasecmp (p, "UP", 2) == 0)
+	{
+	  p += 2;
+	  reglike = true;
+	}
+      else if (toupper ((unsigned char) p[0]) == 'R'
+	       || toupper ((unsigned char) p[0]) == 'P'
+	       || toupper ((unsigned char) p[0]) == 'B')
+	{
+	  p += 1;
+	  reglike = true;
+	}
+
+      /* Reject only tokens that are exactly a register name with an
+	 out-of-range number; R0x / P0_label are legal symbols.  */
+      if (reglike && *p != '\0'
+	  && strspn (p, "0123456789") == strlen (p))
+	{
+	  cuda_op_error (tok, _("invalid register or register number out of range"));
+	  return false;
+	}
+      if (strncasecmp (s, "UPT", 3) == 0 && isdigit ((unsigned char) s[3]))
+	{
+	  cuda_op_error (tok, _("invalid uniform predicate register"));
+	  return false;
+	}
+
+      if (isalpha ((unsigned char) *s) || *s == '_' || *s == '.'
+	  || *s == '$')
+	{
+	  op->kind = CUDA_OP_SYMBOL;
+	  op->name = xstrdup (s);
+	  return true;
+	}
       cuda_op_error (tok, _("unrecognised operand syntax"));
       return false;
     }
@@ -710,8 +730,31 @@ cuda_parse_guard (char **pp, struct cuda_insn_request *req)
       as_bad (_("unexpected text after predicate guard"));
       return false;
     }
+  while (isblank ((unsigned char) *p))
+    p++;
+  if (*p == '@')
+    {
+      as_bad (_("multiple predicate guards on one instruction"));
+      return false;
+    }
   *pp = p;
   return true;
+}
+
+/* Section-relative offset of the next instruction byte.  frag_now_fix ()
+   is fragment-relative and restarts at zero after .zero/.org/.fill; the
+   difference between the current obstack pointer and the first fragment
+   gives the offset in the section.  */
+static bfd_vma
+cuda_current_pc (void)
+{
+  if (now_seg == absolute_section)
+    return abs_section_offset;
+  if (frchain_now->frch_root == NULL)
+    return frag_now_fix ();
+  return (bfd_vma) (((char *) obstack_next_free (&frchain_now->frch_obstack)
+		     - (char *) frchain_now->frch_root->fr_literal)
+		    / OCTETS_PER_BYTE);
 }
 
 static void
@@ -818,7 +861,7 @@ md_assemble (char *str)
   req.has_control = cuda_control_set;
   req.has_bra32 = cuda_bra32_set;
   req.bra32 = cuda_bra32;
-  req.pc = frag_now_fix ();
+  req.pc = cuda_current_pc ();
   if (!cuda_parse_guard (&p, &req))
     {
       free (line);
@@ -881,9 +924,9 @@ md_assemble (char *str)
 	}
       if (depth != 0)
 	{
-	  as_bad (_("unbalanced brackets in operand list"));
-	  free (line);
-	  return;
+	  as_bad (_("unbalanced brackets in operand list at column %ld"),
+		  (long) (start - cuda_stmt_start) + 1);
+	  goto fail;
 	}
       if (*p == ',')
 	{
@@ -941,10 +984,9 @@ md_assemble (char *str)
     {
       if (req.ops[i].kind == CUDA_OP_SYMBOL)
 	{
-	  const char *pos = strstr (line, req.ops[i].name);
 	  as_bad (_("symbolic operand `%s' is not supported by the SASS "
-		    "encoder yet at column %ld"), req.ops[i].name,
-		  pos != NULL ? (long) (pos - line) + 1 : 0);
+		    "encoder yet at column %u"), req.ops[i].name,
+		  req.ops[i].column);
 	  goto fail;
 	}
       if ((req.ops[i].flags & (CUDA_OPF_NEGATE | CUDA_OPF_COMPLEMENT
@@ -1225,5 +1267,5 @@ const pseudo_typeS md_pseudo_table[] =
 /* The CUDA target keeps its optional helpers in separate translation units
    for clarity, but the gas build links only config/tc-<cpu>.o.  Include them
    here so a plain `--target=cuda` build always has the encoder and metadata
-   builder available; the Makefile still lists them for distribution.  */
+   builder available; the Makefile list is for source provenance.  */
 #include "cuda-enc.c"
