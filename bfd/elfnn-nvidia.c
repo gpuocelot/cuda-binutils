@@ -210,12 +210,46 @@ elfNN_cuda_info_to_howto (bfd *abfd, arelent *cache_ptr,
   return true;
 }
 
+/* Map gas/BFD relocation codes to the CUDA relocation numbers.  The
+   instruction-field relocations carry no size in the howto table: gas
+   only needs the type number when it records a fixup; the device linker
+   implements the bit-level patch.  */
+
 static reloc_howto_type *
-elfNN_cuda_reloc_type_lookup (bfd *abfd ATTRIBUTE_UNUSED,
-			      bfd_reloc_code_real_type code)
+elfNN_cuda_reloc_type_lookup (bfd *abfd, bfd_reloc_code_real_type code)
 {
-  bfd_set_error (bfd_error_bad_value);
-  return NULL;
+  unsigned int r_type;
+
+  switch (code)
+    {
+    case BFD_RELOC_CUDA_32:		r_type = R_CUDA_32; break;
+    case BFD_RELOC_CUDA_64:		r_type = R_CUDA_64; break;
+    /* There is no 32-bit data PC-relative relocation in a cubin; keep
+       the mapping explicit so gas fails loudly if it ever asks.  */
+    case BFD_RELOC_CUDA_32_PCREL:	r_type = R_CUDA_32; break;
+    case BFD_RELOC_CUDA_ABS24_40:	r_type = R_CUDA_ABS24_40; break;
+    case BFD_RELOC_CUDA_ABS47_34:	r_type = R_CUDA_ABS47_34; break;
+    case BFD_RELOC_CUDA_ABS55_16_34:	r_type = R_CUDA_ABS55_16_34; break;
+    case BFD_RELOC_CUDA_FUNC_DESC_32:	r_type = R_CUDA_FUNC_DESC_32; break;
+    case BFD_RELOC_CUDA_FUNC_DESC_64:	r_type = R_CUDA_FUNC_DESC_64; break;
+    case BFD_RELOC_CUDA_PCREL_IMM24_26:	r_type = R_CUDA_PCREL_IMM24_26; break;
+    case BFD_RELOC_CUDA_PCREL_IMM24_23:	r_type = R_CUDA_PCREL_IMM24_23; break;
+    case BFD_RELOC_CUDA_ABS24_26:	r_type = R_CUDA_ABS24_26; break;
+    case BFD_RELOC_CUDA_ABS24_23:	r_type = R_CUDA_ABS24_23; break;
+    case BFD_RELOC_CUDA_32_LO:		r_type = R_CUDA_32_LO; break;
+    case BFD_RELOC_CUDA_32_HI:		r_type = R_CUDA_32_HI; break;
+    case BFD_RELOC_CUDA_CALL:
+      /* sm_90+ CALL uses the 55-bit split address; older cores the
+	 47-bit form.  The encoder/assembler passes the target machine.  */
+      r_type = (abfd != NULL && bfd_get_mach (abfd) >= 90
+		? R_CUDA_ABS55_16_34 : R_CUDA_ABS47_34);
+      break;
+    default:
+      bfd_set_error (bfd_error_bad_value);
+      return NULL;
+    }
+
+  return cuda_elf_howto_from_type (r_type);
 }
 
 static reloc_howto_type *
@@ -348,6 +382,14 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
     }
 
   if (bfd_link_relocatable (info))
+    return true;
+
+  /* A final cubin keeps its relocations for the driver: nvlink does not
+     patch text, constant or debug sections and neither may we.  The
+     elf64nvptx emulation enables emitrelocations by default; the generic
+     linker then copies the input REL/RELA sections.  --apply-cuda-relocs
+     turns this off for diagnostics.  */
+  if (info->emitrelocations)
     return true;
 
   if (esd->rel.hdr != NULL)
@@ -1980,6 +2022,13 @@ elfNN_cuda_final_write_processing (bfd *abfd)
 
   if (! _bfd_elf_final_write_processing (abfd))
     return false;
+
+  /* ELF_OSABI_EXACT is deliberately zero so that ABI 8 objects (OSABI
+     0x41) are also accepted.  Outputs still carry the CUDA OSABI: it
+     gives this target priority over the generic ELF target and is what
+     the loader expects.  */
+  if (elf_elfheader (abfd)->e_ident[EI_OSABI] == ELFOSABI_NONE)
+    elf_elfheader (abfd)->e_ident[EI_OSABI] = ELFOSABI_CUDA;
 
   /* A linker output starts with a zero e_flags.  Reconstruct the SASS and
      virtual SM fields from the selected architecture and the ABI bits.  */
