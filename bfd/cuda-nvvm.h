@@ -35,6 +35,10 @@
    into LLVM bitcode.  EXPECTED_SIZE is the entry's uncompressed size and
    is used to bound the decompression; pass 0 when it is unknown.
 
+   SEED is the cipher seed taken from the fatbin entry header (offset
+   0x30); it differs between compiles, so it is a parameter and not a
+   constant.
+
    On success *BITCODE_OUT points at storage allocated with bfd_alloc
    from ABFD and *BITCODE_SIZE_OUT holds its length.  On failure a
    diagnostic has been issued, *BITCODE_OUT is NULL, and false is
@@ -43,18 +47,26 @@
 extern bool bfd_cuda_nvvm_decode (bfd *abfd, const bfd_byte *stored,
 				  bfd_size_type stored_size,
 				  bfd_size_type expected_size,
+				  unsigned int seed,
 				  bfd_byte **bitcode_out,
 				  bfd_size_type *bitcode_size_out);
 
 /* Invert the post-zstd stream cipher.  IN and OUT may be the same
-   buffer.  SEED and CL are the initial state; for NVVM IR produced by
-   nvcc they are BFD_CUDA_NVVM_SEED and BFD_CUDA_NVVM_CL.  Exposed so the
-   test suite can check the transform against known vectors.  */
+   buffer.  SEED is read from the container (the fatbin entry header at
+   +0x30, or the envelope at +0x28 for a bare .ltoir) and CL is derived
+   from it; see bfd_cuda_nvvm_cl_from_seed.  Exposed so the test suite can
+   check the transform against known vectors.  */
 
 extern void bfd_cuda_nvvm_deobfuscate (const bfd_byte *in,
 				       bfd_size_type size,
 				       unsigned int seed, unsigned int cl,
 				       bfd_byte *out);
+
+/* The cipher's `cl` register starts at the complement of the seed's low
+   byte (fatbinary 0x21186: `cl = ~seed & 0xff`).  Verified on two
+   independent containers: 0xC3F28492 -> 0x6D, 0x638B6728 -> 0xD7.  */
+
+extern unsigned int bfd_cuda_nvvm_cl_from_seed (unsigned int seed);
 
 /* Locate the LLVM bitcode module inside IMAGE, which is either the
    decoded IR or a payload stored uncompressed.  Returns a pointer into
@@ -65,9 +77,11 @@ extern const bfd_byte *bfd_cuda_nvvm_find_bitcode (const bfd_byte *image,
 						   bfd_size_type size,
 						   bfd_size_type *bc_size);
 
-/* Default cipher state for LLVM bitcode carried in a kind 8 entry.  */
+/* Test vectors for bfd_cuda_nvvm_deobfuscate and the round-trip test
+   suite.  These are NOT defaults: the seed is per-container and must be
+   read from the entry header, so the decode path never uses them.  */
 
-#define BFD_CUDA_NVVM_SEED	0xC3F28492u
-#define BFD_CUDA_NVVM_CL	0x6Du
+#define BFD_CUDA_NVVM_SEED_F   0xC3F28492u
+#define BFD_CUDA_NVVM_SEED_INTR 0x638B6728u
 
 #endif /* BFD_CUDA_NVVM_H */

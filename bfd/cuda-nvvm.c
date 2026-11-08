@@ -76,6 +76,15 @@ static const unsigned char nvidia_nvvm_sbox_dec[256] =
 #include "cuda-nvvm-sbox-dec.inc"
 };
 
+/* The cipher's running byte starts at the complement of the seed's low
+   byte.  It is derived, never stored, so this rule lives in one place.  */
+
+unsigned int
+bfd_cuda_nvvm_cl_from_seed (unsigned int seed)
+{
+  return (~seed) & 0xff;
+}
+
 /* Invert the post-zstd stream cipher.  The forward transform folds each
    plaintext byte into a running value CL (CL ^= SBOX[b ^ key]; out =
    CL), so the original byte follows from a pair of consecutive CL
@@ -223,7 +232,8 @@ bfd_cuda_nvvm_find_bitcode (const bfd_byte *image, bfd_size_type size,
 bool
 bfd_cuda_nvvm_decode (bfd *abfd, const bfd_byte *stored,
 		      bfd_size_type stored_size, bfd_size_type expected_size,
-		      bfd_byte **bitcode_out, bfd_size_type *bitcode_size_out)
+		      unsigned int seed, bfd_byte **bitcode_out,
+		      bfd_size_type *bitcode_size_out)
 {
   bfd_byte *plain = NULL;
   bfd_size_type plain_size;
@@ -249,23 +259,28 @@ bfd_cuda_nvvm_decode (bfd *abfd, const bfd_byte *stored,
       return false;
     }
 
-  /* Undo the cipher first: the result is a zstd frame.  The keys are
-     not stored in the payload itself, so the transform is validated by
-     its output: a correctly decoded frame starts with the zstd magic,
-     which a wrong seed cannot produce.  */
+  /* Undo the cipher first: the result must be a zstd frame.  The seed
+     is read from the entry header by the caller, so a mismatch means
+     the seed field or the payload is damaged, not that the format
+     moved; the check below turns that into a diagnostic instead of a
+     decompressor error.  Note that zstd frames here carry no checksum,
+     so this catches structural damage (including every wrong seed,
+     because the cipher chains through the whole stream) but not a
+     single flipped byte in the middle of the payload.  */
   cipher = bfd_alloc (abfd, stored_size);
   if (cipher == NULL)
     return false;
-  bfd_cuda_nvvm_deobfuscate (stored, stored_size, BFD_CUDA_NVVM_SEED,
-			     BFD_CUDA_NVVM_CL, cipher);
+  bfd_cuda_nvvm_deobfuscate (stored, stored_size, seed,
+			     bfd_cuda_nvvm_cl_from_seed (seed), cipher);
 
   if (!(cipher[0] == 0x28 && cipher[1] == 0xB5
 	&& cipher[2] == 0x2F && cipher[3] == 0xFD))
     {
       _bfd_error_handler
-	(_("%pB: NVVM IR payload does not decode with the known "
-	   "obfuscation seed; the container format may have changed"),
-	 abfd);
+	(_("%pB: NVVM IR payload does not decode with the seed recorded "
+	   "in the entry header (%#x): the result is not a zstd frame.  "
+	   "The seed field or the payload is corrupt"),
+	 abfd, seed);
       bfd_set_error (bfd_error_bad_value);
       return false;
     }

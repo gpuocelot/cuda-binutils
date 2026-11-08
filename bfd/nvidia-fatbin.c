@@ -619,12 +619,35 @@ fatbin_object_p (bfd *abfd)
 		bfd_set_error (bfd_error_file_truncated);
 		return NULL;
 	      }
-	    if (csize != 0
-		? bfd_cuda_nvvm_decode (abfd, nvbuf, nvsize, usize,
-					&bc, &bc_size)
-		: ((bc = (bfd_byte *) bfd_cuda_nvvm_find_bitcode (nvbuf, nvsize,
-								  &bc_size))
-		   != NULL))
+	    bool ok = false;
+
+	    if (csize == 0)
+	      /* --compress-mode=none stores the IR unwrapped.  */
+	      ok = ((bc = (bfd_byte *) bfd_cuda_nvvm_find_bitcode
+		     (nvbuf, nvsize, &bc_size)) != NULL);
+	    else if (hsize < 0x34)
+	      _bfd_error_handler
+		(_("%pB: kind 8 entry header is too short to hold the "
+		   "cipher seed"), abfd);
+	    else
+	      {
+		/* The cipher seed is per compile and recorded in the
+		   entry header at +0x30; it is not a property of the
+		   format, so it must be read rather than assumed.  */
+		bfd_byte raw[4];
+		unsigned int seed;
+
+		if (!fatbin_read_at (abfd, pos + 0x30, raw, sizeof (raw)))
+		  ok = false;
+		else
+		  {
+		    seed = bfd_getl32 (raw);
+		    ok = bfd_cuda_nvvm_decode (abfd, nvbuf, nvsize, usize,
+					       seed, &bc, &bc_size);
+		  }
+	      }
+
+	    if (ok)
 	      {
 		decoded = bc;
 		logical = bc_size;
