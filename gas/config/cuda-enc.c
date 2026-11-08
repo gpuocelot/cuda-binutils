@@ -115,6 +115,13 @@ operand_matches (unsigned int tkind, const struct cuda_operand *op)
     }
 }
 
+/* Branch displacement unit: 4 bytes on sm_70..86, 16 bytes on sm_90+.  */
+static int64_t
+branch_unit (unsigned int mach)
+{
+  return mach >= 90 ? 16 : 4;
+}
+
 static bool
 encode_one (const struct cuda_insn_request *req, const char *family,
 	    const struct cuda_enc_field *fields,
@@ -218,15 +225,20 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		  || strcmp (insn->mnemonic, "CALL") == 0)
 		{
 		  int64_t target = vv;
-		  if ((target & 3) != 0)
+		  int64_t unit = branch_unit (req->mach);
+		  int64_t delta = target - (int64_t) (req->pc + 0x10);
+		  if (delta % unit != 0)
 		    {
 		      snprintf (enc_err, sizeof (enc_err),
-				"branch target 0x%llx is not 4-byte aligned",
-				(unsigned long long) target);
+				"branch target 0x%llx is not %lld-byte "
+				"aligned relative to pc 0x%llx",
+				(unsigned long long) target,
+				(long long) unit,
+				(unsigned long long) req->pc);
 		      enc_err_fatal = true;
 		      return false;
 		    }
-		  vv = (target - (int64_t) (req->pc + 0x10)) >> 2;
+		  vv = delta / unit;
 		}
 	      v = (uint64_t) vv;
 	    }
