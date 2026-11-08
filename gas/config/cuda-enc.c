@@ -430,9 +430,15 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	      return false;
 	    }
       }
-      snprintf (enc_err, sizeof (enc_err),
-		"no encoding for `%s' with %u operand(s) on sm_%u",
-		req->mnemonic, req->nops, req->mach);
+      if (strcasecmp (req->mnemonic, "ret") == 0)
+	snprintf (enc_err, sizeof (enc_err),
+		  "RET is parsed (`RET R12 0x20`) but the encoder table row "
+		  "requires 3 operand groups and no RET encoding is implemented "
+		  "for sm_%u", req->mach);
+      else
+	snprintf (enc_err, sizeof (enc_err),
+		  "no encoding for `%s' with %u operand(s) on sm_%u",
+		  req->mnemonic, req->nops, req->mach);
       *err = enc_err;
       return false;
     }
