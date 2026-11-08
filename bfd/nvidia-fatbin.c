@@ -29,6 +29,7 @@
 #include "bfd.h"
 #include "libbfd.h"
 #include "nvidia-fatbin.h"
+#include "cuda-nvvm.h"
 
 #define FATBIN_MAGIC		0xBA55ED50U
 #define FATBIN_VERSION		1
@@ -287,12 +288,11 @@ fatbin_get_section_contents (bfd *abfd, sec_ptr section, void *location,
 
   if (!NVIDIA_FATBIN_KIND_KNOWN (entry->info.kind))
     {
-      /* Listing is supported for every kind; decoding is not.  NVVM IR
-	 uses a proprietary container, so never hand back stored bytes as
-	 if they were the image.  */
+      /* Listing is supported for every kind; decoding is not, so never
+	 hand back stored bytes as if they were the image.  */
       _bfd_error_handler (_("%pB: fatbin entry kind %u (%s) is not "
 			    "decodable; its payload is not PTX or ELF "
-			    "(NVVM IR uses a proprietary container)"),
+			    "(no decoder for this kind)"),
 			  abfd, entry->info.kind,
 			  fatbin_kind_name (entry->info.kind));
       bfd_set_error (bfd_error_bad_value);
@@ -307,6 +307,15 @@ fatbin_get_section_contents (bfd *abfd, sec_ptr section, void *location,
 
   if (count == 0)
     return true;
+
+  /* NVVM IR is decoded eagerly into entry->decoded.  Returning the
+     stored bytes instead would hand the caller an opaque payload; a
+     NULL image means the decoder already reported why it failed.  */
+  if (entry->info.kind == NVIDIA_FATBIN_KIND_NVVM && entry->decoded == NULL)
+    {
+      bfd_set_error (bfd_error_bad_value);
+      return false;
+    }
 
   if (entry->info.compression == 0)
     return fatbin_read_at (abfd, entry->info.payload_offset + offset,
@@ -588,6 +597,40 @@ fatbin_object_p (bfd *abfd)
 		bfd_set_error (bfd_error_bad_value);
 		return NULL;
 	      }
+	  }
+
+	/* NVVM IR is compressed and then passed through a byte cipher.
+	   Undo both layers here so the section carries plain LLVM
+	   bitcode, which is what readers (and the LTO pipeline) want.
+	   The logical size changes: the bitcode is shorter than the
+	   envelope that carries it.  */
+	if (kind == NVIDIA_FATBIN_KIND_NVVM)
+	  {
+	    bfd_byte *nvbuf;
+	    bfd_byte *bc = NULL;
+	    bfd_size_type bc_size = 0;
+	    bfd_size_type nvsize = csize != 0 ? csize : usize;
+
+	    nvbuf = bfd_alloc (abfd, nvsize);
+	    if (nvbuf == NULL)
+	      return NULL;
+	    if (!fatbin_read_at (abfd, payload, nvbuf, nvsize))
+	      {
+		bfd_set_error (bfd_error_file_truncated);
+		return NULL;
+	      }
+	    if (csize != 0
+		? bfd_cuda_nvvm_decode (abfd, nvbuf, nvsize, usize,
+					&bc, &bc_size)
+		: ((bc = (bfd_byte *) bfd_cuda_nvvm_find_bitcode (nvbuf, nvsize,
+								  &bc_size))
+		   != NULL))
+	      {
+		decoded = bc;
+		logical = bc_size;
+	      }
+	    else
+	      decoded = NULL;
 	  }
 
 	if (kind == NVIDIA_FATBIN_KIND_ELF && bits == 0 && decoded != NULL

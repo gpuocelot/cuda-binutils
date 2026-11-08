@@ -57,6 +57,7 @@
 #define ACTION_DUMP_PTX	(1 << 8)
 #define ACTION_LIST_PTX	(1 << 9)
 #define ACTION_EXTRACT_PTX (1 << 10)
+#define ACTION_DUMP_NVVM	(1 << 11)
 
 enum nv_image_kind
 {
@@ -1338,7 +1339,7 @@ print_banner (const struct nv_image *im)
   if (im->bits != 0)
     printf (_("compile_size = %ubit\n"), im->bits);
   if (im->kind == NV_IMAGE_NVVM)
-    printf (_("kind = %u, payload = %llu bytes (not decodable)\n"),
+    printf (_("kind = %u, LLVM bitcode = %llu bytes\n"),
 	    im->fatbin_kind,
 	    (unsigned long long) (im->declared_size != 0
 				  ? im->declared_size : im->size));
@@ -1635,7 +1636,8 @@ extract_image (const struct nv_image *im)
   const char *ext;
   FILE *f;
 
-  ext = (im->kind == NV_IMAGE_CUBIN ? "cubin" : "ptx");
+  ext = (im->kind == NV_IMAGE_CUBIN ? "cubin"
+	 : im->kind == NV_IMAGE_NVVM ? "bc" : "ptx");
   path = xmalloc (strlen (output_dir) + strlen (im->stem) + 64);
   /* Archive members use "<archive>.<member>.<n>.sm_NN.<ext>", so that
      two members with the same base name do not collide.  */
@@ -1687,7 +1689,7 @@ process_image (const struct nv_image *im)
       && (actions & (ACTION_DUMP_ELF | ACTION_SECTIONS | ACTION_SYMBOLS
 		     | ACTION_RELOCS | ACTION_CONTENTS | ACTION_SASS
 		     | ACTION_EXTRACT | ACTION_DUMP_PTX
-		     | ACTION_EXTRACT_PTX)))
+		     | ACTION_EXTRACT_PTX | ACTION_DUMP_NVVM)))
     {
       non_fatal (_("%s: %s: image contents are not decodable"),
 		 im->origin, im->label);
@@ -1695,9 +1697,13 @@ process_image (const struct nv_image *im)
       return;
     }
 
-  /* NVVM IR is listable only; there is no decoder for its payload.  */
   if (im->kind == NV_IMAGE_NVVM)
-    return;
+    {
+      /* The BFD backend decoded the payload to LLVM bitcode.  */
+      if (actions & ACTION_DUMP_NVVM)
+	extract_image (im);
+      return;
+    }
 
   if (im->kind == NV_IMAGE_PTX)
     {
@@ -2032,6 +2038,7 @@ usage (FILE *stream, int status)
       --dump-ptx            Print PTX images\n\
       --list-ptx            List PTX images\n\
       --extract-ptx         Extract PTX images to files\n\
+      --dump-nvvm           Extract NVVM IR (LTO) images to files\n\
       --sass                Disassemble SASS code\n\
   -a, --arch=sm_NN          Restrict to images for one SM version\n\
   -o, --output=DIR          Directory for extracted files (default: .)\n\
@@ -2062,6 +2069,7 @@ main (int argc, char **argv)
     {"dump-ptx", no_argument, 0, 1002},
     {"list-ptx", no_argument, 0, 1003},
     {"extract-ptx", no_argument, 0, 1004},
+    {"dump-nvvm", no_argument, 0, 1007},
     {"sass", no_argument, 0, 1005},
     {"arch", required_argument, 0, 'a'},
     {"gpu-architecture", required_argument, 0, 'a'},
@@ -2145,6 +2153,9 @@ main (int argc, char **argv)
 	  break;
 	case 1005:
 	  actions |= ACTION_SASS;
+	  break;
+	case 1007:
+	  actions |= ACTION_DUMP_NVVM;
 	  break;
 	case 'a':
 	  arch_filter = optarg;
