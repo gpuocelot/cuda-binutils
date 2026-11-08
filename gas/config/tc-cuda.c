@@ -793,7 +793,7 @@ cuda_post_relax_hook (void)
 {
   struct cuda_pc_entry *e;
 
-  if (cuda_dump_operands)
+  if (cuda_dump_operands || had_errors ())
     return;
   /* Runs after relax_seg/size_seg convert align/space fragments and
      before bfd_close, so fragment sizes are final and still valid.  */
@@ -816,7 +816,8 @@ cuda_post_relax_hook (void)
 	  /* Only the final section-align tail may differ; anything else is
 	     uncounted content.  */
 	  if (actual != rounded)
-	    as_fatal (_("CUDA pc drift in section %s: counter %lu, emitted %lu"),
+	    as_fatal (_("CUDA pc drift in section %s: counter %lu, emitted "
+			"%lu; the output may exist and is invalid"),
 		      segment_name (e->seg), (unsigned long) e->count,
 		      (unsigned long) actual);
 	}
@@ -962,6 +963,27 @@ cuda_directive_cons (int nbytes)
     }
   cons (nbytes);
   *cuda_pc_slot () += (addressT) count * nbytes;
+}
+
+static void
+cuda_directive_float (int kind)
+{
+  char *p = input_line_pointer;
+  int depth = 0;
+  int count = 1;
+
+  while (*p != '\0' && *p != ';')
+    {
+      if (*p == '(' || *p == '[')
+	depth++;
+      else if (*p == ')' || *p == ']')
+	depth--;
+      else if (*p == ',' && depth == 0)
+	count++;
+      p++;
+    }
+  float_cons (kind);
+  *cuda_pc_slot () += (addressT) count * (kind == 'd' ? 8 : 4);
 }
 
 /* .ds/.dcb use gas' default element size of two bytes.  */
@@ -1571,9 +1593,16 @@ const pseudo_typeS md_pseudo_table[] =
   { "fill", cuda_directive_fill, 0 },
   { "byte", cuda_directive_cons, 1 },
   { "short", cuda_directive_cons, 2 },
+  { "hword", cuda_directive_cons, 2 },
+  { "2byte", cuda_directive_cons, 2 },
   { "word", cuda_directive_cons, 4 },
+  { "4byte", cuda_directive_cons, 4 },
   { "long", cuda_directive_cons, 4 },
+  { "8byte", cuda_directive_cons, 8 },
   { "quad", cuda_directive_cons, 8 },
+  { "float", cuda_directive_float, 'f' },
+  { "single", cuda_directive_float, 'f' },
+  { "double", cuda_directive_float, 'd' },
   { "ds", cuda_directive_ds, 0 },
   { "dcb", cuda_directive_dcb, 0 },
   { "ascii", cuda_directive_string, 0 },
