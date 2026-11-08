@@ -1292,6 +1292,7 @@ case $cpu-$vendor in
 			| clipper \
 			| craynv \
 			| csky \
+			| cuda \
 			| cydra \
 			| d10v \
 			| d30v \

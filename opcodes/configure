@@ -14408,6 +14408,7 @@ if test x${all_targets} = xfalse ; then
 	bfd_z80_arch)		ta="$ta z80-dis.lo" ;;
 	bfd_z8k_arch)		ta="$ta z8k-dis.lo" ;;
 	bfd_bpf_arch)		ta="$ta bpf-dis.lo bpf-opc.lo" ;;
+	bfd_cuda_arch)		ta="$ta cuda-dis.lo cuda-sass-gv10x.lo cuda-sass-tu10x.lo cuda-sass-ga10x.lo cuda-sass-gm10x.lo cuda-sass-blackwell-sm100a.lo cuda-sass-blackwell-sm103a.lo cuda-sass-blackwell-sm120.lo cuda-sass-blackwell-sm121a.lo" ;;
 	bfd_loongarch_arch)	ta="$ta loongarch-dis.lo loongarch-opc.lo loongarch-coder.lo" ;;
 
 	"")			;;

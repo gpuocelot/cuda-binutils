@@ -152,6 +152,7 @@ TARGET_CPU_CFILES = \
 	config/tc-cr16.c \
 	config/tc-cris.c \
 	config/tc-crx.c \
+	config/tc-cuda.c \
 	config/tc-csky.c \
 	config/tc-d10v.c \
 	config/tc-d30v.c \
@@ -227,6 +228,7 @@ TARGET_CPU_HFILES = \
 	config/tc-cr16.h \
 	config/tc-cris.h \
 	config/tc-crx.h \
+	config/tc-cuda.h \
 	config/tc-csky.h \
 	config/tc-d10v.h \
 	config/tc-d30v.h \
