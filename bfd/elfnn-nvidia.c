@@ -268,6 +268,52 @@ elfNN_cuda_reloc_name_lookup (bfd *abfd ATTRIBUTE_UNUSED,
   return NULL;
 }
 
+/* Newer CUDA toolkits emit a symbol table whose local symbols follow
+   the globals: ELF requires the opposite order and sh_info to name the
+   first global, so elflink rejects such a file unless the table is
+   flagged.  The layout is a property of the toolkit, not of the OS/ABI
+   byte: ABI 7 cubins from CUDA 12.9 have it too (sm_90a), while older
+   ABI 7 cubins do not.  Detect the layout itself.  */
+
+static bool
+cuda_symtab_out_of_order (bfd *abfd)
+{
+  struct elf_backend_data *bed = get_elf_backend_data (abfd);
+  Elf_Internal_Shdr *hdr = &elf_symtab_hdr (abfd);
+  bfd_size_type sym_size = bed->s->sizeof_sym;
+  bfd_size_type total, first, left;
+  unsigned int info_off = bed->s->elfclass == ELFCLASS64 ? 4 : 12;
+  bfd_byte buf[256 * 24];
+  bfd_size_type chunk;
+  file_ptr pos;
+
+  if (sym_size == 0 || sym_size > 24 || hdr->sh_size == 0)
+    return false;
+  total = hdr->sh_size / sym_size;
+  first = hdr->sh_info;
+  if (first == 0 || first >= total)
+    return false;
+
+  pos = hdr->sh_offset + (file_ptr) (first * sym_size);
+  left = total - first;
+  if (bfd_seek (abfd, pos, SEEK_SET) != 0)
+    return false;
+  while (left != 0)
+    {
+      bfd_size_type n = left < 256 ? left : 256;
+      bfd_size_type i;
+
+      chunk = n * sym_size;
+      if (bfd_read (buf, chunk, abfd) != chunk)
+	return false;
+      for (i = 0; i < n; i++)
+	if (ELF_ST_BIND (buf[i * sym_size + info_off]) == STB_LOCAL)
+	  return true;
+      left -= n;
+    }
+  return false;
+}
+
 /* Set the BFD machine from the SASS SM version in e_flags.  Older
    objects may only record the virtual (PTX) architecture; fall back to
    it so that objdump -f still prints something meaningful.  */
@@ -278,19 +324,21 @@ elfNN_cuda_object_p (bfd *abfd)
   unsigned int abi = elf_elfheader (abfd)->e_ident[EI_OSABI];
   unsigned int flags = elf_elfheader (abfd)->e_flags;
   unsigned long mach;
+  bool abi8 = abi == ELFOSABI_CUDA_ABI8;
 
   /* Two OS/ABI values occur in the wild: 0x33 (CUDA ABI 7 and earlier)
      and 0x41 (ABI 8, CUDA 12.9+).  Reject other OS/ABI values so that a
      random EM_CUDA file is not claimed by this target.  */
-  if (abi != ELFOSABI_CUDA && abi != ELFOSABI_CUDA_ABI8)
+  if (abi != ELFOSABI_CUDA && !abi8)
     return false;
 
-  if (abi == ELFOSABI_CUDA_ABI8)
-    {
-      /* ABI 8 places local symbols after globals.  */
-      elf_tdata (abfd)->bad_symtab = 1;
-      mach = (flags & EF_CUDA_SASS_MACH_V2) >> EF_CUDA_SASS_MACH_V2_SHIFT;
-    }
+  /* A non-canonical symbol table (locals after globals) is a layout
+     property, independent of the ABI version.  */
+  if (abi8 || cuda_symtab_out_of_order (abfd))
+    elf_tdata (abfd)->bad_symtab = 1;
+
+  if (abi8)
+    mach = (flags & EF_CUDA_SASS_MACH_V2) >> EF_CUDA_SASS_MACH_V2_SHIFT;
   else
     mach = flags & EF_CUDA_SASS_MACH;
 
@@ -328,6 +376,20 @@ elfNN_cuda_allow_non_load_phdr (bfd *abfd ATTRIBUTE_UNUSED,
 
 static unsigned long long cuda_link_rd64 (const bfd_byte *);
 static void cuda_link_wr64 (bfd_byte *, unsigned long long);
+
+/* A CUDA symbol table whose locals follow the globals is flagged with
+   elf_bad_symtab.  elflink then numbers every symbol from zero and
+   recognises a local symbol by its local_sections entry, so the
+   r_symndx/sh_info split used for canonical tables is wrong there.  */
+
+static bool
+cuda_sym_is_local (bfd *abfd, unsigned long r_symndx,
+		   Elf_Internal_Shdr *symtab_hdr, asection **local_sections)
+{
+  if (elf_bad_symtab (abfd))
+    return local_sections != NULL && local_sections[r_symndx] != NULL;
+  return r_symndx < symtab_hdr->sh_info;
+}
 
 static int
 elfNN_cuda_relocate_section (struct bfd_link_info *info,
@@ -434,7 +496,8 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 	    }
 	  if (r_type != R_CUDA_64)
 	    continue;
-	  if (r_symndx < symtab_hdr->sh_info)
+	  if (cuda_sym_is_local (input_bfd, r_symndx, symtab_hdr,
+				 local_sections))
 	    {
 	      Elf_Internal_Sym *sym = local_syms + r_symndx;
 
@@ -498,7 +561,8 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 	      || r_type == R_CUDA_UNUSED_CLEAR32
 	      || r_type == R_CUDA_UNUSED_CLEAR64)
 	    continue;
-	  if (r_symndx < symtab_hdr->sh_info)
+	  if (cuda_sym_is_local (input_bfd, r_symndx, symtab_hdr,
+				 local_sections))
 	    {
 	      Elf_Internal_Sym *sym = local_syms + r_symndx;
 
@@ -516,7 +580,9 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 	  else if (sym_hashes != NULL)
 	    {
 	      struct elf_link_hash_entry *h
-		= sym_hashes[r_symndx - symtab_hdr->sh_info];
+		= sym_hashes[r_symndx
+					   - (elf_bad_symtab (input_bfd)
+					      ? 0 : symtab_hdr->sh_info)];
 
 	      if (h != NULL && h->root.type == bfd_link_hash_undefined)
 		{
@@ -587,7 +653,8 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 	  continue;
 	}
 
-      if (r_symndx < symtab_hdr->sh_info)
+      if (cuda_sym_is_local (input_bfd, r_symndx, symtab_hdr,
+			     local_sections))
 	{
 	  sym = local_syms + r_symndx;
 	  sec = local_sections[r_symndx];
@@ -606,8 +673,16 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 	}
       else
 	{
+	  /* RELOC_FOR_GLOBAL_SYMBOL indexes sym_hashes with
+	     r_symndx - sh_info.  Under a non-canonical symbol table the
+	     hash table is indexed from zero; give the macro a header
+	     whose sh_info says so.  */
+	  Elf_Internal_Shdr symtab_view = *symtab_hdr;
+
+	  if (elf_bad_symtab (input_bfd))
+	    symtab_view.sh_info = 0;
 	  RELOC_FOR_GLOBAL_SYMBOL (info, input_bfd, input_section, rel,
-				   r_symndx, symtab_hdr, sym_hashes,
+				   r_symndx, (&symtab_view), sym_hashes,
 				   h, sec, relocation,
 				   unresolved_reloc, warned, ignored);
 	  /* Device sections are zero based; the macro adds the output
@@ -2970,8 +3045,8 @@ cuda_section_func_name (const char *name)
 
 #ifndef BFD_CUDA_PRUNE_DEFINED
 #define BFD_CUDA_PRUNE_DEFINED 1
-__attribute__ ((weak)) bool
-bfd_cuda_prune_unreachable (struct bfd_link_info *info)
+bool
+bfd_cudaNN_prune_unreachable (struct bfd_link_info *info)
 {
   struct cuda_func
   {
@@ -2983,12 +3058,31 @@ bfd_cuda_prune_unreachable (struct bfd_link_info *info)
   unsigned int nfuncs = 0, alloc = 0, i;
   bfd *sub;
   bool changed;
+  struct cuda_symtab
+  {
+    bfd *abfd;
+    asymbol **syms;
+    long nsyms;
+  } *tabs = NULL;
+  unsigned int ntabs = 0, ninputs = 0;
 
+  /* Canonicalize each input's symbol table once.  BFD caches the
+     relocation table per section and keeps sym_ptr_ptr values pointing
+     into the symbol vector, so the vectors must stay alive for the
+     whole link.  One vector per input is bounded; one per function is
+     not, which is what this used to allocate.  */
+  for (sub = info->input_bfds; sub != NULL; sub = sub->link.next)
+    ninputs++;
+  if (ninputs != 0)
+    {
+      tabs = bfd_malloc (ninputs * sizeof (*tabs));
+      if (tabs == NULL)
+	return false;
+    }
   for (sub = info->input_bfds; sub != NULL; sub = sub->link.next)
     {
-      asection *sec;
+      long nsyms;
       asymbol **syms = NULL;
-      long nsyms = 0;
 
       if (bfd_get_flavour (sub) != bfd_target_elf_flavour)
 	continue;
@@ -2999,7 +3093,22 @@ bfd_cuda_prune_unreachable (struct bfd_link_info *info)
 	  if (syms == NULL)
 	    return false;
 	  nsyms = bfd_canonicalize_symtab (sub, syms);
+	  if (nsyms < 0)
+	    return false;
 	}
+      tabs[ntabs].abfd = sub;
+      tabs[ntabs].syms = syms;
+      tabs[ntabs].nsyms = nsyms;
+      ntabs++;
+    }
+
+  for (i = 0; i < ntabs; i++)
+    {
+      asection *sec;
+      asymbol **syms = tabs[i].syms;
+      long nsyms = tabs[i].nsyms;
+
+      sub = tabs[i].abfd;
       for (sec = sub->sections; sec != NULL; sec = sec->next)
 	{
 	  const char *name = bfd_section_name (sec);
@@ -3041,7 +3150,6 @@ bfd_cuda_prune_unreachable (struct bfd_link_info *info)
 	    }
 	  nfuncs++;
 	}
-      /* syms are referenced by the cached reloc table */
     }
 
   /* Follow the relocation graph from live text sections.  */
@@ -3050,34 +3158,26 @@ bfd_cuda_prune_unreachable (struct bfd_link_info *info)
       changed = false;
       for (i = 0; i < nfuncs; i++)
 	{
-	  asymbol **syms;
+	  asymbol **syms = NULL;
 	  arelent **rels;
-	  long nsyms, n, j;
+	  long n, j;
+	  unsigned int t;
 
 	  if (!funcs[i].live)
 	    continue;
 	  sub = funcs[i].text->owner;
-	  nsyms = bfd_canonicalize_symtab (sub, NULL);
-	  syms = NULL;
-	  if (nsyms > 0)
-	    {
-	      syms = bfd_malloc ((bfd_size_type) (nsyms + 1) * sizeof (*syms));
-	      if (syms == NULL)
-		return false;
-	      nsyms = bfd_canonicalize_symtab (sub, syms);
-	    }
+	  for (t = 0; t < ntabs; t++)
+	    if (tabs[t].abfd == sub)
+	      {
+		syms = tabs[t].syms;
+		break;
+	      }
 	  n = funcs[i].text->reloc_count;
 	  if (n <= 0)
-	    {
-	      /* syms are referenced by the cached reloc table */
-	      continue;
-	    }
+	    continue;
 	  rels = bfd_malloc ((bfd_size_type) (n + 1) * sizeof (*rels));
 	  if (rels == NULL)
-	    {
-	      /* syms are referenced by the cached reloc table */
-	      return false;
-	    }
+	    return false;
 	  n = bfd_canonicalize_reloc (sub, funcs[i].text, rels, syms);
 	  for (j = 0; j < n; j++)
 	    {
@@ -3106,7 +3206,6 @@ bfd_cuda_prune_unreachable (struct bfd_link_info *info)
 		  }
 	    }
 	  free (rels);
-	  /* syms are referenced by the cached reloc table */
 	}
     }
   while (changed);
@@ -3417,8 +3516,11 @@ elfNN_cuda_final_write_processing (bfd *abfd)
 #define elf_backend_default_use_rela_p	0
 
 /* Dead-code elimination: nvlink keeps only functions reachable from a
-   kernel entry or another reachable function.  The ld emulation turns
-   gc_sections on for final cubin links; --no-cuda-dce disables it.  */
+   kernel entry or another reachable function.  The ld emulation calls
+   bfd_cudaNN_prune_unreachable for final cubin links; generic
+   --gc-sections is not implemented for this target (the pass is
+   CUDA-aware: it follows device relocations and function-name
+   references that the generic mark phase does not know about).  */
 #define elf_backend_can_gc_sections	0
 
 #define bfd_elfNN_bfd_reloc_type_lookup elfNN_cuda_reloc_type_lookup

@@ -11,9 +11,11 @@ fragment <<EOF
 extern void bfd_cuda_set_apply_relocs (bool);
 extern bool bfd_cuda_get_apply_relocs (void);
 
-/* nvlink removes functions that no kernel can reach.  Do the same for
-   a final cubin; --no-cuda-dce keeps every input function.  */
-static bool cuda_dce = false;
+/* nvlink removes functions that no kernel can reach, so a final cubin
+   does the same by default; --no-cuda-dce keeps every input function.
+   Relocatable links (ld -r) never prune: every function may be
+   referenced by another object.  */
+static bool cuda_dce = true;
 
 /* elf.em defines this inside the block that is skipped when AFTER_OPEN is
    overridden.  Plugins are irrelevant for a cubin, but the entry must
@@ -62,7 +64,7 @@ gld${EMULATION_NAME}_after_open (void)
    no kernel can reach.  This is nvlink's default; --no-cuda-dce keeps
    every input function.  */
 
-extern bool bfd_cuda_prune_unreachable (struct bfd_link_info *);
+extern bool bfd_cuda64_prune_unreachable (struct bfd_link_info *);
 extern bool bfd_cuda_prepare_debug_frame (struct bfd_link_info *);
 
 static void
@@ -71,7 +73,7 @@ gld${EMULATION_NAME}_after_check_relocs (void)
   if (bfd_link_relocatable (&link_info))
     return;
   if (cuda_dce)
-    bfd_cuda_prune_unreachable (&link_info);
+    bfd_cuda64_prune_unreachable (&link_info);
   /* nvlink keeps .debug_frame and bakes one relocation per retained
      function.  Do this for every final link, with or without DCE.  */
   bfd_cuda_prepare_debug_frame (&link_info);
