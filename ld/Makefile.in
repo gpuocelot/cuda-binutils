@@ -277,7 +277,7 @@ AM_V_YACC = $(am__v_YACC_@AM_V@)
 am__v_YACC_ = $(am__v_YACC_@AM_DEFAULT_V@)
 am__v_YACC_0 = @echo "  YACC    " $@;
 am__v_YACC_1 = 
-SOURCES = $(libdep_la_SOURCES) $(libldtestplug_la_SOURCES) \
+SOURCES = $(libcudaplugin_la_SOURCES) $(libdep_la_SOURCES) $(libldtestplug_la_SOURCES) \
 	$(libldtestplug2_la_SOURCES) $(libldtestplug3_la_SOURCES) \
 	$(libldtestplug4_la_SOURCES) $(ld_new_SOURCES) \
 	$(EXTRA_ld_new_SOURCES)
@@ -1059,7 +1059,16 @@ libldtestplug4_la_SOURCES = testplug4.c
 libldtestplug4_la_CFLAGS = -g -O2
 libldtestplug4_la_LDFLAGS = -no-undefined -rpath /nowhere
 bfdplugindir = $(libdir)/bfd-plugins
+cudaplugindir = $(libdir)/ld-plugins
 bfdplugin_LTLIBRARIES = libdep.la
+cudaplugin_LTLIBRARIES = libcudaplugin.la
+libcudaplugin_la_SOURCES = cuda-plugin.c
+libcudaplugin_la_LDFLAGS = -no-undefined -rpath /nowhere -module -avoid-version
+libcudaplugin_la_LINK = $(LIBTOOL) $(AM_V_lt) --tag=CC $(AM_LIBTOOLFLAGS) \
+	--tag=disable-static \
+	$(LIBTOOLFLAGS) --mode=link $(CCLD) $(AM_CFLAGS) $(CFLAGS) \
+	$(libcudaplugin_la_LDFLAGS) $(LDFLAGS) -o $@
+
 libdep_la_SOURCES = libdep_plugin.c
 libdep_la_LDFLAGS = -no-undefined -rpath /nowhere -module -avoid-version
 libdep_la_LINK = $(LIBTOOL) $(AM_V_lt) --tag=CC $(AM_LIBTOOLFLAGS) \
@@ -1156,6 +1165,30 @@ install-bfdpluginLTLIBRARIES: $(bfdplugin_LTLIBRARIES)
 	  echo " $(LIBTOOL) $(AM_LIBTOOLFLAGS) $(LIBTOOLFLAGS) --mode=install $(INSTALL) $(INSTALL_STRIP_FLAG) $$list2 '$(DESTDIR)$(bfdplugindir)'"; \
 	  $(LIBTOOL) $(AM_LIBTOOLFLAGS) $(LIBTOOLFLAGS) --mode=install $(INSTALL) $(INSTALL_STRIP_FLAG) $$list2 "$(DESTDIR)$(bfdplugindir)"; \
 	}
+
+install-cudapluginLTLIBRARIES: $(cudaplugin_LTLIBRARIES)
+	@$(NORMAL_INSTALL)
+	@list='$(cudaplugin_LTLIBRARIES)'; test -n "$(cudaplugindir)" || list=; \
+	list2=; for p in $$list; do \
+	  if test -f $$p; then \
+	    list2="$$list2 $$p"; \
+	  else :; fi; \
+	done; \
+	test -z "$$list2" || { \
+	  echo " $(MKDIR_P) '$(DESTDIR)$(cudaplugindir)'"; \
+	  $(MKDIR_P) "$(DESTDIR)$(cudaplugindir)" || exit 1; \
+	  echo " $(LIBTOOL) $(AM_LIBTOOLFLAGS) $(LIBTOOLFLAGS) --mode=install $(INSTALL) $(INSTALL_STRIP_FLAG) $$list2 '$(DESTDIR)$(cudaplugindir)'"; \
+	  $(LIBTOOL) $(AM_LIBTOOLFLAGS) $(LIBTOOLFLAGS) --mode=install $(INSTALL) $(INSTALL_STRIP_FLAG) $$list2 "$(DESTDIR)$(cudaplugindir)"; \
+	}
+
+uninstall-cudapluginLTLIBRARIES:
+	@$(NORMAL_UNINSTALL)
+	@list='$(cudaplugin_LTLIBRARIES)'; test -n "$(cudaplugindir)" || list=; \
+	for p in $$list; do \
+	  $(am__strip_dir) \
+	  echo " $(LIBTOOL) $(AM_LIBTOOLFLAGS) $(LIBTOOLFLAGS) --mode=uninstall rm -f '$(DESTDIR)$(cudaplugindir)/$$f'"; \
+	  $(LIBTOOL) $(AM_LIBTOOLFLAGS) $(LIBTOOLFLAGS) --mode=uninstall rm -f "$(DESTDIR)$(cudaplugindir)/$$f"; \
+	done
 
 uninstall-bfdpluginLTLIBRARIES:
 	@$(NORMAL_UNINSTALL)
@@ -2092,7 +2125,7 @@ info: info-recursive
 
 info-am: $(INFO_DEPS)
 
-install-data-am: install-bfdpluginLTLIBRARIES install-data-local \
+install-data-am: install-bfdpluginLTLIBRARIES install-cudapluginLTLIBRARIES install-data-local \
 	install-info-am install-man
 
 install-dvi: install-dvi-recursive
@@ -2233,7 +2266,7 @@ ps: ps-recursive
 
 ps-am: $(PSS)
 
-uninstall-am: uninstall-bfdpluginLTLIBRARIES uninstall-binPROGRAMS \
+uninstall-am: uninstall-bfdpluginLTLIBRARIES uninstall-cudapluginLTLIBRARIES uninstall-binPROGRAMS \
 	uninstall-dvi-am uninstall-html-am uninstall-info-am \
 	uninstall-man uninstall-pdf-am uninstall-ps-am
 
@@ -2250,7 +2283,7 @@ uninstall-man: uninstall-man1
 	distclean-DEJAGNU distclean-compile distclean-generic \
 	distclean-hdr distclean-libtool distclean-local distclean-tags \
 	dvi dvi-am html html-am html-local info info-am install \
-	install-am install-bfdpluginLTLIBRARIES install-binPROGRAMS \
+	install-am install-bfdpluginLTLIBRARIES install-cudapluginLTLIBRARIES install-binPROGRAMS \
 	install-data install-data-am install-data-local install-dvi \
 	install-dvi-am install-exec install-exec-am install-exec-local \
 	install-html install-html-am install-info install-info-am \

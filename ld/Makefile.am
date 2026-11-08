@@ -717,6 +717,18 @@ libldtestplug4_la_SOURCES = testplug4.c
 libldtestplug4_la_CFLAGS= -g -O2
 libldtestplug4_la_LDFLAGS = -no-undefined -rpath /nowhere
 
+# The CUDA device LTO plugin: a loadable module for the linker.  It is
+# installed next to the BFD plugins so that `ld --plugin=...cuda.so'
+# finds it.
+cudaplugindir = $(libdir)/ld-plugins
+cudaplugin_LTLIBRARIES = libcudaplugin.la
+libcudaplugin_la_SOURCES = cuda-plugin.c
+libcudaplugin_la_LDFLAGS = -no-undefined -rpath /nowhere -module -avoid-version
+libcudaplugin_la_LINK = $(LIBTOOL) $(AM_V_lt) --tag=CC $(AM_LIBTOOLFLAGS) \
+	--tag=disable-static \
+	$(LIBTOOLFLAGS) --mode=link $(CCLD) $(AM_CFLAGS) $(CFLAGS) \
+	$(libcudaplugin_la_LDFLAGS) $(LDFLAGS) -o $@
+
 bfdplugindir = $(libdir)/bfd-plugins
 bfdplugin_LTLIBRARIES = libdep.la
 libdep_la_SOURCES = libdep_plugin.c
@@ -795,7 +807,7 @@ install-exec-local: ld-new$(EXEEXT) install-binPROGRAMS
 	  fi; \
 	fi
 
-install-data-local: install-bfdpluginLTLIBRARIES
+install-data-local: install-bfdpluginLTLIBRARIES install-cudapluginLTLIBRARIES
 	$(mkinstalldirs) $(DESTDIR)$(scriptdir)/ldscripts
 	for f in ldscripts/* ; do \
 	  case $$f in \
