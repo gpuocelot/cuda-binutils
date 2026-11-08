@@ -23,9 +23,18 @@
 
 #include "bfd.h"
 
-/* Values of the kind field of a fatbin entry.  */
+/* Values of the kind field of a fatbin entry.  CUDA 13.x adds kind 8 for
+   NVVM IR (LTO).  Its payload uses a proprietary container that is
+   neither LZ4, zstd nor deflate, so the entry is listable but its
+   contents are not decodable here; see fatbin_get_section_contents.  */
 #define NVIDIA_FATBIN_KIND_PTX	1
 #define NVIDIA_FATBIN_KIND_ELF	2
+#define NVIDIA_FATBIN_KIND_NVVM	8
+
+/* True for the kinds whose payload format is understood well enough to
+   name the section and, for PTX and ELF, to decode the contents.  */
+#define NVIDIA_FATBIN_KIND_KNOWN(K) \
+  ((K) == NVIDIA_FATBIN_KIND_PTX || (K) == NVIDIA_FATBIN_KIND_ELF)
 
 /* Compression bits in the entry flags.  */
 #define NVIDIA_FATBIN_DEFLATE	0x1000

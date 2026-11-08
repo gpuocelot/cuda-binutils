@@ -166,3 +166,28 @@ if {$status != 0} then {
 } else {
   fail "cuobjdump -f fails closed on zstd"
 }
+
+# Malformed input must be an error, not a silent success.  cuobjdump used
+# to print "file format not recognized" and still exit 0.
+set garbage "tmpdir/not-a-fatbin.bin"
+set f [open $garbage w]
+puts -nonewline $f "this is not a fatbin container"
+close $f
+set text [cuo_text "${CUOBJDUMP} -l $garbage"]
+set status [lindex [remote_exec host "${CUOBJDUMP} -l $garbage"] 0]
+if {$status != 0 && [string match "*not recognized*" $text]} then {
+  pass "cuobjdump fails on unrecognised input"
+} else {
+  fail "cuobjdump fails on unrecognised input"
+}
+
+# A zero-byte file is also an error.
+set empty "tmpdir/empty.bin"
+set f [open $empty w]
+close $f
+set status [lindex [remote_exec host "${CUOBJDUMP} -l $empty"] 0]
+if {$status != 0} then {
+  pass "cuobjdump fails on an empty file"
+} else {
+  fail "cuobjdump fails on an empty file"
+}

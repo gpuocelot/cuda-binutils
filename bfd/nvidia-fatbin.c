@@ -257,6 +257,20 @@ fatbin_entry_for_section (bfd *abfd, sec_ptr sec)
   return NULL;
 }
 
+/* Human-readable name of an entry kind, for diagnostics.  */
+
+static const char *
+fatbin_kind_name (unsigned int kind)
+{
+  switch (kind)
+    {
+    case NVIDIA_FATBIN_KIND_PTX:  return "PTX";
+    case NVIDIA_FATBIN_KIND_ELF:  return "ELF";
+    case NVIDIA_FATBIN_KIND_NVVM: return "NVVM IR";
+    default:			  return "unknown";
+    }
+}
+
 static bool
 fatbin_get_section_contents (bfd *abfd, sec_ptr section, void *location,
 			     file_ptr offset, bfd_size_type count)
@@ -267,6 +281,20 @@ fatbin_get_section_contents (bfd *abfd, sec_ptr section, void *location,
   entry = fatbin_entry_for_section (abfd, section);
   if (entry == NULL)
     {
+      bfd_set_error (bfd_error_bad_value);
+      return false;
+    }
+
+  if (!NVIDIA_FATBIN_KIND_KNOWN (entry->info.kind))
+    {
+      /* Listing is supported for every kind; decoding is not.  NVVM IR
+	 uses a proprietary container, so never hand back stored bytes as
+	 if they were the image.  */
+      _bfd_error_handler (_("%pB: fatbin entry kind %u (%s) is not "
+			    "decodable; its payload is not PTX or ELF "
+			    "(NVVM IR uses a proprietary container)"),
+			  abfd, entry->info.kind,
+			  fatbin_kind_name (entry->info.kind));
       bfd_set_error (bfd_error_bad_value);
       return false;
     }
@@ -372,9 +400,10 @@ fatbin_count_entries (bfd *abfd, bfd_size_type header_size,
 
       if (kind == 0)
 	break;
-      if (kind != NVIDIA_FATBIN_KIND_PTX
-	  && kind != NVIDIA_FATBIN_KIND_ELF)
-	break;
+      /* Every nonzero kind is a real entry.  Unknown kinds (NVVM IR
+	 today) must still be counted and listed: dropping them here
+	 would silently truncate the container and hide every following
+	 image.  Their payloads are reported as undecodable when read.  */
       if (hsize < FATBIN_MIN_ENTRY_HEADER)
 	return (unsigned int) -1;
       if (pos + hsize > total)
@@ -503,7 +532,17 @@ fatbin_object_p (bfd *abfd)
 	  logical = psize;
 
 	compression = (unsigned int) (flags & NVIDIA_FATBIN_COMP_MASK);
-	if (compression != 0 && usize != 0)
+	if (!NVIDIA_FATBIN_KIND_KNOWN (kind))
+	  {
+	    /* The payload format of an unknown kind is not understood, so
+	       its flags must not be interpreted as a known codec: the NVVM
+	       entries carry 0x18011, whose 0x8000 bit would otherwise be
+	       reported as zstd.  The entry stays listable and reading its
+	       contents fails closed with the kind in the message.  */
+	    compression = 0;
+	    logical = psize;
+	  }
+	else if (compression != 0 && usize != 0)
 	  {
 	    if (usize > FATBIN_MAX_IMAGE_SIZE || csize > psize)
 	      {
@@ -562,8 +601,11 @@ fatbin_object_p (bfd *abfd)
 			      sm, bits);
 	else if (kind == NVIDIA_FATBIN_KIND_PTX)
 	  namelen = snprintf (name, sizeof (name), ".ptx.sm_%u", sm);
+	else if (kind == NVIDIA_FATBIN_KIND_NVVM)
+	  namelen = snprintf (name, sizeof (name), ".nvvm.sm_%u", sm);
 	else
-	  namelen = snprintf (name, sizeof (name), ".image.%u", i);
+	  namelen = snprintf (name, sizeof (name), ".kind%u.image.%u",
+			      kind, i);
 
 	if (namelen >= sizeof (name))
 	  return NULL;
@@ -591,11 +633,13 @@ fatbin_object_p (bfd *abfd)
 	    sec->contents = decoded;
 	    sec->flags |= SEC_IN_MEMORY;
 	  }
-	else if (compression != 0)
-	  /* Keep the section visible but make the generic size check
-	     accept the logical size; reading the contents then reports
-	     the unsupported codec.  */
-	  sec->flags |= SEC_IN_MEMORY;
+	/* Do not set SEC_IN_MEMORY when the payload could not be decoded.
+	   bfd_get_section_contents() short-circuits on SEC_IN_MEMORY with
+	   NULL contents (bfd/section.c), so the reader would see a generic
+	   invalid-operation error instead of the codec- or kind-specific
+	   message that fatbin_get_section_contents() produces.  The
+	   section keeps its logical size, so the limit check passes and
+	   the target's reader is reached.  */
 
 	tdata->entries[i].info.kind = kind;
 	tdata->entries[i].info.sm = sm;

@@ -61,7 +61,10 @@
 enum nv_image_kind
 {
   NV_IMAGE_CUBIN,
-  NV_IMAGE_PTX
+  NV_IMAGE_PTX,
+  /* NVVM IR (LTO).  Listable, but its payload uses a proprietary
+     container, so it is never decoded here.  */
+  NV_IMAGE_NVVM
 };
 
 struct nv_image
@@ -74,6 +77,8 @@ struct nv_image
   unsigned int elf_class;
   unsigned int code_version;
   unsigned long long flags;
+  unsigned int fatbin_kind;	/* Raw kind word of the fatbin entry.  */
+  bfd_size_type declared_size;	/* Payload size reported by the entry.  */
   bfd_byte *data;		/* Payload, owned.  */
   bfd_size_type size;
   unsigned int kind_index;	/* 1-based index among images of this kind.  */
@@ -151,6 +156,8 @@ add_image (enum nv_image_kind kind, const char *origin, const char *label,
   im->elf_class = elf_class;
   im->code_version = code_version;
   im->flags = flags;
+  im->fatbin_kind = 0;		/* Set by the fatbin reader when relevant.  */
+  im->declared_size = 0;
   im->data = copy;
   im->size = size;
   im->root = xstrdup (root);
@@ -348,19 +355,6 @@ valid_fatbin (const bfd_byte *data, bfd_size_type size, bfd_size_type *total)
   return true;
 }
 
-/* Human readable name of a fatbin compression flag.  */
-
-static const char *
-codec_name (unsigned int compression)
-{
-  if (compression & NVIDIA_FATBIN_DEFLATE)
-    return "deflate";
-  if (compression & NVIDIA_FATBIN_LZ4)
-    return "lz4";
-  if (compression & NVIDIA_FATBIN_ZSTD)
-    return "zstd";
-  return "unknown";
-}
 
 /* Collect the images of one fatbin container.  */
 
@@ -376,6 +370,7 @@ process_fatbin_blob (const bfd_byte *data, bfd_size_type size,
   if (!valid_fatbin (data, size, NULL))
     {
       non_fatal (_("%s: invalid fatbin container in %s"), origin, label);
+      had_error = true;
       return;
     }
 
@@ -384,6 +379,7 @@ process_fatbin_blob (const bfd_byte *data, bfd_size_type size,
     {
       non_fatal (_("%s: cannot read fatbin container in %s"),
 		 origin, label);
+      had_error = true;
       return;
     }
 
@@ -400,8 +396,12 @@ process_fatbin_blob (const bfd_byte *data, bfd_size_type size,
       if (!bfd_nvidia_fatbin_entry_info (sec, &info))
 	continue;
 
-      kind = (info.kind == NVIDIA_FATBIN_KIND_PTX
-	      ? NV_IMAGE_PTX : NV_IMAGE_CUBIN);
+      if (info.kind == NVIDIA_FATBIN_KIND_PTX)
+	kind = NV_IMAGE_PTX;
+      else if (info.kind == NVIDIA_FATBIN_KIND_ELF)
+	kind = NV_IMAGE_CUBIN;
+      else
+	kind = NV_IMAGE_NVVM;
       sm = info.sm;
       bits = info.elf_bits;
       flags = info.flags;
@@ -411,13 +411,25 @@ process_fatbin_blob (const bfd_byte *data, bfd_size_type size,
       if (len > 0 && !bfd_get_section_contents (fb, sec, buf, 0, len))
 	{
 	  /* The entry is real and stays listable, but its contents cannot
-	     be decoded (for example a zstd compressed payload).  The BFD
-	     backend has already printed the precise reason.  */
+	     be decoded: either an unknown entry kind (NVVM IR, whose
+	     payload is a proprietary container) or a codec we do not
+	     implement.  The BFD backend has already printed the precise
+	     reason (kind or codec) from fatbin_get_section_contents;
+	     record that this image is listable but unusable so that
+	     actions needing bytes fail closed.  Listing itself succeeds;
+	     process_image() sets had_error only when an action actually
+	     needs the undecodable bytes.  */
 	  free (buf);
-	  non_fatal (_("%s: %s: unsupported fatbin compression %s"),
-		     origin, sec->name, codec_name (info.compression));
-	  add_image (kind, origin, sec->name, sm, bits, 0, 0, flags,
-		     NULL, 0, root, stem, true);
+	  {
+	    unsigned int before = num_images;
+	    add_image (kind, origin, sec->name, sm, bits, 0, 0, flags,
+		       NULL, 0, root, stem, true);
+	    if (num_images > before)
+	      {
+		images[num_images - 1].fatbin_kind = info.kind;
+		images[num_images - 1].declared_size = info.size;
+	      }
+	  }
 	  continue;
 	}
 
@@ -457,8 +469,13 @@ process_fatbin_blob (const bfd_byte *data, bfd_size_type size,
 	  continue;
 	}
 
-      add_image (kind, origin, sec->name, sm, bits, elf_class, version,
-		 flags, buf, len, root, stem, false);
+      {
+	unsigned int before = num_images;
+	add_image (kind, origin, sec->name, sm, bits, elf_class, version,
+		   flags, buf, len, root, stem, false);
+	if (num_images > before)
+	  images[num_images - 1].fatbin_kind = info.kind;
+      }
       free (buf);
     }
 
@@ -1295,7 +1312,9 @@ process_host_elf (bfd *abfd, const char *origin, const char *root,
 static void
 print_banner (const struct nv_image *im)
 {
-  printf (_("Fatbin %s code:\n"), im->kind == NV_IMAGE_CUBIN ? "elf" : "ptx");
+  printf (_("Fatbin %s code:\n"),
+	  im->kind == NV_IMAGE_CUBIN ? "elf"
+	  : im->kind == NV_IMAGE_PTX ? "ptx" : "nvvm");
   printf ("================\n");
   if (im->sm != 0)
     printf (_("arch = sm_%u\n"), im->sm);
@@ -1304,6 +1323,11 @@ print_banner (const struct nv_image *im)
 	    im->code_version / 10, im->code_version % 10);
   if (im->bits != 0)
     printf (_("compile_size = %ubit\n"), im->bits);
+  if (im->kind == NV_IMAGE_NVVM)
+    printf (_("kind = %u, payload = %llu bytes (not decodable)\n"),
+	    im->fatbin_kind,
+	    (unsigned long long) (im->declared_size != 0
+				  ? im->declared_size : im->size));
   printf ("\n");
 }
 
@@ -1637,7 +1661,9 @@ process_image (const struct nv_image *im)
   if (actions & (ACTION_LIST | ACTION_LIST_PTX))
     {
       if ((im->kind == NV_IMAGE_CUBIN && (actions & ACTION_LIST))
-	  || (im->kind == NV_IMAGE_PTX && (actions & ACTION_LIST_PTX)))
+	  || (im->kind == NV_IMAGE_PTX && (actions & ACTION_LIST_PTX))
+	  || (im->kind == NV_IMAGE_NVVM
+	      && (actions & (ACTION_LIST | ACTION_LIST_PTX))))
 	print_banner (im);
     }
 
@@ -1654,6 +1680,10 @@ process_image (const struct nv_image *im)
       had_error = true;
       return;
     }
+
+  /* NVVM IR is listable only; there is no decoder for its payload.  */
+  if (im->kind == NV_IMAGE_NVVM)
+    return;
 
   if (im->kind == NV_IMAGE_PTX)
     {
@@ -1890,6 +1920,7 @@ process_file (const char *name)
   if (!read_file (name, &data, &size))
     {
       non_fatal (_("%s: cannot open %s"), program_name, name);
+      had_error = true;
       return false;
     }
 
@@ -1938,6 +1969,7 @@ process_file (const char *name)
   if (abfd == NULL)
     {
       non_fatal (_("%s: cannot open %s"), program_name, name);
+      had_error = true;
       return false;
     }
 
@@ -1952,6 +1984,7 @@ process_file (const char *name)
     {
       non_fatal (_("%s: %s: file format not recognized"),
 		 program_name, name);
+      had_error = true;
       bfd_close (abfd);
       return false;
     }
@@ -2134,7 +2167,8 @@ main (int argc, char **argv)
     actions = ACTION_LIST | ACTION_LIST_PTX;
 
   while (optind < argc)
-    process_file (argv[optind++]);
+    if (! process_file (argv[optind++]))
+      had_error = true;
 
   {
     unsigned int i;
