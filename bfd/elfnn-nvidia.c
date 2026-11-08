@@ -1581,6 +1581,12 @@ cuda_link_check_undefined (bfd *obfd, struct bfd_link_info *info)
     return true;
   oi->checked_undef = true;
 
+  /* A relocatable link keeps unresolved device references for a later
+     final link -- that is what RDC is for.  Only the final link may
+     reject them; the ET_REL output carries them as UND symbols.  */
+  if (bfd_link_relocatable (info))
+    return true;
+
   for (ibfd = info->input_bfds; ibfd != NULL; ibfd = ibfd->link.next)
     {
       asymbol **syms;
