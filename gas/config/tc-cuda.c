@@ -783,37 +783,36 @@ cuda_current_pc (void)
    advancing the pc counter, fail loudly instead of silently skewing
    branch displacements.  */
 void
-cuda_md_end (void)
+cuda_post_relax_hook (void)
 {
   struct cuda_pc_entry *e;
 
   if (cuda_dump_operands)
     return;
+  /* Runs after relax_seg/size_seg convert align/space fragments and
+     before bfd_close, so fragment sizes are final and still valid.  */
   for (e = cuda_pc_entries; e != NULL; e = e->next)
     {
-      addressT actual = bfd_section_size (e->seg);
+      frchainS *fc;
+      addressT actual = 0;
 
-      if (actual == 0)
+      for (fc = seg_info (e->seg)->frchainP; fc != NULL; fc = fc->frch_next)
 	{
-	  frchainS *fc;
-	  for (fc = seg_info (e->seg)->frchainP; fc != NULL; fc = fc->frch_next)
-	    {
-	      fragS *f;
-	      for (f = fc->frch_root; f != NULL; f = f->fr_next)
-		actual += f->fr_fix + f->fr_offset * f->fr_var;
-	    }
+	  fragS *f;
+	  for (f = fc->frch_root; f != NULL; f = f->fr_next)
+	    actual += f->fr_fix + f->fr_offset * f->fr_var;
 	}
       if (actual != e->count)
 	{
 	  addressT align = (addressT) 1 << bfd_section_alignment (e->seg);
 	  addressT rounded = (e->count + align - 1) & ~(align - 1);
 
-	  /* BFD pads a section image to its final alignment; allow exactly
-	     that bounded tail, nothing else.  */
+	  /* Only the final section-align tail may differ; anything else is
+	     uncounted content.  */
 	  if (actual != rounded)
-	    as_fatal (_("CUDA pc drift in section %s: counter %lu, emitted %lu; "
-			"the output object is invalid"), segment_name (e->seg),
-		      (unsigned long) e->count, (unsigned long) actual);
+	    as_fatal (_("CUDA pc drift in section %s: counter %lu, emitted %lu"),
+		      segment_name (e->seg), (unsigned long) e->count,
+		      (unsigned long) actual);
 	}
     }
 }
@@ -1002,12 +1001,32 @@ cuda_directive_string (int append_zero)
   if (*p == '"')
     {
       p++;
-      while (*p != '\0' && *p != '"')
+      while (*p != '\0' && *p != '"' && *p != '\n')
 	{
 	  if (*p == '\\' && p[1] != '\0')
+	    {
+	      p++;
+	      if (*p >= '0' && *p <= '7')
+		{
+		  int digits = 0;
+		  while (digits < 3 && *p >= '0' && *p <= '7')
+		    {
+		      p++;
+		      digits++;
+		    }
+		}
+	      else if (*p == 'x' || *p == 'X')
+		{
+		  p++;
+		  while (isxdigit ((unsigned char) *p))
+		    p++;
+		}
+	      else
+		p++;
+	    }
+	  else
 	    p++;
 	  n++;
-	  p++;
 	}
     }
   stringer (8 + append_zero);
@@ -1202,7 +1221,7 @@ md_assemble (char *str)
       else
 	{
 	  char *end = p;
-	  while (*p != '\0' && *p != ';' && *p != '\n')
+	  while (*p != '\0' && *p != ';')
 	    p++;
 	  if (*p == ';')
 	    *p = '\0';
