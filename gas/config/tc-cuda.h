@@ -158,14 +158,14 @@ struct cuda_encode_result
   struct cuda_reloc_request relocs[2];
 };
 
-/* The encoder entry point.  It is weak so that the target builds before
-   the encoder object is linked; GAS reports a clear error in that case.  */
+/* The encoder entry point, provided by config/cuda-enc.c.  It is a strong
+   reference: the encoder object is always part of the target, so a missing
+   definition is a build error rather than a run-time fallback.  */
 typedef bool cuda_encode_fn (const struct cuda_insn_request *,
 			     struct cuda_encode_result *,
 			     const char **);
 extern bool cuda_encode_insn (const struct cuda_insn_request *,
 			      struct cuda_encode_result *,
-			      const char **)
-  __attribute__ ((weak));
+			      const char **);
 
 #endif /* TC_CUDA_H */

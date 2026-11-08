@@ -21,7 +21,15 @@
 /* The builder is deliberately independent of the rest of gas so that it
    can be unit-tested and reused by the linker.  It only emits facts from
    the cubin metadata specification (see nvbinutils/docs/spec-nvinfo-link.md
-   in the source distribution of this port).  */
+   in the source distribution of this port).
+
+   NOT WIRED INTO THE ASSEMBLER YET.  gas/config/tc-cuda.c does not call
+   any cuda_meta_* function and does not define the metadata pseudo-ops, so
+   an assembled object carries no .nv.info section and is not loadable by
+   the CUDA driver on its own.  This file is therefore listed in
+   TARGET_EXTRA_FILES (distributed) and deliberately not built, so that no
+   unused object is linked into as-new.  Wiring it is the open item
+   "GAS.7 integration"; the unit test is nvbinutils/tests/gas_meta.py.  */
 
 #include "cuda-meta.h"
 #include "elf/nvidia.h"

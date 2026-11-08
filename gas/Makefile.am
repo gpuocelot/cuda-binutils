@@ -153,9 +153,6 @@ TARGET_CPU_CFILES = \
 	config/tc-cris.c \
 	config/tc-crx.c \
 	config/tc-cuda.c \
-	config/cuda-meta.c \
-	config/cuda-enc.c \
-	config/cuda-enc-volta.c \
 	config/tc-csky.c \
 	config/tc-d10v.c \
 	config/tc-d30v.c \
@@ -297,6 +294,9 @@ TARGET_CPU_HFILES = \
 	config/tc-z8k.h
 
 TARGET_EXTRA_FILES = \
+	config/cuda-enc.c \
+	config/cuda-enc-volta.c \
+	config/cuda-meta.c \
 	config/bfin-lex-wrapper.c \
 	config/obj-elf-attr.c \
 	config/obj-elf-attr.h \

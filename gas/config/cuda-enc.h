@@ -38,6 +38,7 @@ struct cuda_enc_insn
   uint64_t match, value;
   const char *mnemonic;
   const char *name;
+  const char *mods;		/* "name@bit,..." for kind-8 modifier fields */
 };
 
 struct cuda_enc_default
@@ -46,6 +47,11 @@ struct cuda_enc_default
   uint16_t opcode;
   const char *name;
   uint64_t mask_lo, mask_hi, value_lo, value_hi;
+  /* Modifier (kind 8) bits: their mask, the corpus majority value and the
+     bits that differ across corpus instances.  The encoder has no source
+     syntax for these, so a varying non-zero majority cannot be reproduced
+     from an unsuffixed source line and must be refused rather than guessed.  */
+  uint64_t modmask_lo, modmask_hi, mod_lo, mod_hi, modvar_lo, modvar_hi;
 };
 
 extern const struct cuda_enc_field cuda_enc_gv10x_fields[];

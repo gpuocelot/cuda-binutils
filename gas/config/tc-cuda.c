@@ -1319,12 +1319,6 @@ md_assemble (char *str)
 	}
     }
 
-  if (cuda_encode_insn == NULL)
-    {
-      as_bad (_("no SASS encoder linked for `%s' at column %ld"),
-	      orig_mnemonic, (long) (req.mnemonic - cuda_stmt_start) + 1);
-      goto fail;
-    }
   {
     struct cuda_encode_result res;
     const char *err = NULL;
@@ -1611,7 +1605,13 @@ const pseudo_typeS md_pseudo_table[] =
   { NULL, NULL, 0 }
 };
 
-/* The gas build links only config/tc-<cpu>.o, so include the encoder here.
-   The metadata builder is a separate translation unit listed in the
-   Makefile.  */
+/* gas links only the target's own object (config/tc-cuda.o), so the
+   encoder is included here rather than linked as a second object.  It is
+   compiled exactly once: config/cuda-enc.c includes the generated tables
+   in cuda-enc-volta.c textually, and neither file appears in
+   TARGET_CPU_CFILES (they are distributed through TARGET_EXTRA_FILES).
+   Compiling them separately would duplicate the strong table symbols and
+   link only by accident of archive-member selection.
+   cuda-meta.c is not wired into the assembler yet; it is distributed but
+   not built (see its header comment).  */
 #include "cuda-enc.c"

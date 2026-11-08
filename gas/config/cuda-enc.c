@@ -333,6 +333,40 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       {
 	lo = (lo & ~d->mask_lo) | d->value_lo;
 	hi = (hi & ~d->mask_hi) | d->value_hi;
+
+	/* Modifier bits (cache ops, rounding, negate/absolute and the like)
+	   are ordinary encoding fields, so the macros do not fix them and the
+	   source has no syntax to select them.  Three cases:
+	     - constant across the corpus: it is a property of this encoding,
+	       so emit it;
+	     - varying but zero in the majority: an unsuffixed source line
+	       means "no modifier", which is exactly zero, so clear them;
+	     - varying with a non-zero majority: the corpus mostly encodes a
+	       suffixed form we cannot spell, so refuse instead of emitting a
+	       different instruction.  */
+	if ((d->modmask_lo | d->modmask_hi) != 0)
+	  {
+	    if ((d->modvar_lo | d->modvar_hi) == 0)
+	      {
+		lo = (lo & ~d->modmask_lo) | d->mod_lo;
+		hi = (hi & ~d->modmask_hi) | d->mod_hi;
+	      }
+	    else if ((d->mod_lo | d->mod_hi) != 0)
+	      {
+		snprintf (enc_err, sizeof (enc_err),
+			  "modifier '%s' is not modelled for `%s' on sm_%u; "
+			  "refusing to emit a different instruction",
+			  insn->mods != NULL ? insn->mods : "?",
+			  req->mnemonic, req->mach);
+		enc_err_fatal = true;
+		return false;
+	      }
+	    else
+	      {
+		lo &= ~d->modmask_lo;
+		hi &= ~d->modmask_hi;
+	      }
+	  }
       }
   }
 
