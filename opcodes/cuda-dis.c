@@ -424,6 +424,10 @@ cuda_print_mod_suffixes (disassemble_info *info,
     }
 }
 
+/* CALLABS and SSY are listed here for completeness but no generated
+   table currently contains them; they are anticipatory entries so that a
+   table refresh picks them up.  The lists otherwise match the branch and
+   barrier mnemonics that the generated tables really carry.  */
 static bool
 cuda_is_branch (const char *mnemonic)
 {
@@ -1661,11 +1665,21 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       return width;
     }
 
-  /* Branch targets: 24-bit immediate at bit 34 (30 bits for BSSY/BSYNC),
-     after the 16-byte instruction.  The displacement unit changed with
-     Hopper: sm_70..86 count it in 4-byte units, sm_90 and newer in 16-byte
-     units.  BSSY/BSYNC keep 4-byte units on every generation (verified
-     against every barrier branch in the sm_90 corpus).  */
+  /* Branch targets: a signed immediate at bit 34 after the 16-byte
+     instruction (24 bits for branches, 30 for BSSY/SSY; BSYNC has no
+     immediate at all and is handled below by the sImm scan).
+
+     The displacement unit changed with Hopper: every mach below 90 uses
+     4-byte units, and every mach from 90 on uses 16-byte units.  The
+     condition is written as mach >= 90 rather than "70..86 vs 90.." so
+     that mach 91..99, which cpu-cuda.c does not define today, would take
+     the newer rule if it ever appears.  BSSY/SSY keep 4-byte units on
+     every generation (319/319 barrier branches in the sm_90 corpus).
+
+     Note a deliberate asymmetry with the assembler: the decoder always
+     takes the base to be pc + 16 and ignores instruction bit 32, which
+     gas exposes as the sticky `.bra32` directive.  Do not assume the two
+     sides model the same thing without checking the corpus.  */
   if (cuda_is_branch (insn->mnemonic)
       || cuda_is_barrier_branch (insn->mnemonic))
     {
@@ -1676,6 +1690,11 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       unsigned long long field =
 	(lw >> 34) & (((unsigned long long) 1 << width_bits) - 1);
       long long off = (long long) field;
+      /* BSYNC is the one instruction in this block without a
+	 displacement: its operands are Pg, barReg and Pp, and bits 34..
+	 are zero, so printing a target there invents a bogus second
+	 operand.  BSSY and SSY do carry one (table field Sa_LO).  */
+      bool has_target = (strcmp (insn->mnemonic, "BSYNC") != 0);
 
       /* An indirect jump through the constant bank has no displacement;
 	 its address is the constant-bank operand.  */
@@ -1707,9 +1726,10 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  cuda_print_operand (info, insn, table->ops + insn->first_op, i, lw, hw);
 	  printed = 1;
 	}
-      (*info->fprintf_func) (info->stream, "%s0x%llx",
-			     printed ? ", " : " ",
-			     (unsigned long long) (pc + 16 + unit * off));
+      if (has_target)
+	(*info->fprintf_func) (info->stream, "%s0x%llx",
+			       printed ? ", " : " ",
+			       (unsigned long long) (pc + 16 + unit * off));
       return width;
     }
 
