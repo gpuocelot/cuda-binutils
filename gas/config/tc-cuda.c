@@ -1409,7 +1409,7 @@ const pseudo_typeS md_pseudo_table[] =
   { "fill", cuda_directive_fill, 0 },
   { "byte", cuda_directive_cons, 1 },
   { "short", cuda_directive_cons, 2 },
-  { "word", cuda_directive_cons, 2 },
+  { "word", cuda_directive_cons, 4 },
   { "long", cuda_directive_cons, 4 },
   { "quad", cuda_directive_cons, 8 },
   { NULL, NULL, 0 }
