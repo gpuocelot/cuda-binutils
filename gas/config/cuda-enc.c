@@ -399,6 +399,8 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	continue;
       if (insn->nops != req->nops
 	  && !((insn->flags & CUDA_ENC_F_IMPLICIT_PT)
+	       && insn->nops == req->nops + 1)
+	  && !(strcasecmp (req->mnemonic, "ret") == 0
 	       && insn->nops == req->nops + 1))
 	continue;
       /* A MEMDESC form needs descriptor operands; without them the
