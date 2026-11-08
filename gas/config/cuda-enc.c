@@ -122,11 +122,272 @@ branch_unit (unsigned int mach)
   return mach >= 90 ? 16 : 4;
 }
 
+/* Dotted modifier suffixes, as the disassembler prints them.  Each entry
+   maps a suffix token to the encoding field that holds it.  A suffix is
+   only legal when the chosen row really carries that field, which is what
+   selects between otherwise identical variants.  */
+
+struct cuda_suffix
+{
+  const char *field;		/* field-name prefix in the generated table  */
+  unsigned int value;
+};
+
+#define CUDA_MAX_SUFFIX 4
+
+struct cuda_suffixes
+{
+  struct cuda_suffix item[CUDA_MAX_SUFFIX];
+  unsigned int n;
+  bool strong_gpu;		/* .STRONG.GPU also sets hw bit 13  */
+};
+
+static const struct
+{
+  const char *token;
+  const char *field;
+  unsigned int value;
+} cuda_suffix_map[] =
+{
+  { "E", "e", 1 },
+  { "EX", "e", 1 },
+  { "EF", "cop", 0 },
+  { "EL", "cop", 2 },
+  { "LU", "cop", 3 },
+  { "EU", "cop", 4 },
+  { "NA", "cop", 5 },
+  { "U8", "sz", 0 },
+  { "S8", "sz", 1 },
+  { "U16", "sz", 2 },
+  { "S16", "sz", 3 },
+  { "64", "sz", 5 },
+  { "128", "sz", 6 },
+  { "U32", "sz", 0 },
+  { "CAS", "cas", 1 },
+  { "FTZ", "ftz", 1 },
+  { "FMZ", "fmz", 1 },
+  { "F", "dstfmt", 0 },
+  { "LT", "dstfmt", 1 },
+  { "EQ", "dstfmt", 2 },
+  { "LE", "dstfmt", 3 },
+  { "GT", "dstfmt", 4 },
+  { "NE", "dstfmt", 5 },
+  { "GE", "dstfmt", 6 },
+  { "T", "dstfmt", 7 },
+  { "AND", "iswzA", 0 },
+  { "OR", "iswzA", 1 },
+  { "XOR", "iswzA", 2 },
+  { "MMIO", "sem", 3 },
+  { NULL, NULL, 0 }
+};
+
+/* Atomic operation suffixes, used by ATOM and RED instructions.  */
+static const struct
+{
+  const char *token;
+  unsigned int value;
+} cuda_atom_map[] =
+{
+  { "ADD", 0 }, { "MIN", 1 }, { "MAX", 2 }, { "INC", 3 }, { "DEC", 4 },
+  { "AND", 5 }, { "OR", 6 }, { "XOR", 7 }, { "EXCH", 8 }, { "SAFEADD", 9 },
+  { NULL, 0 }
+};
+
+static bool
+mnemonic_is_setp (const char *m)
+{
+  return (strncasecmp (m, "ISETP", 5) == 0 || strncasecmp (m, "UISETP", 6) == 0
+	  || strncasecmp (m, "FSETP", 5) == 0 || strncasecmp (m, "HSETP", 5) == 0);
+}
+
+/* Parse "BASE.SUF.SUF" into BASE and the suffix tokens.  Returns false
+   when a suffix is not one the encoder can model, so the caller can fail
+   closed instead of dropping it.  */
+static bool
+parse_suffixes (const char *mnemonic, char *base, size_t base_size,
+		struct cuda_suffixes *out, const char **err)
+{
+  const char *dot = strchr (mnemonic, '.');
+  const char *p;
+  /* The front end lower-cases the mnemonic, so every classifier here has
+     to be case-insensitive.  */
+  bool atom = (strncasecmp (mnemonic, "ATOM", 4) == 0
+	       || strncasecmp (mnemonic, "RED", 3) == 0);
+  bool setp = mnemonic_is_setp (mnemonic);
+  bool imad = (strncasecmp (mnemonic, "imad", 4) == 0);
+
+  out->n = 0;
+  out->strong_gpu = false;
+  if (dot == NULL)
+    {
+      size_t n = strlen (mnemonic);
+
+      if (n + 1 > base_size)
+	return false;
+      memcpy (base, mnemonic, n + 1);
+      return true;
+    }
+  if ((size_t) (dot - mnemonic) + 1 > base_size)
+    return false;
+  memcpy (base, mnemonic, (size_t) (dot - mnemonic));
+  base[dot - mnemonic] = '\0';
+
+  for (p = dot + 1; *p != '\0'; )
+    {
+      const char *end = strchr (p, '.');
+      size_t len = end != NULL ? (size_t) (end - p) : strlen (p);
+      char token[16];
+      unsigned int i;
+
+      if (len >= sizeof (token))
+	return false;
+      memcpy (token, p, len);
+      token[len] = '\0';
+
+      /* IMAD.MOV/.SHL/.IADD are operand-value aliases: the operands
+	 already carry RZ / the constant, so nothing is written here.  */
+      if (imad
+	  && (strcasecmp (token, "MOV") == 0 || strcasecmp (token, "SHL") == 0
+	      || strcasecmp (token, "IADD") == 0))
+	;
+      else if (strcasecmp (token, "STRONG") == 0 && end != NULL)
+	{
+	  const char *q = end + 1;
+
+	  if (strncasecmp (q, "GPU", 3) == 0
+	      && (q[3] == '\0' || q[3] == '.'))
+	    {
+	      out->item[out->n].field = "sem";
+	      out->item[out->n].value = 1;
+	      out->n++;
+	      out->strong_gpu = true;
+	      p = q + 3;
+	      if (*p == '.')
+		p++;
+	      continue;
+	    }
+	  if (strncasecmp (q, "SYS", 3) == 0
+	      && (q[3] == '\0' || q[3] == '.'))
+	    {
+	      out->item[out->n].field = "sem";
+	      out->item[out->n].value = 2;
+	      out->n++;
+	      p = q + 3;
+	      if (*p == '.')
+		p++;
+	      continue;
+	    }
+	  *err = "unrecognised .STRONG scope";
+	  return false;
+	}
+      else if (atom)
+	{
+	  for (i = 0; cuda_atom_map[i].token != NULL; i++)
+	    if (strcasecmp (token, cuda_atom_map[i].token) == 0)
+	      break;
+	  if (cuda_atom_map[i].token == NULL)
+	    {
+	      *err = "unrecognised atomic operation suffix";
+	      return false;
+	    }
+	  if (out->n >= CUDA_MAX_SUFFIX)
+	    {
+	      *err = "too many modifier suffixes";
+	      return false;
+	    }
+	  out->item[out->n].field = "op";
+	  out->item[out->n].value = cuda_atom_map[i].value;
+	  out->n++;
+	}
+      else
+	{
+	  for (i = 0; cuda_suffix_map[i].token != NULL; i++)
+	    if (strcasecmp (token, cuda_suffix_map[i].token) == 0)
+	      break;
+	  if (cuda_suffix_map[i].token == NULL)
+	    {
+	      *err = "unrecognised modifier suffix";
+	      return false;
+	    }
+	  /* .AND/.OR/.XOR is a boolean-op suffix only on SETP.  */
+	  if (strcmp (cuda_suffix_map[i].field, "iswzA") == 0 && !setp)
+	    {
+	      *err = "boolean-op suffix on a non-SETP instruction";
+	      return false;
+	    }
+	  if (out->n >= CUDA_MAX_SUFFIX)
+	    {
+	      *err = "too many modifier suffixes";
+	      return false;
+	    }
+	  out->item[out->n].field = cuda_suffix_map[i].field;
+	  out->item[out->n].value = cuda_suffix_map[i].value;
+	  out->n++;
+	}
+
+      if (end == NULL)
+	break;
+      p = end + 1;
+    }
+  return true;
+}
+
+/* Apply the suffix values to the fields of the chosen row.  A suffix whose
+   field is absent means this row cannot express it: return false so the
+   caller can try another row, and if none fits, fail closed naming the
+   suffix.  */
+
+static bool
+apply_suffixes (const struct cuda_enc_field *fields,
+		const struct cuda_enc_insn *insn,
+		const struct cuda_suffixes *suf, uint64_t *lo, uint64_t *hi,
+		uint64_t *mask_lo, uint64_t *mask_hi)
+{
+  unsigned int s, i;
+
+  *mask_lo = 0;
+  *mask_hi = 0;
+  for (s = 0; s < suf->n; s++)
+    {
+      size_t len = strlen (suf->item[s].field);
+      bool found = false;
+
+      for (i = 0; i < insn->nfields; i++)
+	{
+	  const struct cuda_enc_field *f = &fields[insn->first_field + i];
+	  unsigned int b;
+
+	  if (f->kind != 8 || f->name == NULL)
+	    continue;
+	  if (strncmp (f->name, suf->item[s].field, len) != 0)
+	    continue;
+	  put_bits (lo, hi, f->lo, f->width, suf->item[s].value);
+	  for (b = 0; b < f->width; b++)
+	    {
+	      unsigned int pos = f->lo + b;
+
+	      if (pos < 64)
+		*mask_lo |= (uint64_t) 1 << pos;
+	      else
+		*mask_hi |= (uint64_t) 1 << (pos - 64);
+	    }
+	  found = true;
+	  break;
+	}
+      if (!found)
+	return false;
+    }
+  if (suf->strong_gpu)
+    *mask_hi |= (uint64_t) 1 << 13;
+  return true;
+}
+
 static bool
 encode_one (const struct cuda_insn_request *req, const char *family,
 	    const struct cuda_enc_field *fields,
 	    const struct cuda_enc_group *groups,
-	    const struct cuda_enc_insn *insn, uint64_t *out_lo,
+	    const struct cuda_enc_insn *insn,
+	    const struct cuda_suffixes *suf, uint64_t *out_lo,
 	    uint64_t *out_hi, unsigned int *cost)
 {
   uint64_t lo, hi;
@@ -325,49 +586,79 @@ encode_one (const struct cuda_insn_request *req, const char *family,
   else
     lo &= ~((uint64_t) 1 << 15);
 
-  /* Corpus defaults for bits the macros do not describe.  */
+  /* Modifier suffixes spelled in the source.  They are applied before the
+     corpus defaults and their bits are excluded from the default fill and
+     from the fail-closed check, because here the source really does state
+     the value.  */
   {
-    const struct cuda_enc_default *d
-      = find_default (family, insn->opcode, insn->name);
-    if (d != NULL)
-      {
-	lo = (lo & ~d->mask_lo) | d->value_lo;
-	hi = (hi & ~d->mask_hi) | d->value_hi;
+    uint64_t suf_lo, suf_hi;
 
-	/* Modifier bits (cache ops, rounding, negate/absolute and the like)
-	   are ordinary encoding fields, so the macros do not fix them and the
-	   source has no syntax to select them.  Three cases:
-	     - constant across the corpus: it is a property of this encoding,
-	       so emit it;
-	     - varying but zero in the majority: an unsuffixed source line
-	       means "no modifier", which is exactly zero, so clear them;
-	     - varying with a non-zero majority: the corpus mostly encodes a
-	       suffixed form we cannot spell, so refuse instead of emitting a
-	       different instruction.  */
-	if ((d->modmask_lo | d->modmask_hi) != 0)
+    if (suf->n != 0 || suf->strong_gpu)
+      {
+	if (!apply_suffixes (fields, insn, suf, &lo, &hi, &suf_lo, &suf_hi))
+	  return false;		/* this row cannot express the suffix  */
+      }
+    else
+      suf_lo = suf_hi = 0;
+
+    /* Corpus defaults for bits the macros do not describe.  */
+    {
+      const struct cuda_enc_default *d
+	= find_default (family, insn->opcode, insn->name);
+      if (d != NULL)
+	{
+	  uint64_t mask_lo = d->mask_lo & ~suf_lo;
+	  uint64_t mask_hi = d->mask_hi & ~suf_hi;
+
+	  lo = (lo & ~mask_lo) | (d->value_lo & mask_lo);
+	  hi = (hi & ~mask_hi) | (d->value_hi & mask_hi);
+
+	  /* Modifier bits (cache ops, rounding, negate/absolute and the like)
+	     are ordinary encoding fields, so the macros do not fix them.  The
+	     source spells some of them as dotted suffixes; those are already
+	     applied and excluded here.  For the rest:
+	       - constant across the corpus: a property of this encoding, so
+		 emit it;
+	       - varying but zero in the majority: an unspelled source line
+		 means "no modifier", so clear them;
+	       - varying with a non-zero majority: the corpus mostly encodes a
+		 non-zero form whose deletion the disassembler does not print as
+		 a suffix (measured: LD.E.STRONG.SYS has cop/sz non-zero and no
+		 suffix for them), so refuse rather than emit a different
+		 instruction.  */
 	  {
-	    if ((d->modvar_lo | d->modvar_hi) == 0)
+	    uint64_t mm_lo = d->modmask_lo & ~suf_lo;
+	    uint64_t mm_hi = d->modmask_hi & ~suf_hi;
+
+	    if ((mm_lo | mm_hi) != 0)
 	      {
-		lo = (lo & ~d->modmask_lo) | d->mod_lo;
-		hi = (hi & ~d->modmask_hi) | d->mod_hi;
-	      }
-	    else if ((d->mod_lo | d->mod_hi) != 0)
-	      {
-		snprintf (enc_err, sizeof (enc_err),
-			  "modifier '%s' is not modelled for `%s' on sm_%u; "
-			  "refusing to emit a different instruction",
-			  insn->mods != NULL ? insn->mods : "?",
-			  req->mnemonic, req->mach);
-		enc_err_fatal = true;
-		return false;
-	      }
-	    else
-	      {
-		lo &= ~d->modmask_lo;
-		hi &= ~d->modmask_hi;
+		uint64_t mv_lo = d->modvar_lo & ~suf_lo;
+		uint64_t mv_hi = d->modvar_hi & ~suf_hi;
+
+		if ((mv_lo | mv_hi) == 0)
+		  {
+		    lo = (lo & ~mm_lo) | (d->mod_lo & mm_lo);
+		    hi = (hi & ~mm_hi) | (d->mod_hi & mm_hi);
+		  }
+		else if (((d->mod_lo & mm_lo) | (d->mod_hi & mm_hi)) != 0)
+		  {
+		    snprintf (enc_err, sizeof (enc_err),
+			      "modifier '%s' is not modelled for `%s' on sm_%u; "
+			      "refusing to emit a different instruction",
+			      insn->mods != NULL ? insn->mods : "?",
+			      req->mnemonic, req->mach);
+		    enc_err_fatal = true;
+		    return false;
+		  }
+		else
+		  {
+		    lo &= ~mm_lo;
+		    hi &= ~mm_hi;
+		  }
 	      }
 	  }
-      }
+	}
+    }
   }
 
   /* Control/scheduling word.  Gas has no scheduler: encode only what the
@@ -397,6 +688,10 @@ cuda_encode_insn (const struct cuda_insn_request *req,
   unsigned int best_cost = 0;
   const struct cuda_enc_insn *chosen = NULL;
   bool found = false, ambiguous = false;
+  struct cuda_suffixes suf;
+  char base[32];
+  const char *suf_err = NULL;
+  bool saw_suffix_unfit = false;
 
   res->len = 0;
   res->nrelocs = 0;
@@ -412,17 +707,27 @@ cuda_encode_insn (const struct cuda_insn_request *req,
       return false;
     }
 
+  if (!parse_suffixes (req->mnemonic, base, sizeof (base), &suf, &suf_err))
+    {
+      snprintf (enc_err, sizeof (enc_err),
+		"%s in `%s' on sm_%u; refusing to guess",
+		suf_err != NULL ? suf_err : "unparsable modifier suffix",
+		req->mnemonic, req->mach);
+      *err = enc_err;
+      return false;
+    }
+
   for (i = 0; i < count; i++)
     {
       const struct cuda_enc_insn *insn = &insns[i];
       unsigned int cost;
 
-      if (strcasecmp (insn->mnemonic, req->mnemonic) != 0)
+      if (strcasecmp (insn->mnemonic, base) != 0)
 	continue;
       if (insn->nops != req->nops
 	  && !((insn->flags & CUDA_ENC_F_IMPLICIT_PT)
 	       && insn->nops == req->nops + 1)
-	  && !(strcasecmp (req->mnemonic, "ret") == 0
+	  && !(strcasecmp (base, "ret") == 0
 	       && insn->nops == req->nops + 1))
 	continue;
       /* A MEMDESC form needs descriptor operands; without them the
@@ -438,13 +743,16 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	  if (!has_desc)
 	    continue;
 	}
-      if (!encode_one (req, family, fields, groups, insn, &lo, &hi, &cost))
+      if (!encode_one (req, family, fields, groups, insn, &suf,
+		       &lo, &hi, &cost))
 	{
 	  if (enc_err_fatal)
 	    {
 	      *err = enc_err;
 	      return false;
 	    }
+	  if (suf.n != 0 || suf.strong_gpu)
+	    saw_suffix_unfit = true;
 	  continue;
 	}
       if (!found || cost > best_cost)
@@ -475,7 +783,12 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	      return false;
 	    }
       }
-      if (strcasecmp (req->mnemonic, "ret") == 0)
+      if (saw_suffix_unfit)
+	snprintf (enc_err, sizeof (enc_err),
+		  "modifier suffix in `%s' cannot be expressed by any "
+		  "encoding row for its operand form on sm_%u; refusing to "
+		  "drop it", req->mnemonic, req->mach);
+      else if (strcasecmp (base, "ret") == 0)
 	snprintf (enc_err, sizeof (enc_err),
 		  "RET is parsed (`RET R12 0x20`) but the encoder table row "
 		  "requires 3 operand groups and no RET encoding is implemented "
