@@ -131,18 +131,6 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 {
   uint64_t lo, hi;
   unsigned int g, i, opidx = 0;
-  struct cuda_insn_request rcopy;
-
-  /* RET_R12 prints `RET R12 0x20`; the table stores sImm before Ra.  */
-  if (strcasecmp (req->mnemonic, "ret") == 0 && req->nops == 2
-      && req->ops[0].kind == CUDA_OP_GPR && req->ops[1].kind == CUDA_OP_IMM)
-    {
-      rcopy = *req;
-      rcopy.ops[0] = req->ops[1];
-      rcopy.ops[1] = req->ops[0];
-      req = &rcopy;
-    }
-
   lo = insn->opcode & 0xfff;
   hi = 0;
   if (insn->match | insn->value)
@@ -165,9 +153,9 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	}
       if (opidx >= req->nops)
 	{
-	  /* BRA/CALL print only the target; the predicate is implicit PT.  */
-	  if ((insn->flags & CUDA_ENC_F_IMPLICIT_PT)
-	      && grp->kind == K_PRED && opidx == req->nops)
+	  /* BRA/CALL and RET print no predicate; it is implicit PT.  */
+	  if (grp->kind == K_PRED && opidx == req->nops
+	      && g == insn->nops - 1)
 	    {
 	      for (i = 0; i < grp->nf; i++)
 		{
@@ -397,9 +385,6 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 
       if (strcasecmp (insn->mnemonic, req->mnemonic) != 0)
 	continue;
-      if (strcasecmp (req->mnemonic, "ret") == 0)
-	fprintf (stderr, "RETCAND %s nops %u req %u\n", insn->name,
-		 insn->nops, req->nops);
       if (insn->nops != req->nops
 	  && !((insn->flags & CUDA_ENC_F_IMPLICIT_PT)
 	       && insn->nops == req->nops + 1)
