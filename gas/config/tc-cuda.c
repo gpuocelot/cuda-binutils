@@ -560,6 +560,12 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
     }
   else if (cuda_parse_reg (s, "R", 255, &r, &rest))
     {
+      if (r > 63)
+	{
+	  cuda_op_error (tok, _("GPR R%u is outside the supported range R0..R63"),
+			 r);
+	  return false;
+	}
       op->kind = CUDA_OP_GPR;
       op->reg = r;
     }
@@ -1168,6 +1174,22 @@ md_assemble (char *str)
       *q = tolower ((unsigned char) *q);
   }
   req.mach = cuda_mach;
+  /* RET prints its register and immediate separated by a space rather
+     than a comma (`RET R12 0x20`).  Normalise that form.  */
+  if (strncmp (req.mnemonic, "ret", 3) == 0)
+    {
+      char *q;
+      int depth = 0;
+      for (q = p; *q != '\0' && *q != ';'; q++)
+	{
+	  if (*q == '[')
+	    depth++;
+	  else if (*q == ']')
+	    depth--;
+	  else if (depth == 0 && isspace ((unsigned char) *q))
+	    *q = ',';
+	}
+    }
   if (req.mnemonic[0] == '\0')
     {
       as_bad (_("missing instruction mnemonic"));

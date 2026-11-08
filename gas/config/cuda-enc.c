@@ -251,6 +251,31 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		}
 	      v = (uint64_t) vv;
 	    }
+	  {
+	    unsigned int total = 0;
+	    int64_t minv, maxv;
+
+	    for (i = 0; i < grp->nf; i++)
+	      total += fields[insn->first_field + grp->fidx[i]].width;
+	    if (total == 0 || total >= 63)
+	      minv = INT64_MIN, maxv = INT64_MAX;
+	    else
+	      {
+		minv = -((int64_t) 1 << (total - 1));
+		maxv = (int64_t) (((uint64_t) 1 << total) - 1);
+	      }
+	    if (!(op->flags & CUDA_OPF_FLOAT)
+		&& (op->imm < minv || op->imm > maxv))
+	      {
+		snprintf (enc_err, sizeof (enc_err),
+			  "immediate 0x%llx for `%s' does not fit a %u-bit "
+			  "field (range %lld..%lld)",
+			  (unsigned long long) op->imm, req->mnemonic, total,
+			  (long long) minv, (long long) maxv);
+		enc_err_fatal = true;
+		return false;
+	      }
+	  }
 	  for (i = 0; i < grp->nf; i++)
 	    {
 	      const struct cuda_enc_field *f
