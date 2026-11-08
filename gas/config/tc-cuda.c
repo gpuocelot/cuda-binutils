@@ -55,10 +55,19 @@ cuda_target_format (void)
 }
 
 /* Sticky scheduling/control word applied to subsequent instructions
-   (0..2^23-1).  Gas does not schedule: without .control the encoder emits
-   zero control bits, which differs from ptxas output for every instruction.  */
+   (0..2^23-1).  gas does not schedule, and no safe default can be
+   derived: 0 of 281600 ptxas instructions in the reference corpus carry
+   zero control bits, and the field encodes scoreboard and barrier
+   semantics, not just stall hints, so a guessed value could change
+   program behaviour.  The modes are therefore explicit:
+     unset  - zero bits are emitted, but the first instruction to do so
+              is reported, so the default never passes silently;
+     value  - .control 0x... supplied by the user (sticky);
+     none   - .control none, explicit opt-in to zero control bits.  */
 static unsigned long long cuda_control_value;
 static bool cuda_control_set;
+static bool cuda_control_none;
+static bool cuda_control_warned;
 static unsigned int cuda_bra32;
 static bool cuda_bra32_set;
 
@@ -79,7 +88,40 @@ cuda_directive_bra32 (int ignore ATTRIBUTE_UNUSED)
 static void
 cuda_directive_control (int ignore ATTRIBUTE_UNUSED)
 {
-  offsetT value = get_absolute_expression ();
+  char *p = input_line_pointer;
+  offsetT value;
+
+  while (isblank ((unsigned char) *p))
+    p++;
+
+  /* `.control none' opts in to zero control bits explicitly.  */
+  if (strncasecmp (p, "none", 4) == 0
+      && !isalnum ((unsigned char) p[4]) && p[4] != '_')
+    {
+      input_line_pointer = p + 4;
+      cuda_control_none = true;
+      cuda_control_set = false;
+      return;
+    }
+
+  /* `.control auto' is refused: see the comment on the state above.  */
+  if (strncasecmp (p, "auto", 4) == 0
+      && !isalnum ((unsigned char) p[4]) && p[4] != '_')
+    {
+      input_line_pointer = p + 4;
+      /* The diagnostic below already explains the situation; do not
+	 follow it with the generic missing-.control warning.  */
+      cuda_control_warned = true;
+      as_bad (_("`.control auto' is not supported: no control word can be "
+	       "derived from the instruction stream (0 of the reference "
+	       "corpus instructions carry zero control bits, and the field "
+	       "encodes barrier semantics, not only stall hints).  Supply "
+	       "`.control 0x...' from a disassembly, or `.control none' to "
+	       "accept output that differs from ptxas"));
+      return;
+    }
+
+  value = get_absolute_expression ();
 
   if (value < 0 || value > 0x7fffff)
     as_bad (_("control word must be in the range 0..0x7fffff"));
@@ -87,6 +129,7 @@ cuda_directive_control (int ignore ATTRIBUTE_UNUSED)
     {
       cuda_control_value = (unsigned long long) value;
       cuda_control_set = true;
+      cuda_control_none = false;
     }
 }
 
@@ -1293,6 +1336,18 @@ md_assemble (char *str)
     {
       cuda_dump_parsed (&req);
       goto done;
+    }
+
+  /* Neither `.control 0x...' nor `.control none' has been given: emit
+     zero bits but say so once, so the difference from ptxas is never
+     silent.  */
+  if (!cuda_control_set && !cuda_control_none && !cuda_control_warned)
+    {
+      cuda_control_warned = true;
+      as_warn (_("no `.control' word for `%s': emitting zero control bits, "
+		 "which no ptxas instruction uses.  Add `.control 0x...' "
+		 "from a disassembly, or `.control none' to silence this"),
+	       req.mnemonic);
     }
 
   if (req.guard_uniform)
