@@ -791,26 +791,29 @@ cuda_md_end (void)
     return;
   for (e = cuda_pc_entries; e != NULL; e = e->next)
     {
-      frchainS *fc;
-      addressT actual = 0;
+      addressT actual = bfd_section_size (e->seg);
 
-      for (fc = seg_info (e->seg)->frchainP; fc != NULL; fc = fc->frch_next)
+      if (actual == 0)
 	{
-	  fragS *f;
-	  for (f = fc->frch_root; f != NULL; f = f->fr_next)
-	    actual += f->fr_fix + f->fr_offset * f->fr_var;
+	  frchainS *fc;
+	  for (fc = seg_info (e->seg)->frchainP; fc != NULL; fc = fc->frch_next)
+	    {
+	      fragS *f;
+	      for (f = fc->frch_root; f != NULL; f = f->fr_next)
+		actual += f->fr_fix + f->fr_offset * f->fr_var;
+	    }
 	}
       if (actual != e->count)
 	{
 	  addressT align = (addressT) 1 << bfd_section_alignment (e->seg);
 	  addressT rounded = (e->count + align - 1) & ~(align - 1);
 
-	  /* Section alignment may pad the image beyond the last byte the
-	     counter saw; that is not drift.  */
+	  /* BFD pads a section image to its final alignment; allow exactly
+	     that bounded tail, nothing else.  */
 	  if (actual != rounded)
-	    as_fatal (_("CUDA pc drift in section %s: counter %lu, emitted %lu"),
-		      segment_name (e->seg), (unsigned long) e->count,
-		      (unsigned long) actual);
+	    as_fatal (_("CUDA pc drift in section %s: counter %lu, emitted %lu; "
+			"the output object is invalid"), segment_name (e->seg),
+		      (unsigned long) e->count, (unsigned long) actual);
 	}
     }
 }
@@ -942,7 +945,7 @@ cuda_directive_cons (int nbytes)
   int depth = 0;
   int count = 1;
 
-  while (*p != '\0' && *p != ';')
+  while (*p != '\0' && *p != ';' && *p != '\n')
     {
       if (*p == '(' || *p == '[')
 	depth++;
@@ -1199,7 +1202,7 @@ md_assemble (char *str)
       else
 	{
 	  char *end = p;
-	  while (*p != '\0' && *p != ';')
+	  while (*p != '\0' && *p != ';' && *p != '\n')
 	    p++;
 	  if (*p == ';')
 	    *p = '\0';
