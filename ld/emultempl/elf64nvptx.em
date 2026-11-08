@@ -56,19 +56,29 @@ gld${EMULATION_NAME}_after_open (void)
 
   link_info.emitrelocations
     = user_emit || (all_cuda && !bfd_cuda_get_apply_relocs ());
+}
 
-  /* A final cubin is dead-code eliminated like nvlink.  A relocatable
-     link keeps every section.  */
-  if (all_cuda && cuda_dce && !bfd_link_relocatable (&link_info))
-    link_info.gc_sections = true;
+/* After the symbol table and relocations are known, drop functions that
+   no kernel can reach.  This is nvlink's default; --no-cuda-dce keeps
+   every input function.  */
+
+extern bool bfd_cuda_prune_unreachable (struct bfd_link_info *);
+
+static void
+gld${EMULATION_NAME}_after_check_relocs (void)
+{
+  if (cuda_dce && !bfd_link_relocatable (&link_info))
+    bfd_cuda_prune_unreachable (&link_info);
 }
 
 EOF
 LDEMUL_BEFORE_PARSE=gld"${EMULATION_NAME}"_before_parse
 LDEMUL_AFTER_OPEN=gld"${EMULATION_NAME}"_after_open
+LDEMUL_AFTER_CHECK_RELOCS=gld"${EMULATION_NAME}"_after_check_relocs
 
 PARSE_AND_LIST_LONGOPTS=${PARSE_AND_LIST_LONGOPTS}'
   { "apply-cuda-relocs", no_argument, NULL, OPTION_APPLY_CUDA_RELOCS },
+  { "cuda-dce", no_argument, NULL, OPTION_CUDA_DCE },
   { "no-cuda-dce", no_argument, NULL, OPTION_NO_CUDA_DCE },
 '
 
@@ -76,12 +86,16 @@ PARSE_AND_LIST_OPTIONS=${PARSE_AND_LIST_OPTIONS}'
   fprintf (file, _("\
   --apply-cuda-relocs         apply CUDA relocations eagerly and omit\n\
                               relocation sections (diagnostics)\n\
+  --cuda-dce                  drop functions unreachable from kernels\n\
   --no-cuda-dce               keep functions unreachable from kernels\n"));
 '
 
 PARSE_AND_LIST_ARGS_CASES=${PARSE_AND_LIST_ARGS_CASES}'
     case OPTION_APPLY_CUDA_RELOCS:
       bfd_cuda_set_apply_relocs (true);
+      break;
+    case OPTION_CUDA_DCE:
+      cuda_dce = true;
       break;
     case OPTION_NO_CUDA_DCE:
       cuda_dce = false;

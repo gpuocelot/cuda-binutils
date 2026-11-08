@@ -296,6 +296,8 @@ enum option_values
   OPTION_NO_ROSEGMENT,
   /* Used by emultempl/elf64nvptx.em.  */
   OPTION_APPLY_CUDA_RELOCS,
+  OPTION_CUDA_DCE,
+  OPTION_NO_CUDA_DCE,
   /* Used by emultempl/hppaelf.em.  */
   OPTION_MULTI_SUBSPACE,
   /* Used by emultempl/ia64elf.em.  */
