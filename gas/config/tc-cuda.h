@@ -23,6 +23,12 @@
 
 #include "bfd.h"
 
+/* Symbol type flag for CUDA entry points; duplicated here so the target
+   header is self-contained.  */
+#ifndef STO_CUDA_ENTRY
+#define STO_CUDA_ENTRY 0x10
+#endif
+
 #define TC_CUDA
 
 #define LISTING_HEADER "CUDA SASS GAS "
@@ -44,6 +50,11 @@ extern const char *cuda_target_format (void);
 
 /* No special .word handling.  */
 #define WORKING_DOT_WORD
+
+/* symbolS is defined by as.h; declare it so this header can be used on
+   its own.  Repeating the typedef is valid in C11.  */
+struct symbol;
+typedef struct symbol symbolS;
 
 /* Mark functions as CUDA entry points in st_other.  */
 extern void cuda_frob_symbol (symbolS *, int *);
@@ -78,8 +89,10 @@ enum cuda_operand_kind
   CUDA_OP_STRING
 };
 
-/* Per-operand flags.  */
-#define CUDA_OPF_NEGATE     0x01	/* -Rn or -imm  */
+/* Per-operand flags.  A leading '-' on a register sets NEGATE; a leading
+   '-' on a number is part of the value and leaves NEGATE clear.  '!'
+   sets COMPLEMENT, '~' sets COMPLEMENT on registers.  */
+#define CUDA_OPF_NEGATE     0x01	/* -Rn  */
 #define CUDA_OPF_COMPLEMENT 0x02	/* ~Rn / ~URn   */
 #define CUDA_OPF_ABSOLUTE   0x04	/* |Rn|         */
 #define CUDA_OPF_UNIFORM    0x08	/* operand lives in the uniform path  */
@@ -111,6 +124,7 @@ struct cuda_insn_request
   unsigned int mach;
   unsigned int guard;
   unsigned int guard_neg;
+  unsigned int guard_uniform;	/* @UP0/@UPT guard  */
   unsigned int nops;
   unsigned long long control;
   unsigned int has_control;
@@ -125,6 +139,8 @@ struct cuda_reloc_request
   unsigned int op_index;
   unsigned int offset;
   unsigned int size;
+  bfd_signed_vma addend;	/* added to the symbol value  */
+  unsigned int pcrel;		/* target is a PC-relative displacement  */
   bfd_reloc_code_real_type type;
 };
 

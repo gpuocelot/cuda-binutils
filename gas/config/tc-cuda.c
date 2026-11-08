@@ -21,7 +21,6 @@
 #include "as.h"
 #include "subsegs.h"
 #include "elf/common.h"
-#include "elf/nvidia.h"
 #include "tc-cuda.h"
 #include <ctype.h>
 #include <errno.h>
@@ -215,10 +214,19 @@ cuda_parse_long (const char *s, long long *out)
   char *end;
   long long v;
 
-  if (*s == '\0')
-    return false;
-  errno = 0;
-  v = strtoll (s, &end, 0);
+  {
+    const char *p = s;
+    int base = 10;
+
+    if (*p == '+' || *p == '-')
+      p++;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+      base = 16;
+    if (*s == '\0')
+      return false;
+    errno = 0;
+    v = strtoll (s, &end, base);
+  }
   if (errno != 0 || *end != '\0')
     return false;
   *out = v;
@@ -232,7 +240,15 @@ cuda_parse_reg (const char *s, const char *prefix, unsigned int max,
   const char *p = s + strlen (prefix);
   unsigned long v = 0;
 
-  if (strncmp (s, prefix, strlen (prefix)) != 0 || !isdigit ((unsigned char) *p))
+  {
+    size_t i;
+
+    for (i = 0; prefix[i] != '\0'; i++)
+      if (toupper ((unsigned char) s[i])
+	  != toupper ((unsigned char) prefix[i]))
+	return false;
+  }
+  if (!isdigit ((unsigned char) *p))
     return false;
   while (isdigit ((unsigned char) *p))
     {
@@ -261,7 +277,6 @@ cuda_parse_mem (char *s, struct cuda_operand *op, const char *tok)
   op->reg = ~0U;
   op->imm = 0;
   op->width = 0;
-  op->flags = 0;
   s = cuda_trim (s);
   if (*s == '\0')
     {
@@ -448,11 +463,11 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
       s++;
       op->flags |= CUDA_OPF_ABSOLUTE;
     }
-  while (*s == '~'
+  while (*s == '~' || *s == '!'
 	 || (*s == '-' && s[1] != '\0'
 	     && !isdigit ((unsigned char) s[1]) && s[1] != '.'))
     {
-      op->flags |= (*s == '~' ? CUDA_OPF_COMPLEMENT : CUDA_OPF_NEGATE);
+      op->flags |= (*s == '-' ? CUDA_OPF_NEGATE : CUDA_OPF_COMPLEMENT);
       s++;
     }
 
@@ -561,6 +576,8 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
 	  op->flags |= CUDA_OPF_FLOAT;
 	  return true;
 	}
+      cuda_op_error (tok, _("malformed floating-point immediate"));
+      return false;
     }
   else if (((s[0] == 'R' || s[0] == 'P' || s[0] == 'B')
 	    && isdigit ((unsigned char) s[1]))
@@ -573,11 +590,9 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
   else if (isalpha ((unsigned char) *s) || *s == '_' || *s == '.'
 	   || *s == '$')
     {
-      /* The encoder does not emit relocations yet; keep the diagnostic
-	 instead of crashing in the fixup path.  */
-      cuda_op_error (tok, _("symbolic operand is not supported by the "
-			    "SASS encoder yet"));
-      return false;
+      op->kind = CUDA_OP_SYMBOL;
+      op->name = xstrdup (s);
+      return true;
     }
   else
     {
@@ -613,6 +628,7 @@ cuda_parse_guard (char **pp, struct cuda_insn_request *req)
 
   req->guard = 7;
   req->guard_neg = 0;
+  req->guard_uniform = 0;
   while (isblank ((unsigned char) *p))
     p++;
   if (*p != '@')
@@ -626,10 +642,33 @@ cuda_parse_guard (char **pp, struct cuda_insn_request *req)
       req->guard_neg = 1;
       p++;
     }
-  if (strncmp (p, "PT", 2) == 0)
+  if (toupper ((unsigned char) p[0]) == 'P'
+      && toupper ((unsigned char) p[1]) == 'T')
     {
       req->guard = 7;
       p += 2;
+    }
+  else if (toupper ((unsigned char) p[0]) == 'U'
+	   && toupper ((unsigned char) p[1]) == 'P'
+	   && toupper ((unsigned char) p[2]) == 'T')
+    {
+      req->guard = 7;
+      req->guard_uniform = 1;
+      p += 3;
+    }
+  else if (toupper ((unsigned char) p[0]) == 'U'
+	   && toupper ((unsigned char) p[1]) == 'P'
+	   && isdigit ((unsigned char) p[2]))
+    {
+      const char *rest;
+      if (!cuda_parse_reg (p, "UP", 7, &r, &rest))
+	{
+	  as_bad (_("invalid uniform predicate guard"));
+	  return false;
+	}
+      req->guard = r;
+      req->guard_uniform = 1;
+      p = (char *) rest;
     }
   else
     {
@@ -680,8 +719,9 @@ cuda_dump_parsed (const struct cuda_insn_request *req)
 {
   unsigned int i;
 
-  printf ("cuda: mnemonic=%s mach=%u guard=%u neg=%u nops=%u\n",
-	  req->mnemonic, req->mach, req->guard, req->guard_neg, req->nops);
+  printf ("cuda: mnemonic=%s mach=%u guard=%u neg=%u uniform=%u nops=%u\n",
+	  req->mnemonic, req->mach, req->guard, req->guard_neg,
+	  req->guard_uniform, req->nops);
   for (i = 0; i < req->nops; i++)
     {
       const struct cuda_operand *op = &req->ops[i];
@@ -737,6 +777,7 @@ md_assemble (char *str)
   char *line;
   char *p;
   struct cuda_insn_request req;
+  char *orig_mnemonic = NULL;
   unsigned int i;
 
   line = xstrdup (str);
@@ -772,8 +813,10 @@ md_assemble (char *str)
     p++;
   if (*p != '\0')
     *p++ = '\0';
+  orig_mnemonic = xstrdup (req.mnemonic);
   /* Gas folds mnemonics to lower case in most contexts, but not after a
-     guard.  Canonicalise here so the encoder sees one spelling.  */
+     guard.  Canonicalise here so the encoder sees one spelling; keep the
+     original for diagnostics.  */
   {
     char *q;
     for (q = (char *) req.mnemonic; *q != '\0'; q++)
@@ -817,7 +860,18 @@ md_assemble (char *str)
 	  return;
 	}
       if (*p == ',')
-	*p++ = '\0';
+	{
+	  char *q;
+	  *p++ = '\0';
+	  q = p;
+	  while (isblank ((unsigned char) *q))
+	    q++;
+	  if (*q == '\0' || *q == ';')
+	    {
+	      cuda_op_error (q, _("trailing comma in operand list"));
+	      goto fail;
+	    }
+	}
       else
 	{
 	  char *end = p;
@@ -829,10 +883,15 @@ md_assemble (char *str)
 	}
       start = cuda_trim (start);
       if (*start == '\0')
-	continue;
+	{
+	  cuda_op_error (start, _("empty operand"));
+	  goto fail;
+	}
       if (req.nops >= CUDA_MAX_OPERANDS)
 	{
-	  as_bad (_("too many operands (maximum %u)"), CUDA_MAX_OPERANDS);
+	  as_bad (_("too many operands (maximum %u) at column %ld"),
+		  CUDA_MAX_OPERANDS,
+		  (long) (start - cuda_stmt_start) + 1);
 	  goto fail;
 	}
       if (!cuda_parse_operand (start, &req.ops[req.nops]))
@@ -848,7 +907,8 @@ md_assemble (char *str)
 
   if (cuda_encode_insn == NULL)
     {
-      as_bad (_("no SASS encoder linked for `%s'"), req.mnemonic);
+      as_bad (_("no SASS encoder linked for `%s' at column %ld"),
+	      orig_mnemonic, (long) (req.mnemonic - cuda_stmt_start) + 1);
       goto fail;
     }
   {
@@ -867,6 +927,12 @@ md_assemble (char *str)
 	as_bad (_("encoder returned an invalid instruction length"));
 	goto fail;
       }
+    if (res.nrelocs > sizeof (res.relocs) / sizeof (res.relocs[0]))
+      {
+	as_bad (_("encoder requested too many relocations (%u)"),
+		res.nrelocs);
+	goto fail;
+      }
     out = frag_more (res.len);
     memcpy (out, res.bytes, res.len);
     for (i = 0; i < res.nrelocs; i++)
@@ -881,14 +947,19 @@ md_assemble (char *str)
 	    as_bad (_("encoder requested a relocation for a non-symbol operand"));
 	    goto fail;
 	  }
-	if (r->offset + (r->size != 0 ? r->size : 4) > res.len)
-	  {
-	    as_bad (_("encoder requested a relocation outside the instruction"));
-	    goto fail;
-	  }
+	{
+	  unsigned int size = r->size != 0 ? r->size : 4;
+
+	  if (size > res.len || r->offset > res.len - size)
+	    {
+	      as_bad (_("encoder requested a relocation outside the instruction"));
+	      goto fail;
+	    }
+	}
 	sym = symbol_find_or_make ((char *) req.ops[r->op_index].name);
 	fix_new (frag_now, out - frag_now->fr_literal + r->offset,
-		 r->size != 0 ? r->size : 4, sym, 0, false, r->type);
+		 r->size != 0 ? r->size : 4, sym, r->addend,
+		 r->pcrel != 0, r->type);
       }
   }
 
@@ -896,6 +967,7 @@ md_assemble (char *str)
   for (i = 0; i < req.nops; i++)
     if (req.ops[i].name != NULL)
       free ((char *) req.ops[i].name);
+  free (orig_mnemonic);
   free (line);
   return;
 
@@ -903,6 +975,7 @@ md_assemble (char *str)
   for (i = 0; i < req.nops; i++)
     if (req.ops[i].name != NULL)
       free ((char *) req.ops[i].name);
+  free (orig_mnemonic);
   free (line);
 }
 
