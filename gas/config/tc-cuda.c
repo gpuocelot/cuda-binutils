@@ -8,10 +8,10 @@
    the Free Software Foundation; either version 3, or (at your option)
    any later version.
 
-   GAS is distributed in the hope that it will be useful, but WITHOUT
-   ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
-   or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public
-   License for more details.
+   GAS is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License for more details.
 
    You should have received a copy of the GNU General Public License
    along with GAS; see the file COPYING.  If not, write to the Free
@@ -22,7 +22,11 @@
 #include "subsegs.h"
 #include "elf/common.h"
 #include "elf/nvidia.h"
+#include "tc-cuda.h"
 #include <ctype.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <string.h>
 
 const char comment_chars[]        = "#";
 const char line_comment_chars[]   = "#";
@@ -38,15 +42,11 @@ static unsigned int cuda_mach = 0;
 static bool cuda_mach_from_option = false;
 static bool cuda_mach_from_directive = false;
 
-/* A future opcodes/gas encoder provides this entry point.  It receives
-   the mnemonic (without a guard), the operand string, the SM number,
-   and fills BUF/LEN or returns false with an error in ERR.  Keeping it
-   weak lets the target skeleton build before the encoders land.  */
-typedef bool cuda_encode_fn (const char *, const char *, unsigned int,
-			     char *, unsigned int *, const char **);
-extern bool cuda_encode_insn (const char *, const char *, unsigned int,
-			      char *, unsigned int *, const char **)
-  __attribute__ ((weak));
+/* Print the parsed instruction instead of calling the encoder.  */
+static bool cuda_dump_operands = false;
+
+/* Start of the statement being parsed, for column diagnostics.  */
+static const char *cuda_stmt_start;
 
 const char *
 cuda_target_format (void)
@@ -134,6 +134,572 @@ cuda_elf_final_processing (void)
 {
 }
 
+/* ------------------------------------------------------------------ */
+/* Operand parsing.  The front-end accepts the canonical text printed
+   by the disassembler: guards, R/UR/P/PT, c[bank][ofs], [Rn+off],
+   desc[URn][Rn.N], SR_ names, barrier ids and symbolic targets.  */
+
+static const char *
+cuda_kind_name (enum cuda_operand_kind kind)
+{
+  switch (kind)
+    {
+    case CUDA_OP_GPR:	return "gpr";
+    case CUDA_OP_UGPR:	return "ugpr";
+    case CUDA_OP_PRED:	return "pred";
+    case CUDA_OP_UPRED:	return "upred";
+    case CUDA_OP_IMM:	return "imm";
+    case CUDA_OP_MEM:	return "mem";
+    case CUDA_OP_CBANK:	return "cbank";
+    case CUDA_OP_DESC:	return "desc";
+    case CUDA_OP_TMEM:	return "tmem";
+    case CUDA_OP_VECTOR:	return "vector";
+    case CUDA_OP_SYSREG:	return "sysreg";
+    case CUDA_OP_BARRIER:	return "barrier";
+    case CUDA_OP_SYMBOL:	return "symbol";
+    case CUDA_OP_STRING:	return "string";
+    }
+  return "?";
+}
+
+static void
+cuda_op_error (const char *tok, const char *fmt, ...)
+{
+  char msg[200];
+  va_list ap;
+
+  va_start (ap, fmt);
+  vsnprintf (msg, sizeof (msg), fmt, ap);
+  va_end (ap);
+  as_bad (_("operand `%s' at column %ld: %s"), tok,
+	  cuda_stmt_start != NULL ? (long) (tok - cuda_stmt_start) + 1 : 0,
+	  msg);
+}
+
+static char *
+cuda_trim (char *s)
+{
+  char *e;
+
+  while (*s != '\0' && isspace ((unsigned char) *s))
+    s++;
+  e = s + strlen (s);
+  while (e > s && isspace ((unsigned char) e[-1]))
+    *--e = '\0';
+  return s;
+}
+
+static bool
+cuda_parse_long (const char *s, long long *out)
+{
+  char *end;
+  long long v;
+
+  if (*s == '\0')
+    return false;
+  errno = 0;
+  v = strtoll (s, &end, 0);
+  if (errno != 0 || *end != '\0')
+    return false;
+  *out = v;
+  return true;
+}
+
+static bool
+cuda_parse_reg (const char *s, const char *prefix, unsigned int max,
+		unsigned int *out, const char **rest)
+{
+  const char *p = s + strlen (prefix);
+  unsigned long v = 0;
+
+  if (strncmp (s, prefix, strlen (prefix)) != 0 || !isdigit ((unsigned char) *p))
+    return false;
+  while (isdigit ((unsigned char) *p))
+    {
+      v = v * 10 + (*p - '0');
+      if (v > max)
+	return false;
+      p++;
+    }
+  if (*p != '\0' && *p != '.' && *p != '+'
+      && *p != '-' && *p != ']' && !isspace ((unsigned char) *p))
+    return false;
+  *out = (unsigned int) v;
+  *rest = p;
+  return true;
+}
+
+/* Parse a memory expression inside brackets.  */
+static bool
+cuda_parse_mem (char *s, struct cuda_operand *op, const char *tok)
+{
+  unsigned int r;
+  const char *rest;
+  long long off = 0;
+  char sign = 0;
+
+  op->reg = ~0U;
+  op->imm = 0;
+  op->width = 0;
+  op->flags = 0;
+  s = cuda_trim (s);
+  if (*s == '\0')
+    {
+      cuda_op_error (tok, _("empty memory operand"));
+      return false;
+    }
+
+  if (cuda_parse_reg (s, "UR", 63, &r, &rest))
+    {
+      op->reg = r;
+      op->flags |= CUDA_OPF_UNIFORM;
+      s = (char *) rest;
+    }
+  else if (cuda_parse_reg (s, "R", 255, &r, &rest))
+    {
+      op->reg = r;
+      s = (char *) rest;
+    }
+  else
+    {
+      long long addr;
+      if (!cuda_parse_long (s, &addr))
+	{
+	  cuda_op_error (tok, _("memory operand needs a register or an absolute address"));
+	  return false;
+	}
+      op->imm = addr;
+      op->kind = CUDA_OP_MEM;
+      return true;
+    }
+
+  if (*s == '.')
+    {
+      char *end;
+      s++;
+      op->width = (unsigned int) strtoul (s, &end, 10);
+      if (*end != '\0' && *end != '+' && *end != '-')
+	{
+	  cuda_op_error (tok, _("invalid width suffix"));
+	  return false;
+	}
+      s = end;
+    }
+
+  if (*s == '+' || *s == '-')
+    {
+      sign = *s++;
+      if (*s == '-' && sign == '+')	/* [R2+-0x10], as printed  */
+	{
+	  sign = '-';
+	  s++;
+	}
+      if (!cuda_parse_long (s, &off))
+	{
+	  cuda_op_error (tok, _("memory offset is not a constant"));
+	  return false;
+	}
+      if (sign == '-')
+	off = -off;
+    }
+  else if (*s != '\0')
+    {
+      cuda_op_error (tok, _("unexpected text after memory base register"));
+      return false;
+    }
+
+  op->imm = off;
+  op->kind = CUDA_OP_MEM;
+  return true;
+}
+
+static bool
+cuda_parse_cbank (char *s, struct cuda_operand *op, const char *tok)
+{
+  char *close, *inner, *next;
+  long long bank;
+
+  memset (op, 0, sizeof (*op));
+  op->reg = ~0U;
+  op->bank = ~0U;
+  s = cuda_trim (s + 2);		/* skip "c["  */
+  close = strchr (s, ']');
+  if (close == NULL)
+    {
+      cuda_op_error (tok, _("missing ] in constant bank"));
+      return false;
+    }
+  *close = '\0';
+  if (!cuda_parse_long (cuda_trim (s), &bank) || bank < 0 || bank > 63)
+    {
+      cuda_op_error (tok, _("constant bank must be 0..63"));
+      return false;
+    }
+  next = cuda_trim (close + 1);
+  if (*next != '[')
+    {
+      cuda_op_error (tok, _("missing [offset] after constant bank"));
+      return false;
+    }
+  inner = cuda_trim (next + 1);
+  close = strchr (inner, ']');
+  if (close == NULL)
+    {
+      cuda_op_error (tok, _("missing ] after constant bank offset"));
+      return false;
+    }
+  *close = '\0';
+  if (!cuda_parse_mem (inner, op, tok))
+    return false;
+  op->kind = CUDA_OP_CBANK;
+  op->bank = (unsigned int) bank;
+  return true;
+}
+
+static bool
+cuda_parse_desc (char *s, struct cuda_operand *op, const char *tok)
+{
+  char *close, *inner;
+  unsigned int ureg;
+  const char *rest;
+
+  memset (op, 0, sizeof (*op));
+  op->reg = ~0U;
+  op->bank = ~0U;
+  s = cuda_trim (s + 5);		/* skip "desc["  */
+  if (!cuda_parse_reg (s, "UR", 63, &ureg, &rest))
+    {
+      cuda_op_error (tok, _("descriptor needs a uniform register base"));
+      return false;
+    }
+  op->ureg = ureg;
+  close = strchr ((char *) rest, ']');
+  if (close == NULL)
+    {
+      cuda_op_error (tok, _("missing ] after descriptor register"));
+      return false;
+    }
+  inner = cuda_trim (close + 1);
+  if (*inner != '[')
+    {
+      cuda_op_error (tok, _("missing [address] after descriptor register"));
+      return false;
+    }
+  inner = cuda_trim (inner + 1);
+  close = strchr (inner, ']');
+  if (close == NULL)
+    {
+      cuda_op_error (tok, _("missing ] after descriptor address"));
+      return false;
+    }
+  *close = '\0';
+  if (!cuda_parse_mem (inner, op, tok))
+    return false;
+  op->kind = CUDA_OP_DESC;
+  return true;
+}
+
+static bool
+cuda_parse_operand (char *tok, struct cuda_operand *op)
+{
+  unsigned int r;
+  const char *rest = NULL;
+  long long v;
+  char *s = cuda_trim (tok);
+
+  memset (op, 0, sizeof (*op));
+  op->reg = ~0U;
+  op->bank = ~0U;
+  if (*s == '\0')
+    {
+      cuda_op_error (tok, _("empty operand"));
+      return false;
+    }
+
+  if (*s == '|')
+    {
+      char *end = s + strlen (s) - 1;
+      if (end <= s || *end != '|')
+	{
+	  cuda_op_error (tok, _("unterminated |...| operand"));
+	  return false;
+	}
+      *end = '\0';
+      s++;
+      op->flags |= CUDA_OPF_ABSOLUTE;
+    }
+  while (*s == '~'
+	 || (*s == '-' && s[1] != '\0'
+	     && !isdigit ((unsigned char) s[1]) && s[1] != '.'))
+    {
+      op->flags |= (*s == '~' ? CUDA_OPF_COMPLEMENT : CUDA_OPF_NEGATE);
+      s++;
+    }
+
+  if (strncmp (s, "c[", 2) == 0)
+    return cuda_parse_cbank (s, op, tok);
+  if (strncmp (s, "desc[", 5) == 0)
+    return cuda_parse_desc (s, op, tok);
+  if (*s == '[')
+    {
+      char *close = strrchr (s, ']');
+      if (close == NULL || close[1] != '\0')
+	{
+	  cuda_op_error (tok, _("unterminated memory operand"));
+	  return false;
+	}
+      *close = '\0';
+      return cuda_parse_mem (s + 1, op, tok);
+    }
+  if (strncmp (s, "tmem[", 5) == 0 || strncmp (s, "vec[", 4) == 0)
+    {
+      op->kind = (s[0] == 't' ? CUDA_OP_TMEM : CUDA_OP_VECTOR);
+      op->name = xstrdup (s);
+      return true;
+    }
+
+  if (strcmp (s, "RZ") == 0)
+    {
+      op->kind = CUDA_OP_GPR;
+      op->reg = 255;
+      return true;
+    }
+  if (strcmp (s, "URZ") == 0)
+    {
+      op->kind = CUDA_OP_UGPR;
+      op->reg = 63;
+      op->flags |= CUDA_OPF_UNIFORM;
+      return true;
+    }
+  if (strcmp (s, "PT") == 0)
+    {
+      op->kind = CUDA_OP_PRED;
+      op->reg = 7;
+      return true;
+    }
+  if (strcmp (s, "UPT") == 0)
+    {
+      op->kind = CUDA_OP_UPRED;
+      op->reg = 7;
+      op->flags |= CUDA_OPF_UNIFORM;
+      return true;
+    }
+  if (strncmp (s, "SR_", 3) == 0 || strcmp (s, "SRZ") == 0)
+    {
+      op->kind = CUDA_OP_SYSREG;
+      op->name = xstrdup (s);
+      return true;
+    }
+  if (cuda_parse_reg (s, "UR", 63, &r, &rest))
+    {
+      op->kind = CUDA_OP_UGPR;
+      op->reg = r;
+      op->flags |= CUDA_OPF_UNIFORM;
+    }
+  else if (cuda_parse_reg (s, "UP", 7, &r, &rest))
+    {
+      op->kind = CUDA_OP_UPRED;
+      op->reg = r;
+      op->flags |= CUDA_OPF_UNIFORM;
+    }
+  else if (cuda_parse_reg (s, "R", 255, &r, &rest))
+    {
+      op->kind = CUDA_OP_GPR;
+      op->reg = r;
+    }
+  else if (cuda_parse_reg (s, "P", 7, &r, &rest))
+    {
+      op->kind = CUDA_OP_PRED;
+      op->reg = r;
+    }
+  else if (cuda_parse_reg (s, "B", 15, &r, &rest)
+	   && (*rest == '\0' || isspace ((unsigned char) *rest)))
+    {
+      op->kind = CUDA_OP_BARRIER;
+      op->reg = r;
+      return true;
+    }
+  else if (cuda_parse_long (s, &v))
+    {
+      op->kind = CUDA_OP_IMM;
+      op->imm = v;
+      return true;
+    }
+  else if ((*s == '.' || isdigit ((unsigned char) *s)
+	    || ((*s == '+' || *s == '-')
+		&& (isdigit ((unsigned char) s[1]) || s[1] == '.')))
+	   && (strchr (s, '.') != NULL || strchr (s, 'e') != NULL
+	       || strchr (s, 'E') != NULL)
+	   && strncmp (s, "0x", 2) != 0 && strncmp (s, "0X", 2) != 0)
+    {
+      char *end;
+      double d = strtod (s, &end);
+      if (*end == '\0')
+	{
+	  op->kind = CUDA_OP_IMM;
+	  op->fimm = d;
+	  op->flags |= CUDA_OPF_FLOAT;
+	  return true;
+	}
+    }
+  else if (((s[0] == 'R' || s[0] == 'P' || s[0] == 'B')
+	    && isdigit ((unsigned char) s[1]))
+	   || (s[0] == 'U' && (s[1] == 'R' || s[1] == 'P')
+	       && isdigit ((unsigned char) s[2])))
+    {
+      cuda_op_error (tok, _("invalid register or register number out of range"));
+      return false;
+    }
+  else if (isalpha ((unsigned char) *s) || *s == '_' || *s == '.'
+	   || *s == '$')
+    {
+      op->kind = CUDA_OP_SYMBOL;
+      op->name = xstrdup (s);
+      return true;
+    }
+  else
+    {
+      cuda_op_error (tok, _("unrecognised operand syntax"));
+      return false;
+    }
+
+  /* A register may carry a width suffix such as R2.64.  */
+  if (*rest == '.')
+    {
+      char *end;
+      op->width = (unsigned int) strtoul (rest + 1, &end, 10);
+      if (*end != '\0')
+	{
+	  cuda_op_error (tok, _("invalid width suffix on register"));
+	  return false;
+	}
+    }
+  else if (*rest != '\0')
+    {
+      cuda_op_error (tok, _("unexpected text after register"));
+      return false;
+    }
+  return true;
+}
+
+/* Parse an optional leading guard.  */
+static bool
+cuda_parse_guard (char **pp, struct cuda_insn_request *req)
+{
+  char *p = *pp;
+  unsigned int r;
+
+  req->guard = 7;
+  req->guard_neg = 0;
+  while (isblank ((unsigned char) *p))
+    p++;
+  if (*p != '@')
+    {
+      *pp = p;
+      return true;
+    }
+  p++;
+  if (*p == '!')
+    {
+      req->guard_neg = 1;
+      p++;
+    }
+  if (strncmp (p, "PT", 2) == 0)
+    {
+      req->guard = 7;
+      p += 2;
+    }
+  else
+    {
+      const char *rest;
+      if (!cuda_parse_reg (p, "P", 7, &r, &rest))
+	{
+	  as_bad (_("invalid predicate guard at column %ld"),
+		  cuda_stmt_start != NULL ? (long) (p - cuda_stmt_start) + 1 : 0);
+	  return false;
+	}
+      req->guard = r;
+      p = (char *) rest;
+    }
+  if (*p != '\0' && !isspace ((unsigned char) *p))
+    {
+      as_bad (_("unexpected text after predicate guard"));
+      return false;
+    }
+  *pp = p;
+  return true;
+}
+
+static void
+cuda_strip_comments (char *s)
+{
+  char *r = s, *w = s;
+
+  while (*r != '\0')
+    {
+      if (r[0] == '/' && r[1] == '/')
+	break;
+      if (r[0] == '/' && r[1] == '*')
+	{
+	  r += 2;
+	  while (*r != '\0' && !(r[0] == '*' && r[1] == '/'))
+	    r++;
+	  if (*r != '\0')
+	    r += 2;
+	  continue;
+	}
+      *w++ = *r++;
+    }
+  *w = '\0';
+}
+
+static void
+cuda_dump_parsed (const struct cuda_insn_request *req)
+{
+  unsigned int i;
+
+  printf ("cuda: mnemonic=%s mach=%u guard=%u neg=%u nops=%u\n",
+	  req->mnemonic, req->mach, req->guard, req->guard_neg, req->nops);
+  for (i = 0; i < req->nops; i++)
+    {
+      const struct cuda_operand *op = &req->ops[i];
+      printf ("cuda: op%u kind=%s reg=%u ureg=%u bank=%d width=%u flags=0x%x"
+	      " imm=%lld fimm=%.17g name=%s\n",
+	      i, cuda_kind_name (op->kind), op->reg, op->ureg,
+	      op->bank == ~0U ? -1 : (int) op->bank, op->width, op->flags,
+	      op->imm, op->fimm, op->name != NULL ? op->name : "-");
+    }
+  fflush (stdout);
+}
+
+static bool
+cuda_is_cuda_reloc (bfd_reloc_code_real_type type)
+{
+  switch (type)
+    {
+    case BFD_RELOC_CUDA_32:
+    case BFD_RELOC_CUDA_64:
+    case BFD_RELOC_CUDA_32_PCREL:
+    case BFD_RELOC_CUDA_ABS24_40:
+    case BFD_RELOC_CUDA_ABS47_34:
+    case BFD_RELOC_CUDA_ABS55_16_34:
+    case BFD_RELOC_CUDA_FUNC_DESC_32:
+    case BFD_RELOC_CUDA_FUNC_DESC_64:
+    case BFD_RELOC_CUDA_CALL:
+    case BFD_RELOC_CUDA_PCREL_IMM24_26:
+    case BFD_RELOC_CUDA_PCREL_IMM24_23:
+    case BFD_RELOC_CUDA_ABS24_26:
+    case BFD_RELOC_CUDA_ABS24_23:
+    case BFD_RELOC_CUDA_32_LO:
+    case BFD_RELOC_CUDA_32_HI:
+      return true;
+    default:
+      return false;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+
 void
 md_begin (void)
 {
@@ -146,47 +712,173 @@ md_begin (void)
 void
 md_assemble (char *str)
 {
-  char *p = str;
-  char *mnemonic;
-  char *operands;
-  char buf[16];
-  unsigned int len = 0;
-  const char *err = NULL;
+  char *line;
+  char *p;
+  struct cuda_insn_request req;
+  unsigned int i;
 
+  line = xstrdup (str);
+  cuda_strip_comments (line);
+  p = cuda_trim (line);
+  cuda_stmt_start = line;
+  if (*p == '\0')
+    {
+      free (line);
+      return;
+    }
+
+  memset (&req, 0, sizeof (req));
+  if (!cuda_parse_guard (&p, &req))
+    {
+      free (line);
+      return;
+    }
   while (isblank ((unsigned char) *p))
     p++;
   if (*p == '\0' || *p == ';')
-    return;
+    {
+      free (line);
+      return;
+    }
 
-  {
-    char *start = p;
-    while (*p != '\0' && !isspace ((unsigned char) *p) && *p != ';')
-      p++;
-    mnemonic = xstrndup (start, p - start);
-  }
-  while (isblank ((unsigned char) *p))
+  req.mnemonic = p;
+  while (*p != '\0' && !isspace ((unsigned char) *p)
+	 && *p != ';' && *p != ',')
     p++;
-  operands = p;
+  if (*p != '\0')
+    *p++ = '\0';
+  /* Gas folds mnemonics to lower case in most contexts, but not after a
+     guard.  Canonicalise here so the encoder sees one spelling.  */
+  {
+    char *q;
+    for (q = (char *) req.mnemonic; *q != '\0'; q++)
+      *q = tolower ((unsigned char) *q);
+  }
+  req.mach = cuda_mach;
+  if (req.mnemonic[0] == '\0')
+    {
+      as_bad (_("missing instruction mnemonic"));
+      free (line);
+      return;
+    }
+
+  /* Split operands at top-level commas.  */
+  while (1)
+    {
+      char *start;
+      int depth = 0;
+
+      while (isblank ((unsigned char) *p))
+	p++;
+      if (*p == '\0' || *p == ';')
+	break;
+      start = p;
+      while (*p != '\0')
+	{
+	  if (*p == '[')
+	    depth++;
+	  else if (*p == ']')
+	    depth--;
+	  else if (*p == ',' && depth == 0)
+	    break;
+	  else if (*p == ';' && depth == 0)
+	    break;
+	  p++;
+	}
+      if (depth != 0)
+	{
+	  as_bad (_("unbalanced brackets in operand list"));
+	  free (line);
+	  return;
+	}
+      if (*p == ',')
+	*p++ = '\0';
+      else
+	{
+	  char *end = p;
+	  while (*p != '\0' && *p != ';')
+	    p++;
+	  if (*p == ';')
+	    *p = '\0';
+	  (void) end;
+	}
+      start = cuda_trim (start);
+      if (*start == '\0')
+	continue;
+      if (req.nops >= CUDA_MAX_OPERANDS)
+	{
+	  as_bad (_("too many operands (maximum %u)"), CUDA_MAX_OPERANDS);
+	  goto fail;
+	}
+      if (!cuda_parse_operand (start, &req.ops[req.nops]))
+	goto fail;
+      req.nops++;
+    }
+
+  if (cuda_dump_operands)
+    {
+      cuda_dump_parsed (&req);
+      goto done;
+    }
 
   if (cuda_encode_insn == NULL)
     {
-      as_bad (_("no SASS encoder linked for `%s'"), mnemonic);
-      free (mnemonic);
-      return;
+      as_bad (_("no SASS encoder linked for `%s'"), req.mnemonic);
+      goto fail;
     }
-  if (!cuda_encode_insn (mnemonic, operands, cuda_mach, buf, &len, &err))
-    {
-      as_bad ("%s", err != NULL ? err : _("cannot encode instruction"));
-      free (mnemonic);
-      return;
-    }
-  free (mnemonic);
-  if (len == 0 || len > sizeof (buf))
-    {
-      as_bad (_("encoder returned an invalid instruction length"));
-      return;
-    }
-  memcpy (frag_more (len), buf, len);
+  {
+    struct cuda_encode_result res;
+    const char *err = NULL;
+    char *out;
+
+    memset (&res, 0, sizeof (res));
+    if (!cuda_encode_insn (&req, &res, &err))
+      {
+	as_bad ("%s", err != NULL ? err : _("cannot encode instruction"));
+	goto fail;
+      }
+    if (res.len == 0 || res.len > sizeof (res.bytes))
+      {
+	as_bad (_("encoder returned an invalid instruction length"));
+	goto fail;
+      }
+    out = frag_more (res.len);
+    memcpy (out, res.bytes, res.len);
+    for (i = 0; i < res.nrelocs; i++)
+      {
+	const struct cuda_reloc_request *r = &res.relocs[i];
+	symbolS *sym;
+
+	if (r->op_index >= req.nops
+	    || req.ops[r->op_index].kind != CUDA_OP_SYMBOL
+	    || req.ops[r->op_index].name == NULL)
+	  {
+	    as_bad (_("encoder requested a relocation for a non-symbol operand"));
+	    goto fail;
+	  }
+	if (r->offset + (r->size != 0 ? r->size : 4) > res.len)
+	  {
+	    as_bad (_("encoder requested a relocation outside the instruction"));
+	    goto fail;
+	  }
+	sym = symbol_find_or_make ((char *) req.ops[r->op_index].name);
+	fix_new (frag_now, out - frag_now->fr_literal + r->offset,
+		 r->size != 0 ? r->size : 4, sym, 0, false, r->type);
+      }
+  }
+
+ done:
+  for (i = 0; i < req.nops; i++)
+    if (req.ops[i].name != NULL)
+      free ((char *) req.ops[i].name);
+  free (line);
+  return;
+
+ fail:
+  for (i = 0; i < req.nops; i++)
+    if (req.ops[i].name != NULL)
+      free ((char *) req.ops[i].name);
+  free (line);
 }
 
 /* Round a section size up to its alignment.  */
@@ -199,7 +891,9 @@ md_section_align (segT segment, valueT size)
   return (size + ((valueT) 1 << align) - 1) & ~(((valueT) 1 << align) - 1);
 }
 
-/* Apply a fixup whose symbol is already resolved.  */
+/* Apply a fixup whose symbol is already resolved.  CUDA relocations are
+   always kept for the device linker/loader; ordinary data fixups are
+   resolved here.  */
 
 void
 md_apply_fix (fixS *fixP, valueT *valP, segT seg ATTRIBUTE_UNUSED)
@@ -207,6 +901,11 @@ md_apply_fix (fixS *fixP, valueT *valP, segT seg ATTRIBUTE_UNUSED)
   char *where;
   valueT val = *valP;
 
+  if (cuda_is_cuda_reloc (fixP->fx_r_type))
+    {
+      fixP->fx_done = 0;
+      return;
+    }
   if (fixP->fx_addsy != NULL && !S_IS_DEFINED (fixP->fx_addsy))
     return;
 
@@ -259,7 +958,8 @@ tc_gen_reloc (asection *section ATTRIBUTE_UNUSED, fixS *fixP)
 enum options
 {
   OPTION_64 = OPTION_MD_BASE,
-  OPTION_32
+  OPTION_32,
+  OPTION_DUMP_OPERANDS
 };
 
 const char md_shortopts[] = "m:";
@@ -268,6 +968,7 @@ const struct option md_longopts[] =
 {
   { "64", no_argument, NULL, OPTION_64 },
   { "32", no_argument, NULL, OPTION_32 },
+  { "dump-operands", no_argument, NULL, OPTION_DUMP_OPERANDS },
   { NULL, no_argument, NULL, 0 }
 };
 
@@ -299,14 +1000,16 @@ md_parse_option (int c, const char *arg)
     case OPTION_32:
       cuda_64bit = false;
       return 1;
+    case OPTION_DUMP_OPERANDS:
+      cuda_dump_operands = true;
+      return 1;
     default:
       return 0;
     }
 }
 
-/* Generic expression fallbacks required by gas.  The SASS operands are
-   parsed by the encoder, not by gas' expression parser, so these are
-   deliberately minimal.  */
+/* Generic expression fallbacks required by gas.  SASS operands are
+   parsed by this front-end, not by gas' expression parser.  */
 
 void
 md_operand (expressionS *exp)
@@ -358,7 +1061,8 @@ md_show_usage (FILE *stream)
   fprintf (stream, _("\
 CUDA SASS options:\n\
   -m sm_XX                    select the SASS machine (sm_80, sm_86, ...)\n\
-  --64 | --32                 select the cubin ELF class\n"));
+  --64 | --32                 select the cubin ELF class\n\
+  --dump-operands             print the parsed operand request and emit nothing\n"));
 }
 
 const pseudo_typeS md_pseudo_table[] =

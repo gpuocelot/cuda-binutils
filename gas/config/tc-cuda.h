@@ -1,4 +1,4 @@
-/* tc-cuda.h -- Header file for the NVIDIA CUDA SASS assembler.
+/* tc-cuda.h -- operand interface for the NVIDIA CUDA SASS assembler.
    Copyright (C) 2026 Free Software Foundation, Inc.
 
    This file is part of GAS, the GNU Assembler.
@@ -8,15 +8,20 @@
    the Free Software Foundation; either version 3, or (at your option)
    any later version.
 
-   GAS is distributed in the hope that it will be useful, but WITHOUT
-   ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
-   or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public
-   License for more details.
+   GAS is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License for more details.
 
    You should have received a copy of the GNU General Public License
    along with GAS; see the file COPYING.  If not, write to the Free
    Software Foundation, 51 Franklin Street - Fifth Floor, Boston, MA
    02110-1301, USA.  */
+
+#ifndef TC_CUDA_H
+#define TC_CUDA_H 1
+
+#include "bfd.h"
 
 #define TC_CUDA
 
@@ -49,3 +54,93 @@ extern void cuda_elf_final_processing (void);
 
 /* Values passed to md_apply_fix do not include the symbol value.  */
 #define MD_APPLY_SYM_VALUE(FIX) 0
+
+/* Operand kinds understood by the SASS encoders.  The names follow the
+   printed forms: GPR/UGPR (uniform), predicates, immediates, memory,
+   constant banks, descriptors, TMEM/vector operands, special registers,
+   barrier ids and symbolic targets.  */
+
+enum cuda_operand_kind
+{
+  CUDA_OP_GPR = 0,
+  CUDA_OP_UGPR,
+  CUDA_OP_PRED,
+  CUDA_OP_UPRED,
+  CUDA_OP_IMM,
+  CUDA_OP_MEM,
+  CUDA_OP_CBANK,
+  CUDA_OP_DESC,
+  CUDA_OP_TMEM,
+  CUDA_OP_VECTOR,
+  CUDA_OP_SYSREG,
+  CUDA_OP_BARRIER,
+  CUDA_OP_SYMBOL,
+  CUDA_OP_STRING
+};
+
+/* Per-operand flags.  */
+#define CUDA_OPF_NEGATE     0x01	/* -Rn or -imm  */
+#define CUDA_OPF_COMPLEMENT 0x02	/* ~Rn / ~URn   */
+#define CUDA_OPF_ABSOLUTE   0x04	/* |Rn|         */
+#define CUDA_OPF_UNIFORM    0x08	/* operand lives in the uniform path  */
+#define CUDA_OPF_FLOAT      0x10	/* immediate is a floating-point value  */
+
+/* One parsed operand.  Only the fields relevant to KIND are meaningful;
+   REG is ~0U when a memory-like operand has no base register.  */
+struct cuda_operand
+{
+  enum cuda_operand_kind kind;
+  unsigned int reg;
+  unsigned int ureg;		/* DESC uniform base register  */
+  unsigned int bank;		/* CBANK bank, ~0U if unknown  */
+  long long imm;		/* immediate or memory offset  */
+  double fimm;			/* floating-point immediate  */
+  unsigned int width;		/* 32/64/128 when printed as .N  */
+  unsigned int flags;
+  const char *name;		/* SYSREG/SYMBOL/STRING text  */
+};
+
+#define CUDA_MAX_OPERANDS 12
+
+/* A parsed instruction.  MNEMONIC includes modifier suffixes as printed
+   by the disassembler; the guard is separate.  GUARD is 0..7 with 7
+   meaning PT (no guard); GUARD_NEG selects @!P.  */
+struct cuda_insn_request
+{
+  const char *mnemonic;
+  unsigned int mach;
+  unsigned int guard;
+  unsigned int guard_neg;
+  unsigned int nops;
+  struct cuda_operand ops[CUDA_MAX_OPERANDS];
+};
+
+/* A relocation the encoder wants gas to emit.  OP_INDEX names the
+   symbolic operand; OFFSET is the byte offset inside the instruction.  */
+struct cuda_reloc_request
+{
+  unsigned int op_index;
+  unsigned int offset;
+  unsigned int size;
+  bfd_reloc_code_real_type type;
+};
+
+struct cuda_encode_result
+{
+  unsigned char bytes[16];
+  unsigned int len;
+  unsigned int nrelocs;
+  struct cuda_reloc_request relocs[2];
+};
+
+/* The encoder entry point.  It is weak so that the target builds before
+   the encoder object is linked; GAS reports a clear error in that case.  */
+typedef bool cuda_encode_fn (const struct cuda_insn_request *,
+			     struct cuda_encode_result *,
+			     const char **);
+extern bool cuda_encode_insn (const struct cuda_insn_request *,
+			      struct cuda_encode_result *,
+			      const char **)
+  __attribute__ ((weak));
+
+#endif /* TC_CUDA_H */
