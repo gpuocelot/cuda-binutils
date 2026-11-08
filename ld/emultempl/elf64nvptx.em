@@ -8,6 +8,8 @@
 
 fragment <<EOF
 
+#include "lto-engine.h"
+
 extern void bfd_cuda_set_apply_relocs (bool);
 extern bool bfd_cuda_get_apply_relocs (void);
 
@@ -16,6 +18,31 @@ extern bool bfd_cuda_get_apply_relocs (void);
    Relocatable links (ld -r) never prune: every function may be
    referenced by another object.  */
 static bool cuda_dce = true;
+
+/* LTO: binutils owns the container, never the optimiser.  Bitcode
+   modules are handed to an external engine (libNVVM through a shim, or
+   llvm-link + llc) and the result is a PTX file.  Nothing from LLVM or
+   libNVVM is linked into ld.  */
+
+static enum lto_engine_kind cuda_lto_kind = LTO_ENGINE_AUTO;
+static const char *cuda_lto_path = NULL;
+static const char *cuda_lto_output = NULL;
+static char **cuda_lto_modules = NULL;
+static size_t cuda_lto_nmodules = 0;
+static size_t cuda_lto_alloc = 0;
+
+static void
+cuda_lto_add_module (const char *name)
+{
+  if (cuda_lto_nmodules == cuda_lto_alloc)
+    {
+      size_t want = cuda_lto_alloc ? cuda_lto_alloc * 2 : 8;
+      char **grown = xrealloc (cuda_lto_modules, want * sizeof (char *));
+      cuda_lto_modules = grown;
+      cuda_lto_alloc = want;
+    }
+  cuda_lto_modules[cuda_lto_nmodules++] = xstrdup (name);
+}
 
 /* elf.em defines this inside the block that is skipped when AFTER_OPEN is
    overridden.  Plugins are irrelevant for a cubin, but the entry must
@@ -148,9 +175,77 @@ gld${EMULATION_NAME}_after_open (void)
 extern bool bfd_cuda64_prune_unreachable (struct bfd_link_info *);
 extern bool bfd_cuda_prepare_debug_frame (struct bfd_link_info *);
 
+/* Run the external LTO engine over the collected bitcode modules.
+
+   This is the orchestration half of LTO: given N modules, produce one
+   PTX file or fail.  Wiring the PTX back into the cubin is the output
+   stage and lives elsewhere.  A relocatable link keeps its modules
+   untouched, because LTO is a whole-program step that belongs to the
+   final link.  */
+
+static void
+cuda_run_lto (void)
+{
+  struct lto_engine *engine;
+  char *err = NULL;
+  char *out;
+  bool ok;
+
+  if (cuda_lto_nmodules == 0)
+    return;
+
+  if (bfd_link_relocatable (&link_info))
+    {
+      einfo (_("%P: LTO: %lu module(s) left as bitcode in a relocatable link\n"),
+	     (unsigned long) cuda_lto_nmodules);
+      return;
+    }
+
+  if (cuda_lto_kind == LTO_ENGINE_NONE)
+    {
+      einfo (_("%P: warning: --lto-engine=none but %lu LTO module(s) were "
+	       "given; they are not compiled\n"),
+	     (unsigned long) cuda_lto_nmodules);
+      return;
+    }
+
+  engine = lto_engine_create (cuda_lto_kind, cuda_lto_path, &err);
+  if (engine == NULL)
+    {
+      einfo (_("%P: LTO: %s\n"), err != NULL ? err : "no engine");
+      free (err);
+      /* Never drop LTO inputs silently.  */
+      config.make_executable = false;
+      return;
+    }
+
+  out = cuda_lto_output != NULL
+	? xstrdup (cuda_lto_output)
+	: make_temp_file ("ltop");
+
+  ok = lto_engine_compile (engine, cuda_lto_modules, cuda_lto_nmodules,
+			   out, &err);
+  if (!ok)
+    {
+      einfo (_("%P: LTO: %s\n"), err != NULL ? err : "compilation failed");
+      free (err);
+      config.make_executable = false;
+    }
+  else
+    einfo (_("%P: LTO: %s (%s) compiled %lu module(s) to %s\n"),
+	   lto_engine_name (engine), lto_engine_version (engine),
+	   (unsigned long) cuda_lto_nmodules, out);
+
+  lto_engine_destroy (engine);
+  free (out);
+}
+
 static void
 gld${EMULATION_NAME}_after_check_relocs (void)
 {
+  /* LTO runs before the relocatable early return: a relocatable link must
+     report that it is keeping the modules as bitcode, not ignore them.  */
+  cuda_run_lto ();
   if (bfd_link_relocatable (&link_info))
     return;
   if (cuda_dce)
@@ -169,6 +264,10 @@ PARSE_AND_LIST_LONGOPTS=${PARSE_AND_LIST_LONGOPTS}'
   { "apply-cuda-relocs", no_argument, NULL, OPTION_APPLY_CUDA_RELOCS },
   { "cuda-dce", no_argument, NULL, OPTION_CUDA_DCE },
   { "no-cuda-dce", no_argument, NULL, OPTION_NO_CUDA_DCE },
+  { "lto-engine", required_argument, NULL, OPTION_LTO_ENGINE },
+  { "lto-engine-path", required_argument, NULL, OPTION_LTO_ENGINE_PATH },
+  { "lto-module", required_argument, NULL, OPTION_LTO_MODULE },
+  { "lto-output", required_argument, NULL, OPTION_LTO_OUTPUT },
 '
 
 PARSE_AND_LIST_OPTIONS=${PARSE_AND_LIST_OPTIONS}'
@@ -176,7 +275,12 @@ PARSE_AND_LIST_OPTIONS=${PARSE_AND_LIST_OPTIONS}'
   --apply-cuda-relocs         apply CUDA relocations eagerly and omit\n\
                               relocation sections (diagnostics)\n\
   --cuda-dce                  drop functions unreachable from kernels\n\
-  --no-cuda-dce               keep functions unreachable from kernels\n"));
+  --no-cuda-dce               keep functions unreachable from kernels\n\
+  --lto-engine={auto,nvvm,llvm,none}\n\
+                              external engine used to compile LTO modules\n\
+  --lto-engine-path=DIR       where to look for the engine programs\n\
+  --lto-module=FILE           LLVM bitcode module to compile (repeatable)\n\
+  --lto-output=FILE           write the PTX result here\n"));
 '
 
 PARSE_AND_LIST_ARGS_CASES=${PARSE_AND_LIST_ARGS_CASES}'
@@ -188,5 +292,19 @@ PARSE_AND_LIST_ARGS_CASES=${PARSE_AND_LIST_ARGS_CASES}'
       break;
     case OPTION_NO_CUDA_DCE:
       cuda_dce = false;
+      break;
+    case OPTION_LTO_ENGINE:
+      if (!lto_engine_kind_from_string (optarg, &cuda_lto_kind))
+	einfo (_("%P: unrecognised --lto-engine value `%s` (expected auto, "
+		 "nvvm, llvm or none)\n"), optarg);
+      break;
+    case OPTION_LTO_ENGINE_PATH:
+      cuda_lto_path = optarg;
+      break;
+    case OPTION_LTO_MODULE:
+      cuda_lto_add_module (optarg);
+      break;
+    case OPTION_LTO_OUTPUT:
+      cuda_lto_output = optarg;
       break;
 '

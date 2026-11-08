@@ -298,6 +298,10 @@ enum option_values
   OPTION_APPLY_CUDA_RELOCS,
   OPTION_CUDA_DCE,
   OPTION_NO_CUDA_DCE,
+  OPTION_LTO_ENGINE,
+  OPTION_LTO_ENGINE_PATH,
+  OPTION_LTO_MODULE,
+  OPTION_LTO_OUTPUT,
   /* Used by emultempl/hppaelf.em.  */
   OPTION_MULTI_SUBSPACE,
   /* Used by emultempl/ia64elf.em.  */
