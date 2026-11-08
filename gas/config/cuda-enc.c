@@ -724,11 +724,13 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 
       if (strcasecmp (insn->mnemonic, base) != 0)
 	continue;
-      if (insn->nops != req->nops
-	  && !((insn->flags & CUDA_ENC_F_IMPLICIT_PT)
-	       && insn->nops == req->nops + 1)
-	  && !(strcasecmp (base, "ret") == 0
-	       && insn->nops == req->nops + 1))
+      /* A row may declare more operand groups than the source spells: the
+	 printer folds a trailing implicit PT predicate, and some rows carry
+	 both a guard group and a predicate group.  encode_one fills only a
+	 trailing PRED group with PT and fails on anything else, so a looser
+	 precheck here cannot silently accept a wrong shape.  A row with FEWER
+	 groups than the source is always wrong.  */
+      if (insn->nops < req->nops)
 	continue;
       /* A MEMDESC form needs descriptor operands; without them the
 	 plain SIMMOFFSET variant is the only meaningful choice.  */
