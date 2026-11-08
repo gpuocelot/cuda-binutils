@@ -63,6 +63,9 @@ extern void cuda_frob_symbol (symbolS *, int *);
 extern void cuda_elf_final_processing (void);
 #define elf_tc_final_processing cuda_elf_final_processing
 
+extern void cuda_md_end (void);
+#define md_end cuda_md_end
+
 /* Values passed to md_apply_fix do not include the symbol value.  */
 #define MD_APPLY_SYM_VALUE(FIX) 0
 

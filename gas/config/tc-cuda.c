@@ -779,6 +779,42 @@ cuda_current_pc (void)
   return *cuda_pc_slot ();
 }
 
+/* End-of-assembly safety net: if a directive emitted bytes without
+   advancing the pc counter, fail loudly instead of silently skewing
+   branch displacements.  */
+void
+cuda_md_end (void)
+{
+  struct cuda_pc_entry *e;
+
+  if (cuda_dump_operands)
+    return;
+  for (e = cuda_pc_entries; e != NULL; e = e->next)
+    {
+      frchainS *fc;
+      addressT actual = 0;
+
+      for (fc = seg_info (e->seg)->frchainP; fc != NULL; fc = fc->frch_next)
+	{
+	  fragS *f;
+	  for (f = fc->frch_root; f != NULL; f = f->fr_next)
+	    actual += f->fr_fix + f->fr_offset * f->fr_var;
+	}
+      if (actual != e->count)
+	{
+	  addressT align = (addressT) 1 << bfd_section_alignment (e->seg);
+	  addressT rounded = (e->count + align - 1) & ~(align - 1);
+
+	  /* Section alignment may pad the image beyond the last byte the
+	     counter saw; that is not drift.  */
+	  if (actual != rounded)
+	    as_fatal (_("CUDA pc drift in section %s: counter %lu, emitted %lu"),
+		      segment_name (e->seg), (unsigned long) e->count,
+		      (unsigned long) actual);
+	}
+    }
+}
+
 static void
 cuda_emit_pad (addressT n, int fill)
 {
