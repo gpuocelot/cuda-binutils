@@ -110,6 +110,7 @@ struct cuda_operand
   double fimm;			/* floating-point immediate  */
   unsigned int width;		/* 32/64/128 when printed as .N  */
   unsigned int flags;
+  unsigned int column;		/* 1-based column of the token  */
   const char *name;		/* SYSREG/SYMBOL/STRING text  */
 };
 

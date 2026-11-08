@@ -741,20 +741,71 @@ cuda_parse_guard (char **pp, struct cuda_insn_request *req)
   return true;
 }
 
-/* Section-relative offset of the next instruction byte.  frag_now_fix ()
-   is fragment-relative and restarts at zero after .zero/.org/.fill; the
-   difference between the current obstack pointer and the first fragment
-   gives the offset in the section.  */
+/* Section-relative offset of the next instruction byte.  Gas fragments
+   reset frag_now_fix () to zero whenever a new fragment starts, so the
+   target keeps its own byte counter per section; instructions and the
+   space directives below advance it.  */
+static segT cuda_pc_seg;
+static addressT cuda_pc_count;
+
+static void
+cuda_sync_pc (void)
+{
+  if (now_seg != cuda_pc_seg)
+    {
+      cuda_pc_seg = now_seg;
+      cuda_pc_count = 0;
+    }
+}
+
 static bfd_vma
 cuda_current_pc (void)
 {
   if (now_seg == absolute_section)
     return abs_section_offset;
-  if (frchain_now->frch_root == NULL)
-    return frag_now_fix ();
-  return (bfd_vma) (((char *) obstack_next_free (&frchain_now->frch_obstack)
-		     - (char *) frchain_now->frch_root->fr_literal)
-		    / OCTETS_PER_BYTE);
+  cuda_sync_pc ();
+  return cuda_pc_count;
+}
+
+/* .zero/.space/.skip and .org participate in the byte counter; without
+   this a branch after them would see a fragment-relative pc.  */
+static void
+cuda_directive_zero (int ignore ATTRIBUTE_UNUSED)
+{
+  offsetT n = get_absolute_expression ();
+
+  if (n < 0)
+    {
+      as_bad (_("negative size for .zero/.space"));
+      return;
+    }
+  cuda_sync_pc ();
+  if (n != 0)
+    {
+      char *p = frag_more (n);
+      memset (p, 0, n);
+      cuda_pc_count += n;
+    }
+}
+
+static void
+cuda_directive_org (int ignore ATTRIBUTE_UNUSED)
+{
+  offsetT target = get_absolute_expression ();
+
+  cuda_sync_pc ();
+  if (target < 0 || (addressT) target < cuda_pc_count)
+    {
+      as_bad (_(".org target is before the current location"));
+      return;
+    }
+  if ((addressT) target > cuda_pc_count)
+    {
+      addressT n = target - cuda_pc_count;
+      char *p = frag_more (n);
+      memset (p, 0, n);
+      cuda_pc_count += n;
+    }
 }
 
 static void
@@ -785,9 +836,10 @@ cuda_dump_parsed (const struct cuda_insn_request *req)
 {
   unsigned int i;
 
-  printf ("cuda: mnemonic=%s mach=%u guard=%u neg=%u uniform=%u nops=%u\n",
-	  req->mnemonic, req->mach, req->guard, req->guard_neg,
-	  req->guard_uniform, req->nops);
+  printf ("cuda: mnemonic=%s mach=%u guard=%u neg=%u uniform=%u nops=%u"
+	  " pc=%llu\n", req->mnemonic, req->mach, req->guard,
+	  req->guard_neg, req->guard_uniform, req->nops,
+	  (unsigned long long) req->pc);
   for (i = 0; i < req->nops; i++)
     {
       const struct cuda_operand *op = &req->ops[i];
@@ -1028,6 +1080,8 @@ md_assemble (char *str)
       }
     out = frag_more (res.len);
     memcpy (out, res.bytes, res.len);
+    cuda_sync_pc ();
+    cuda_pc_count += res.len;
     for (i = 0; i < res.nrelocs; i++)
       {
 	const struct cuda_reloc_request *r = &res.relocs[i];
@@ -1261,6 +1315,10 @@ const pseudo_typeS md_pseudo_table[] =
   { "target", cuda_directive_target, 0 },
   { "control", cuda_directive_control, 0 },
   { "bra32", cuda_directive_bra32, 0 },
+  { "zero", cuda_directive_zero, 0 },
+  { "space", cuda_directive_zero, 0 },
+  { "skip", cuda_directive_zero, 0 },
+  { "org", cuda_directive_org, 0 },
   { NULL, NULL, 0 }
 };
 
