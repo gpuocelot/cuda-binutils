@@ -700,4 +700,22 @@ cuda_apply_reloc (bfd *abfd, asection *sec, bfd_byte *contents,
   return true;
 }
 
+/* Set by the ld emulation when --apply-cuda-relocs is requested.  Kept
+   here because this file is compiled once, while the ELF backend source
+   is included by both the 32- and 64-bit target objects.  */
+
+static bool cuda_apply_relocs_requested = false;
+
+void
+bfd_cuda_set_apply_relocs (bool value)
+{
+  cuda_apply_relocs_requested = value;
+}
+
+bool
+bfd_cuda_get_apply_relocs (void)
+{
+  return cuda_apply_relocs_requested;
+}
+
 #endif /* __BFD_H_SEEN__ */

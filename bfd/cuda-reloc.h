@@ -140,4 +140,9 @@ extern bool cuda_apply_reloc (bfd *abfd, asection *sec,
 			      char **errmsg);
 #endif
 
+/* The ld emulation asks the backend to apply relocations eagerly instead
+   of preserving them for the loader (diagnostics only).  */
+extern void bfd_cuda_set_apply_relocs (bool value);
+extern bool bfd_cuda_get_apply_relocs (void);
+
 #endif /* CUDA_RELOC_H */

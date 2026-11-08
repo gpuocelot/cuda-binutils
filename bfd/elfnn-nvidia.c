@@ -60,6 +60,7 @@ struct cuda_output_info
   unsigned int magic;
   unsigned int e_version;
   bool have_e_version;
+  bool checked_undef;
   /* Whether a section stores offsets into .strtab.  */
   bool strtab_users;
   /* Raw input symbol and string tables, used to detect symbol
@@ -319,7 +320,10 @@ elfNN_cuda_allow_non_load_phdr (bfd *abfd ATTRIBUTE_UNUSED,
    fields.  SHT_REL entries carry their addend in the field, SHT_RELA
    entries in r_addend.  */
 
-static bool
+static unsigned long long cuda_link_rd64 (const bfd_byte *);
+static void cuda_link_wr64 (bfd_byte *, unsigned long long);
+
+static int
 elfNN_cuda_relocate_section (struct bfd_link_info *info,
 			     bfd *input_bfd,
 			     asection *input_section,
@@ -351,13 +355,8 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 	ohdr->e_ident[EI_OSABI] = ihdr->e_ident[EI_OSABI];
       if (ohdr->e_ident[EI_ABIVERSION] == 0)
 	ohdr->e_ident[EI_ABIVERSION] = ihdr->e_ident[EI_ABIVERSION];
-      /* nvlink writes the toolkit's own e_version constant (0x73 for
-	 CUDA 11.5, 1 for ABI 8) and rejects inputs newer than the toolkit.
-	 We have no toolkit version of our own: use the highest input value
-	 and document that this can differ from nvlink when the inputs mix
-	 toolkits.  Verified against nvlink 11.5/13.5 by NL.1.  */
-      if (ihdr->e_version > ohdr->e_version)
-	ohdr->e_version = ihdr->e_version;
+      /* e_version is chosen from all inputs in cuda_link_choose_version,
+	 not here: this hook only runs for sections that carry relocations.  */
     }
 
   /* Remember the register count of a merged .text section: sh_info of
@@ -391,12 +390,60 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
   if (bfd_link_relocatable (info))
     return true;
 
+  /* .debug_frame is the one section nvlink patches eagerly: self
+     relocations become section_base+addend and R_CUDA_UNUSED_CLEAR64
+     fields become zero.  The relocations themselves are then dropped.
+     Mark them R_CUDA_NONE/0; elfNN_cuda_update_relocs compacts them out
+     of the output relocation section.  */
+  if (info->emitrelocations
+      && strcmp (bfd_section_name (input_section), ".debug_frame") == 0)
+    {
+      for (i = 0, rel = relocs; i < input_section->reloc_count; i++, rel++)
+	{
+	  unsigned long r_symndx = ELFNN_R_SYM (rel->r_info);
+	  unsigned int r_type = ELFNN_R_TYPE (rel->r_info);
+	  bfd_vma addend = 0;
+	  bfd_vma value;
+	  asection *symsec = NULL;
+
+	  if (r_type == R_CUDA_UNUSED_CLEAR64)
+	    {
+	      if (rel->r_offset + 8 <= size)
+		memset (contents + rel->r_offset, 0, 8);
+	      rel->r_info = ELFNN_R_INFO (0, R_CUDA_NONE);
+	      continue;
+	    }
+	  if (r_type != R_CUDA_64)
+	    continue;
+	  if (r_symndx < symtab_hdr->sh_info)
+	    {
+	      Elf_Internal_Sym *sym = local_syms + r_symndx;
+
+	      if (sym->st_shndx == SHN_UNDEF)
+		continue;
+	      symsec = bfd_section_from_elf_index (input_bfd, sym->st_shndx);
+	      if (symsec != input_section)
+		continue;
+	      addend = rel->r_addend;
+	      /* For SHT_REL the addend lives in the field being patched.  */
+	      if (addend == 0 && rel->r_offset + 8 <= size)
+		addend = cuda_link_rd64 (contents + rel->r_offset);
+	      value = input_section->output_offset + sym->st_value + addend;
+	    }
+	  else
+	    continue;
+	  if (rel->r_offset + 8 <= size)
+	    cuda_link_wr64 (contents + rel->r_offset, value);
+	  rel->r_info = ELFNN_R_INFO (0, R_CUDA_NONE);
+	}
+    }
+
   /* A final cubin keeps its relocations for the driver: nvlink does not
      patch text, constant or debug sections and neither may we.  The
      elf64nvptx emulation enables emitrelocations by default; the generic
      linker then copies the input REL/RELA sections.  --apply-cuda-relocs
      turns this off for diagnostics.  */
-  if (info->emitrelocations)
+  if (info->emitrelocations && !bfd_cuda_get_apply_relocs ())
     {
       unsigned long j;
 
@@ -1130,6 +1177,7 @@ struct cuda_out_sym
 {
   const char *name;
   unsigned int index;
+  unsigned char st_other;
 };
 
 static struct cuda_link_part *cuda_link_parts;
@@ -1144,6 +1192,10 @@ static bfd_byte *cuda_link_symtab_alloc;
 static bfd_byte *cuda_link_strtab_alloc;
 
 static bool cuda_link_active;
+/* True when the current link produces a final cubin rather than an
+   intermediate relocatable object.  Set from the link info in the
+   symbol hook, which runs while the output symbol table is built.  */
+static bool cuda_link_final;
 
 static void cuda_link_cache_names (struct cuda_link_part *part);
 
@@ -1189,6 +1241,114 @@ cuda_link_add_part (asection *osec, bfd *ibfd, bfd_size_type off,
 /* Called for every input section during the final link, before the
    generic code copies the contents to the output section.  */
 
+static struct cuda_output_info *
+cuda_ensure_output_info (bfd *obfd)
+{
+  struct cuda_output_info *oi = bfd_usrdata (obfd);
+
+  if (oi != NULL && oi->magic == CUDA_OUTPUT_INFO_MAGIC)
+    return oi;
+  oi = bfd_zalloc (obfd, sizeof (*oi));
+  if (oi == NULL)
+    return NULL;
+  oi->magic = CUDA_OUTPUT_INFO_MAGIC;
+  bfd_set_usrdata (obfd, oi);
+  return oi;
+}
+
+/* nvlink writes the e_version of the toolkit that built it.  We have no
+   toolkit, so pick the value of the newest ABI among the inputs (ABI 8
+   uses 1, ABI 7 uses the toolkit constant such as 0x73).  This is a
+   heuristic, not preservation.  */
+
+static void
+cuda_link_choose_version (bfd *obfd, struct bfd_link_info *info)
+{
+  struct cuda_output_info *oi = cuda_ensure_output_info (obfd);
+  bfd *ibfd;
+  unsigned int best_abi = 0;
+  unsigned int best_ver = EV_CURRENT;
+
+  if (oi == NULL || oi->have_e_version)
+    return;
+
+  for (ibfd = info->input_bfds; ibfd != NULL; ibfd = ibfd->link.next)
+    {
+      unsigned int abi, ver;
+
+      if (bfd_get_flavour (ibfd) != bfd_target_elf_flavour
+	  || elf_elfheader (ibfd)->e_machine != EM_CUDA)
+	continue;
+      abi = elf_elfheader (ibfd)->e_ident[EI_ABIVERSION];
+      if (elf_elfheader (ibfd)->e_ident[EI_OSABI] == 0x41 && abi < 8)
+	abi = 8;
+      ver = elf_elfheader (ibfd)->e_version;
+      if (abi > best_abi || (abi == best_abi && ver > best_ver))
+	{
+	  best_abi = abi;
+	  best_ver = ver;
+	}
+    }
+
+  if (best_abi != 0)
+    {
+      oi->e_version = best_ver;
+      oi->have_e_version = true;
+    }
+}
+
+/* Undefined device globals must be rejected even when no relocation
+   mentions them.  Local undefined symbols are legitimate (nvlink's
+   --preserve-relocs output contains one).  */
+
+static bool
+cuda_link_check_undefined (bfd *obfd, struct bfd_link_info *info)
+{
+  struct cuda_output_info *oi = cuda_ensure_output_info (obfd);
+  bfd *ibfd;
+  bool ok = true;
+
+  if (oi == NULL || oi->checked_undef)
+    return true;
+  oi->checked_undef = true;
+
+  for (ibfd = info->input_bfds; ibfd != NULL; ibfd = ibfd->link.next)
+    {
+      asymbol **syms;
+      long n, i;
+
+      if (bfd_get_flavour (ibfd) != bfd_target_elf_flavour
+	  || elf_elfheader (ibfd)->e_machine != EM_CUDA)
+	continue;
+      n = bfd_canonicalize_symtab (ibfd, NULL);
+      if (n <= 0)
+	continue;
+      syms = bfd_alloc (obfd, (bfd_size_type) n * sizeof (*syms));
+      if (syms == NULL)
+	return false;
+      n = bfd_canonicalize_symtab (ibfd, syms);
+      for (i = 0; i < n; i++)
+	{
+	  struct bfd_link_hash_entry *h;
+
+	  if (!bfd_is_und_section (syms[i]->section)
+	      || (syms[i]->flags & (BSF_WEAK | BSF_LOCAL)) != 0
+	      || syms[i]->name == NULL)
+	    continue;
+	  h = bfd_link_hash_lookup (info->hash, syms[i]->name,
+				    false, false, false);
+	  if (h == NULL || h->type == bfd_link_hash_undefined)
+	    {
+	      if (info->callbacks->undefined_symbol != NULL)
+		info->callbacks->undefined_symbol (info, syms[i]->name,
+						  ibfd, NULL, 0, true);
+	      ok = false;
+	    }
+	}
+    }
+  return ok;
+}
+
 static bool
 elfNN_cuda_write_section (bfd *obfd, struct bfd_link_info *info,
 			  asection *isec, bfd_byte *contents ATTRIBUTE_UNUSED)
@@ -1198,6 +1358,13 @@ elfNN_cuda_write_section (bfd *obfd, struct bfd_link_info *info,
   if (elf_elfheader (obfd)->e_machine != EM_CUDA
       || isec->output_section == NULL)
     return false;
+
+  if (info != NULL)
+    {
+      cuda_link_choose_version (obfd, info);
+      if (!cuda_link_check_undefined (obfd, info))
+	return false;
+    }
 
   type = elf_section_data (isec)->this_hdr.sh_type;
   if (type == SHT_CUDA_INFO
@@ -1234,6 +1401,20 @@ cuda_link_wr32 (bfd_byte *p, unsigned int v)
   p[1] = (v >> 8) & 0xff;
   p[2] = (v >> 16) & 0xff;
   p[3] = (v >> 24) & 0xff;
+}
+
+static unsigned long long
+cuda_link_rd64 (const bfd_byte *p)
+{
+  return ((unsigned long long) cuda_link_rd32 (p)
+	  | ((unsigned long long) cuda_link_rd32 (p + 4) << 32));
+}
+
+static void
+cuda_link_wr64 (bfd_byte *p, unsigned long long v)
+{
+  cuda_link_wr32 (p, (unsigned int) v);
+  cuda_link_wr32 (p + 4, (unsigned int) (v >> 32));
 }
 
 /* Copy the input symbol names while the input file is still open.  */
@@ -1386,13 +1567,15 @@ cuda_link_build_out_map (bfd *abfd)
 	}
       cuda_link_outsyms[cuda_link_noutsyms].name = name;
       cuda_link_outsyms[cuda_link_noutsyms].index = (unsigned int) i;
+      cuda_link_outsyms[cuda_link_noutsyms].st_other = sym.st_other;
       cuda_link_noutsyms++;
     }
   return true;
 }
 
 static void
-cuda_link_add_outsym (const char *name, unsigned int index)
+cuda_link_add_outsym (const char *name, unsigned int index,
+		      unsigned char st_other)
 {
   struct cuda_out_sym *np;
   char *copy;
@@ -1423,6 +1606,7 @@ cuda_link_add_outsym (const char *name, unsigned int index)
   memcpy (copy, name, len);
   cuda_link_outsyms[cuda_link_noutsyms].name = copy;
   cuda_link_outsyms[cuda_link_noutsyms].index = index;
+  cuda_link_outsyms[cuda_link_noutsyms].st_other = st_other;
   cuda_link_noutsyms++;
 }
 
@@ -1446,14 +1630,18 @@ elfNN_cuda_link_output_symbol_hook (struct bfd_link_info *info,
     {
       unsigned int index = bfd_get_symcount (info->output_bfd);
 
+      cuda_link_final = ! bfd_link_relocatable (info);
+
       if (name != NULL && *name != '\0')
-	cuda_link_add_outsym (name, index);
+	cuda_link_add_outsym (name, index,
+			      sym != NULL ? sym->st_other : 0);
       /* A section symbol is unnamed, but metadata may refer to it; key
 	 it by the section name so an input section symbol can be
 	 resolved too.  */
       if (sym != NULL && sec != NULL
 	  && ELF_ST_TYPE (sym->st_info) == STT_SECTION)
-	cuda_link_add_outsym (bfd_section_name (sec), index);
+	cuda_link_add_outsym (bfd_section_name (sec), index,
+			      sym != NULL ? sym->st_other : 0);
 
       /* Device sections are loaded at address zero independently of each
 	 other; after a final link the section headers are reset to vma 0
@@ -1609,6 +1797,381 @@ cuda_link_rewrite_resolvedrela (bfd_byte *base, bfd_size_type size,
     cuda_link_xlate32 (base + off + 12, part, changed);
 }
 
+/* Length of one EIATTR record.  Format 4 (SVAL) carries a payload whose
+   size is in the header and is padded to four bytes; every other format
+   has a four-byte header only.  */
+static bfd_size_type
+cuda_link_info_rec_len (const bfd_byte *p, bfd_size_type left)
+{
+  unsigned int fmt;
+  unsigned int val;
+
+  if (left < 4)
+    return left;
+  fmt = p[0];
+  val = (unsigned int) p[2] | ((unsigned int) p[3] << 8);
+  if (fmt == 4)
+    return 4 + ((val + 3) & ~(bfd_size_type) 3);
+  return 4;
+}
+
+static unsigned int
+cuda_link_depth (unsigned int sym, const unsigned int *frame,
+		 unsigned char *state, unsigned int *memo,
+		 const unsigned int *edges, unsigned int nedges,
+		 unsigned int limit)
+{
+  unsigned int e;
+  unsigned int best = 0;
+
+  if (limit == 0)
+    return frame[sym];
+  if (state[sym] == 1)
+    return 0;
+  if (state[sym] == 2)
+    return memo[sym];
+  state[sym] = 1;
+  for (e = 0; e < nedges; e++)
+    if (edges[e * 2] == sym)
+      {
+	unsigned int d = cuda_link_depth (edges[e * 2 + 1], frame, state,
+					  memo, edges, nedges, limit - 1);
+	if (d > best)
+	  best = d;
+      }
+  state[sym] = 2;
+  memo[sym] = frame[sym] + best;
+  return memo[sym];
+}
+
+/* Rebuild the global .nv.info the way nvlink does: FRAME_SIZE and
+   REGCOUNT for every function, MIN_STACK_SIZE for entries, with
+   MAX_STACK_SIZE and EXTERNS removed.  Unknown attributes are kept in
+   their original order.  The section keeps its allocated size; the new
+   data is zero padded, and if it does not fit the translated contents
+   are left alone.  */
+static bfd_size_type
+cuda_link_rebuild_global_info (bfd_byte *buf, bfd_size_type size)
+{
+  unsigned int maxsym = 0;
+  unsigned int i;
+  unsigned int *frame;
+  unsigned int *reg;
+  unsigned char *is_func;
+  unsigned char *is_entry;
+  unsigned char *state;
+  unsigned int *memo;
+  unsigned int *edges = NULL;
+  unsigned int nedges = 0;
+  unsigned int edges_alloc = 0;
+  bfd_byte *out;
+  bfd_size_type off, outoff = 0;
+
+  if (size == 0)
+    return 0;
+  for (i = 0; i < cuda_link_noutsyms; i++)
+    if (cuda_link_outsyms[i].index > maxsym)
+      maxsym = cuda_link_outsyms[i].index;
+  maxsym += 1;
+
+  frame = bfd_zmalloc (maxsym * sizeof (*frame));
+  reg = bfd_zmalloc (maxsym * sizeof (*reg));
+  is_func = bfd_zmalloc (maxsym);
+  is_entry = bfd_zmalloc (maxsym);
+  state = bfd_zmalloc (maxsym);
+  memo = bfd_zmalloc (maxsym * sizeof (*memo));
+  out = bfd_zmalloc (size);
+  if (frame == NULL || reg == NULL || is_func == NULL || is_entry == NULL
+      || state == NULL || memo == NULL || out == NULL)
+    goto done;
+
+  /* Functions and their register counts come from the .text sections;
+     the high byte of sh_info is the register count.  */
+  for (i = 0; i < cuda_link_nparts; i++)
+    {
+      struct cuda_link_part *part = &cuda_link_parts[i];
+      const char *name;
+      unsigned int sym;
+
+      if (! part->is_text || part->osec == NULL)
+	continue;
+      name = bfd_section_name (part->osec);
+      if (name == NULL || strncmp (name, ".text.", 6) != 0)
+	continue;
+      sym = cuda_link_out_index (name + 6);
+      if (sym != 0 && sym < maxsym)
+	{
+	  is_func[sym] = 1;
+	  reg[sym] = part->text_sh_info >> 24;
+	}
+    }
+
+  /* FRAME_SIZE/REGCOUNT records in the translated global section.  */
+  for (off = 0; off + 4 <= size; )
+    {
+      unsigned int fmt = buf[off];
+      unsigned int attr = buf[off + 1];
+      unsigned int val = (unsigned int) buf[off + 2]
+	| ((unsigned int) buf[off + 3] << 8);
+      bfd_size_type rec = cuda_link_info_rec_len (buf + off, size - off);
+
+      if (fmt == 4 && rec >= 12 && (attr == 17 || attr == 47))
+	{
+	  unsigned int sym = cuda_link_rd32 (buf + off + 4);
+
+	  if (sym < maxsym)
+	    {
+	      if (attr == 17)
+		frame[sym] = cuda_link_rd32 (buf + off + 8);
+	      else
+		reg[sym] = cuda_link_rd32 (buf + off + 8);
+	    }
+	}
+      if (rec == 0)
+	break;
+      off += rec;
+    }
+
+  /* Entries: STO_CUDA_ENTRY (0x10) on a function symbol.  */
+  for (i = 0; i < cuda_link_noutsyms; i++)
+    {
+      unsigned int sym = cuda_link_outsyms[i].index;
+
+      if (sym < maxsym && (cuda_link_outsyms[i].st_other & 0x10) != 0)
+	is_entry[sym] = 1;
+    }
+
+  /* Direct-call edges from the translated callgraph parts.  */
+  for (i = 0; i < cuda_link_nparts; i++)
+    {
+      struct cuda_link_part *part = &cuda_link_parts[i];
+      const char *name;
+      bfd_size_type p = 0;
+
+      if (part->osec == NULL || part->data == NULL)
+	continue;
+      name = bfd_section_name (part->osec);
+      if (name == NULL || strcmp (name, ".nv.callgraph") != 0)
+	continue;
+      while (p + 8 <= part->size)
+	{
+	  unsigned int w0 = cuda_link_rd32 (part->data + p);
+	  unsigned int w1 = cuda_link_rd32 (part->data + p + 4);
+	  bfd_size_type run;
+
+	  p += 8;
+	  if (w0 != 0 || w1 != 0xffffffffU)
+	    continue;
+	  run = p;
+	  while (run + 8 <= part->size)
+	    {
+	      unsigned int a = cuda_link_rd32 (part->data + run);
+	      unsigned int b = cuda_link_rd32 (part->data + run + 4);
+	      const char *an;
+	      const char *bn;
+	      unsigned int as;
+	      unsigned int bs;
+
+	      if (a == 0 && (b == 0xffffffffU || b == 0xfffffffeU
+			     || b == 0xfffffffdU))
+		break;
+	      an = cuda_link_part_sym_name (part, a);
+	      bn = cuda_link_part_sym_name (part, b);
+	      as = cuda_link_out_index (an);
+	      bs = cuda_link_out_index (bn);
+	      if (as != 0 && bs != 0 && as < maxsym && bs < maxsym)
+		{
+		  if (nedges == edges_alloc)
+		    {
+		      unsigned int n = edges_alloc ? edges_alloc * 2 : 64;
+		      unsigned int *ne = bfd_malloc (n * 2 * sizeof (*ne));
+
+		      if (ne == NULL)
+			break;
+		      if (edges != NULL)
+			{
+			  memcpy (ne, edges, nedges * 2 * sizeof (*ne));
+			  free (edges);
+			}
+		      edges = ne;
+		      edges_alloc = n;
+		    }
+		  edges[nedges * 2] = as;
+		  edges[nedges * 2 + 1] = bs;
+		  nedges++;
+		}
+	      run += 8;
+	    }
+	  p = run;
+	}
+    }
+
+  /* Deepest call-chain sum, cycles counted once.  */
+  for (i = 0; i < maxsym; i++)
+    if (is_func[i] && state[i] == 0)
+      cuda_link_depth (i, frame, state, memo, edges, nedges, 10000);
+
+  /* Keep the attributes nvlink keeps, then add the recomputed ones.  */
+  for (off = 0; off + 4 <= size; )
+    {
+      unsigned int fmt = buf[off];
+      unsigned int attr = buf[off + 1];
+      bfd_size_type rec = cuda_link_info_rec_len (buf + off, size - off);
+
+      if (rec == 0)
+	break;
+      if (attr != 15 && attr != 17 && attr != 18 && attr != 35 && attr != 47)
+	{
+	  if (outoff + rec <= size)
+	    memcpy (out + outoff, buf + off, rec);
+	  outoff += rec;
+	}
+      off += rec;
+    }
+  for (i = 0; i < maxsym; i++)
+    {
+      if (! is_func[i])
+	continue;
+      if (outoff + 12 <= size)
+	{
+	  out[outoff] = 4;
+	  out[outoff + 1] = 17;
+	  out[outoff + 2] = 8;
+	  out[outoff + 3] = 0;
+	  cuda_link_wr32 (out + outoff + 4, i);
+	  cuda_link_wr32 (out + outoff + 8, frame[i]);
+	  outoff += 12;
+	}
+      if (outoff + 12 <= size)
+	{
+	  out[outoff] = 4;
+	  out[outoff + 1] = 47;
+	  out[outoff + 2] = 8;
+	  out[outoff + 3] = 0;
+	  cuda_link_wr32 (out + outoff + 4, i);
+	  cuda_link_wr32 (out + outoff + 8, reg[i]);
+	  outoff += 12;
+	}
+    }
+  for (i = 0; i < maxsym; i++)
+    {
+      if (! is_entry[i] || ! is_func[i] || outoff + 12 > size)
+	continue;
+      out[outoff] = 4;
+      out[outoff + 1] = 18;
+      out[outoff + 2] = 8;
+      out[outoff + 3] = 0;
+      cuda_link_wr32 (out + outoff + 4, i);
+      cuda_link_wr32 (out + outoff + 8, memo[i]);
+      outoff += 12;
+    }
+  if (outoff <= size)
+    {
+      memset (buf, 0, size);
+      memcpy (buf, out, outoff);
+    }
+
+done:
+  if (outoff > size)
+    outoff = 0;
+  free (frame);
+  free (reg);
+  free (is_func);
+  free (is_entry);
+  free (state);
+  free (memo);
+  free (edges);
+  free (out);
+  return outoff;
+}
+
+/* Drop EXTERNS records from a per-function .nv.info.  */
+static bfd_size_type
+cuda_link_filter_externs (bfd_byte *buf, bfd_size_type size)
+{
+  bfd_byte *out;
+  bfd_size_type off = 0, outoff = 0;
+
+  out = bfd_zmalloc (size);
+  if (out == NULL)
+    return size;
+  while (off + 4 <= size)
+    {
+      unsigned int attr = buf[off + 1];
+      bfd_size_type rec = cuda_link_info_rec_len (buf + off, size - off);
+
+      if (rec == 0)
+	break;
+      if (attr != 15 && outoff + rec <= size)
+	{
+	  memcpy (out + outoff, buf + off, rec);
+	  outoff += rec;
+	}
+      off += rec;
+    }
+  memset (buf, 0, size);
+  memcpy (buf, out, outoff);
+  free (out);
+  return outoff;
+}
+
+/* Compact away the .debug_frame relocations that were baked into the
+   section contents in elfNN_cuda_relocate_section.  */
+static void
+elfNN_cuda_update_relocs (asection *sec,
+			  struct bfd_elf_section_reloc_data *reldata)
+{
+  bfd *abfd;
+  struct elf_backend_data *bed;
+  bfd_size_type entsize;
+  unsigned int count, kept = 0, i;
+  bfd_byte *contents;
+  bfd_byte *out;
+  bool is64;
+
+  if (sec == NULL || reldata == NULL || reldata->hdr == NULL
+      || reldata->hdr->contents == NULL || reldata->count == 0)
+    return;
+  if (bfd_section_name (sec) == NULL
+      || strcmp (bfd_section_name (sec), ".debug_frame") != 0)
+    return;
+  abfd = sec->owner;
+  if (abfd == NULL)
+    return;
+  bed = get_elf_backend_data (abfd);
+  is64 = bed->s->arch_size == 64;
+  entsize = reldata->hdr->sh_entsize;
+  if (entsize == 0)
+    return;
+  contents = reldata->hdr->contents;
+  count = reldata->count;
+  out = bfd_malloc ((bfd_size_type) count * entsize);
+  if (out == NULL)
+    return;
+  for (i = 0; i < count; i++)
+    {
+      bfd_byte *p = contents + i * entsize;
+      unsigned long long info = is64
+	? ((unsigned long long) cuda_link_rd32 (p + 8)
+	   | ((unsigned long long) cuda_link_rd32 (p + 12) << 32))
+	: cuda_link_rd32 (p + 4);
+      unsigned int type = is64 ? (unsigned int) info : (info & 0xff);
+      unsigned int sym = is64 ? (unsigned int) (info >> 32) : (info >> 8);
+
+      if (type == R_CUDA_NONE && sym == 0)
+	continue;
+      memcpy (out + (bfd_size_type) kept * entsize, p, entsize);
+      kept++;
+    }
+  if (kept != count)
+    {
+      memcpy (contents, out, (bfd_size_type) kept * entsize);
+      reldata->count = kept;
+      reldata->hdr->sh_size = kept * entsize;
+    }
+  free (out);
+}
+
 static void
 cuda_link_rewrite_section (bfd *abfd, asection *sec, Elf_Internal_Shdr *hdr)
 {
@@ -1678,6 +2241,34 @@ cuda_link_rewrite_section (bfd *abfd, asection *sec, Elf_Internal_Shdr *hdr)
 	  break;
 	default:
 	  break;
+	}
+    }
+
+  if (hdr->sh_type == SHT_CUDA_INFO)
+    {
+      const char *sname = bfd_section_name (sec);
+
+      if (cuda_link_final && sname != NULL && strcmp (sname, ".nv.info") == 0)
+	{
+	  bfd_size_type n = cuda_link_rebuild_global_info (buf, size);
+
+	  if (n != 0 && n <= size)
+	    {
+	      size = n;
+	      hdr->sh_size = n;
+	    }
+	  changed = true;
+	}
+      else if (sname != NULL && strncmp (sname, ".nv.info.", 9) == 0)
+	{
+	  bfd_size_type n = cuda_link_filter_externs (buf, size);
+
+	  if (n <= size)
+	    {
+	      size = n;
+	      hdr->sh_size = n;
+	    }
+	  changed = true;
 	}
     }
 
@@ -2207,6 +2798,24 @@ elfNN_cuda_final_write_processing (bfd *abfd)
       if (! cuda_preserve_strtab (abfd, oi))
 	return false;
     }
+  /* nvlink emits no program headers for a cubin and does not set
+     SHF_INFO_LINK on relocation sections.  */
+  if (bfd_get_outsymbols (abfd) == NULL)
+    {
+      asection *sec;
+      Elf_Internal_Ehdr *ehdr = elf_elfheader (abfd);
+
+      ehdr->e_phoff = 0;
+      ehdr->e_phnum = 0;
+      ehdr->e_phentsize = 0;
+      for (sec = abfd->sections; sec != NULL; sec = sec->next)
+	{
+	  Elf_Internal_Shdr *shdr = &elf_section_data (sec)->this_hdr;
+	  if (shdr->sh_type == SHT_REL || shdr->sh_type == SHT_RELA)
+	    shdr->sh_flags &= ~(bfd_vma) SHF_INFO_LINK;
+	}
+    }
+
   cuda_link_reset ();
   return true;
 }
@@ -2234,6 +2843,7 @@ elfNN_cuda_final_write_processing (bfd *abfd)
 #define elf_backend_object_p	elfNN_cuda_object_p
 #define elf_backend_allow_non_load_phdr elfNN_cuda_allow_non_load_phdr
 #define elf_backend_relocate_section	elfNN_cuda_relocate_section
+#define elf_backend_update_relocs	elfNN_cuda_update_relocs
 #define elf_backend_write_section	elfNN_cuda_write_section
 #define elf_backend_link_output_symbol_hook \
   elfNN_cuda_link_output_symbol_hook
