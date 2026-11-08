@@ -2916,7 +2916,6 @@ elfNN_cuda_final_write_processing (bfd *abfd)
 #define elf_backend_object_p	elfNN_cuda_object_p
 #define elf_backend_allow_non_load_phdr elfNN_cuda_allow_non_load_phdr
 #define elf_backend_relocate_section	elfNN_cuda_relocate_section
-#define elf_backend_update_relocs	elfNN_cuda_update_relocs
 #define elf_backend_write_section	elfNN_cuda_write_section
 #define elf_backend_link_output_symbol_hook \
   elfNN_cuda_link_output_symbol_hook
