@@ -1148,6 +1148,30 @@ cuda_dump_parsed (const struct cuda_insn_request *req)
   fflush (stdout);
 }
 
+/* True when MNEMONIC (possibly carrying dotted modifier suffixes) names an
+   instruction whose branch target may be a symbol.  Mirrors the branch set
+   the SASS decoder recognises.  */
+
+static bool
+cuda_mnemonic_is_branch (const char *mnemonic)
+{
+  static const char *const names[] =
+    { "bra", "brx", "brxu", "jmp", "jmx", "jmxu", "call", "callabs" };
+  unsigned int i;
+
+  if (mnemonic == NULL)
+    return false;
+  for (i = 0; i < sizeof (names) / sizeof (names[0]); i++)
+    {
+      size_t n = strlen (names[i]);
+
+      if (strncasecmp (mnemonic, names[i], n) == 0
+	  && (mnemonic[n] == '\0' || mnemonic[n] == '.'))
+	return true;
+    }
+  return false;
+}
+
 static bool
 cuda_is_cuda_reloc (bfd_reloc_code_real_type type)
 {
@@ -1358,7 +1382,10 @@ md_assemble (char *str)
     }
   for (i = 0; i < req.nops; i++)
     {
-      if (req.ops[i].kind == CUDA_OP_SYMBOL)
+      /* A symbolic branch target is encoded as a CUDA relocation.  Every
+	 other symbolic operand still has no encoding.  */
+      if (req.ops[i].kind == CUDA_OP_SYMBOL
+	  && !cuda_mnemonic_is_branch (req.mnemonic))
 	{
 	  as_bad (_("symbolic operand `%s' is not supported by the SASS "
 		    "encoder yet at column %u"), req.ops[i].name,
@@ -1457,14 +1484,97 @@ md_section_align (segT segment, valueT size)
    always kept for the device linker/loader; ordinary data fixups are
    resolved here.  */
 
+/* Set WIDTH bits of VALUE at bit POS inside the 16-byte instruction at
+   P.  Bit 0 is the least significant bit of the first byte.  */
+
+static void
+cuda_set_bits (unsigned char *p, unsigned int pos, unsigned int width,
+	       unsigned long long value)
+{
+  unsigned int i;
+
+  for (i = 0; i < width; i++)
+    {
+      unsigned int b = pos + i;
+      unsigned char bit = (unsigned char) (1u << (b & 7));
+
+      if ((value >> i) & 1)
+	p[b / 8] |= bit;
+      else
+	p[b / 8] &= (unsigned char) ~bit;
+    }
+}
+
+/* Resolve a branch whose target is known at assembly time: write the
+   displacement into the instruction and drop the relocation, exactly as
+   ptxas does for a same-section branch.
+
+   Pre-Hopper: 24-bit signed count at bit 34, unit 4.
+   Hopper+: 56-bit signed count split as 8 bits at 16..23 and 48 bits at
+   34..81, unit 4 (see spec-sass-2.md §10).  */
+
+static bool
+cuda_resolve_branch_fix (fixS *fixP, valueT val)
+{
+  unsigned char *p = (unsigned char *) fixP->fx_frag->fr_literal
+		     + fixP->fx_where;
+  bfd_vma pc = fixP->fx_frag->fr_address + fixP->fx_where;
+  long long delta = (long long) val - (long long) (pc + 0x10);
+  long long v;
+
+  if (delta % 4 != 0)
+    {
+      as_bad_where (fixP->fx_file, fixP->fx_line,
+		    _("branch target is not 4-byte aligned"));
+      return false;
+    }
+  v = delta / 4;
+
+  if (cuda_mach >= 90)
+    {
+      if (v < -(1LL << 55) || v >= (1LL << 55))
+	{
+	  as_bad_where (fixP->fx_file, fixP->fx_line,
+			_("branch displacement out of range for sm_%u"),
+			cuda_mach);
+	  return false;
+	}
+      cuda_set_bits (p, 16, 8, (unsigned long long) v & 0xff);
+      cuda_set_bits (p, 34, 48, ((unsigned long long) v >> 8) & 0xffffffffffffULL);
+    }
+  else
+    {
+      if (v < -(1LL << 23) || v >= (1LL << 23))
+	{
+	  as_bad_where (fixP->fx_file, fixP->fx_line,
+			_("branch displacement out of range for sm_%u"),
+			cuda_mach);
+	  return false;
+	}
+      cuda_set_bits (p, 34, 24, (unsigned long long) v & 0xffffff);
+    }
+  return true;
+}
+
 void
-md_apply_fix (fixS *fixP, valueT *valP, segT seg ATTRIBUTE_UNUSED)
+md_apply_fix (fixS *fixP, valueT *valP, segT seg)
 {
   char *where;
   valueT val = *valP;
 
   if (cuda_is_cuda_reloc (fixP->fx_r_type))
     {
+      /* A branch whose target is defined in this very section is resolved
+	 here: a REL relocation cannot carry the target offset, so emitting
+	 one would send the branch to the section start.  Cross-section
+	 targets (the normal cross-function case) keep the relocation.  */
+      if (fixP->fx_addsy != NULL && S_IS_DEFINED (fixP->fx_addsy)
+	  && S_GET_SEGMENT (fixP->fx_addsy) == seg
+	  && cuda_resolve_branch_fix (fixP, val))
+	{
+	  fixP->fx_done = 1;
+	  return;
+	}
       fixP->fx_done = 0;
       return;
     }

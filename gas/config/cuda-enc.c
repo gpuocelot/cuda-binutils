@@ -29,6 +29,20 @@
 static char enc_err[192];
 static bool enc_err_fatal;
 
+/* True when the request carries an operand of KIND.  */
+
+static bool
+cuda_has_operand_kind (const struct cuda_insn_request *req,
+		       enum cuda_operand_kind kind)
+{
+  unsigned int i;
+
+  for (i = 0; i < req->nops; i++)
+    if (req->ops[i].kind == kind)
+      return true;
+  return false;
+}
+
 static uint64_t
 mask_width (unsigned int width)
 {
@@ -388,10 +402,13 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	    const struct cuda_enc_group *groups,
 	    const struct cuda_enc_insn *insn,
 	    const struct cuda_suffixes *suf, uint64_t *out_lo,
-	    uint64_t *out_hi, unsigned int *cost)
+	    uint64_t *out_hi, unsigned int *cost,
+	    struct cuda_reloc_request *relout, unsigned int *nrelout)
 {
   uint64_t lo, hi;
   unsigned int g, i, opidx = 0;
+
+  *nrelout = 0;
   lo = insn->opcode & 0xfff;
   hi = 0;
   if (insn->match | insn->value)
@@ -429,7 +446,12 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	  return false;
 	}
       op = &req->ops[opidx++];
-      if (!operand_matches (grp->kind, op))
+      /* A branch target may be written as a symbol: the immediate field
+	 then receives zero and the front end emits a CUDA relocation, the
+	 same shape nvcc produces for a cross-function branch.  */
+      if (!operand_matches (grp->kind, op)
+	  && !(grp->kind == K_IMM && op->kind == CUDA_OP_SYMBOL
+	       && (insn->flags & CUDA_ENC_F_BRANCH)))
 	return false;
 
       if (grp->kind == K_MEM)
@@ -471,6 +493,34 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       else if (grp->kind == K_IMM)
 	{
 	  uint64_t v;
+	  if (op->kind == CUDA_OP_SYMBOL)
+	    {
+	      struct cuda_reloc_request *r;
+
+	      if (!(insn->flags & CUDA_ENC_F_BRANCH))
+		return false;
+	      if (*nrelout >= 1)
+		return false;
+	      /* The whole instruction is the relocation site, exactly as
+		 nvcc emits it (r_offset = instruction start, field zero).
+		 BFD_RELOC_CUDA_CALL resolves to the 47-bit absolute form on
+		 pre-Hopper cores and the 55-bit split form from sm_90.  */
+	      r = &relout[(*nrelout)++];
+	      memset (r, 0, sizeof (*r));
+	      r->op_index = opidx - 1;
+	      r->offset = 0;
+	      r->size = 16;
+	      r->addend = 0;
+	      r->pcrel = 0;
+	      r->type = BFD_RELOC_CUDA_CALL;
+	      for (i = 0; i < grp->nf; i++)
+		{
+		  const struct cuda_enc_field *f
+		    = &fields[insn->first_field + grp->fidx[i]];
+		  put_bits (&lo, &hi, f->lo, f->width, 0);
+		}
+	      continue;
+	    }
 	  if (op->kind != CUDA_OP_IMM)
 	    return false;
 	  if (op->flags & CUDA_OPF_FLOAT)
@@ -685,6 +735,8 @@ cuda_encode_insn (const struct cuda_insn_request *req,
   const char *family;
   unsigned int count, i;
   uint64_t best_lo = 0, best_hi = 0, lo, hi;
+  struct cuda_reloc_request crel, best_rel;
+  unsigned int cnrel = 0, best_nrel = 0;
   unsigned int best_cost = 0;
   const struct cuda_enc_insn *chosen = NULL;
   bool found = false, ambiguous = false;
@@ -746,7 +798,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	    continue;
 	}
       if (!encode_one (req, family, fields, groups, insn, &suf,
-		       &lo, &hi, &cost))
+		       &lo, &hi, &cost, &crel, &cnrel))
 	{
 	  if (enc_err_fatal)
 	    {
@@ -763,6 +815,8 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	  best_hi = hi;
 	  best_cost = cost;
 	  chosen = insn;
+	  best_rel = crel;
+	  best_nrel = cnrel;
 	  found = true;
 	  ambiguous = false;
 	}
@@ -790,6 +844,22 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 		  "modifier suffix in `%s' cannot be expressed by any "
 		  "encoding row for its operand form on sm_%u; refusing to "
 		  "drop it", req->mnemonic, req->mach);
+      else if (cuda_has_operand_kind (req, CUDA_OP_CBANK))
+	snprintf (enc_err, sizeof (enc_err),
+		  "constant-bank operand in `%s' is parsed but not encoded: "
+		  "bank (54..58) and offset (40..53, /4) are known, but the "
+		  "register field such a form leaves is not modelled",
+		  req->mnemonic);
+      else if (cuda_has_operand_kind (req, CUDA_OP_DESC))
+	snprintf (enc_err, sizeof (enc_err),
+		  "descriptor operand in `%s' is parsed but not encoded: the "
+		  "row's descriptor field geometry is not modelled for this "
+		  "instruction; refusing to guess", req->mnemonic);
+      else if (cuda_has_operand_kind (req, CUDA_OP_TMEM)
+	       || cuda_has_operand_kind (req, CUDA_OP_VECTOR))
+	snprintf (enc_err, sizeof (enc_err),
+		  "TMEM/vector operand in `%s' is parsed but not encoded on "
+		  "sm_%u", req->mnemonic, req->mach);
       else if (strcasecmp (base, "ret") == 0)
 	snprintf (enc_err, sizeof (enc_err),
 		  "RET is parsed (`RET R12 0x20`) but the encoder table row "
@@ -832,6 +902,9 @@ cuda_encode_insn (const struct cuda_insn_request *req,
       res->bytes[8 + i] = (unsigned char) (best_hi >> (8 * i));
     }
   res->len = 16;
+  for (i = 0; i < best_nrel; i++)
+    res->relocs[i] = best_rel;
+  res->nrelocs = best_nrel;
   return true;
 }
 
