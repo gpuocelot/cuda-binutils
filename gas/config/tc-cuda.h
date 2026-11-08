@@ -112,6 +112,9 @@ struct cuda_insn_request
   unsigned int guard;
   unsigned int guard_neg;
   unsigned int nops;
+  unsigned long long control;
+  unsigned int has_control;
+  bfd_vma pc;
   struct cuda_operand ops[CUDA_MAX_OPERANDS];
 };
 

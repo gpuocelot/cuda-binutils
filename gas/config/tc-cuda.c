@@ -54,6 +54,26 @@ cuda_target_format (void)
   return cuda_64bit ? "elf64-nvidia" : "elf32-nvidia";
 }
 
+/* Optional scheduling/control word for the next instructions (0..2^23-1).
+   Gas does not schedule: without .control the encoder emits zero control
+   bits, which differs from ptxas output for every instruction.  */
+static unsigned long long cuda_control_value;
+static bool cuda_control_set;
+
+static void
+cuda_directive_control (int ignore ATTRIBUTE_UNUSED)
+{
+  signed int value = get_absolute_expression ();
+
+  if (value < 0 || value >= (1 << 23))
+    as_bad (_("control word must be in the range 0..0x7fffff"));
+  else
+    {
+      cuda_control_value = (unsigned int) value;
+      cuda_control_set = true;
+    }
+}
+
 /* Parse sm_80 / sm80 / 80 / compute_80 into a machine number.  */
 static bool
 cuda_parse_sm (const char *s, unsigned int *out)
@@ -553,9 +573,11 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
   else if (isalpha ((unsigned char) *s) || *s == '_' || *s == '.'
 	   || *s == '$')
     {
-      op->kind = CUDA_OP_SYMBOL;
-      op->name = xstrdup (s);
-      return true;
+      /* The encoder does not emit relocations yet; keep the diagnostic
+	 instead of crashing in the fixup path.  */
+      cuda_op_error (tok, _("symbolic operand is not supported by the "
+			    "SASS encoder yet"));
+      return false;
     }
   else
     {
@@ -728,6 +750,9 @@ md_assemble (char *str)
     }
 
   memset (&req, 0, sizeof (req));
+  req.control = cuda_control_value;
+  req.has_control = cuda_control_set;
+  req.pc = frag_now_fix ();
   if (!cuda_parse_guard (&p, &req))
     {
       free (line);
@@ -1068,5 +1093,13 @@ CUDA SASS options:\n\
 const pseudo_typeS md_pseudo_table[] =
 {
   { "target", cuda_directive_target, 0 },
+  { "control", cuda_directive_control, 0 },
   { NULL, NULL, 0 }
 };
+
+/* The CUDA target keeps its optional helpers in separate translation units
+   for clarity, but the gas build links only config/tc-<cpu>.o.  Include them
+   here so a plain `--target=cuda` build always has the encoder and metadata
+   builder available; the Makefile still lists them for distribution.  */
+#include "cuda-meta.c"
+#include "cuda-enc.c"
