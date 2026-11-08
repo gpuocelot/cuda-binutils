@@ -110,6 +110,34 @@ cuda_popcount64 (unsigned long long v)
   return n;
 }
 
+/* A row whose register field is wider than the register file cannot be
+   describing a register.  The Blackwell encoder tables contain such rows:
+   for opcode 0x947 on sm_121a the same BRA word is encoded through a row
+   with a 48-bit "reg" operand, and that row has a more specific mask than
+   the honest guard+imm_shr2+imm_shr10 row, so scoring alone prefers it and
+   objdump prints two nonsense registers before the target.  Penalising the
+   row (rather than deleting it) keeps the fallback for the case where no
+   plausible row exists.  */
+
+static bool
+cuda_insn_plausible (const struct cuda_sass_table *table,
+		     const struct cuda_sass_insn *insn)
+{
+  unsigned int i;
+
+  for (i = 0; i < insn->nops; i++)
+    {
+      const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+
+      if ((op->kind == CUDA_SASS_OP_GPR || op->kind == CUDA_SASS_OP_UGPR)
+	  && op->width > 8)
+	return false;
+      if (op->kind == CUDA_SASS_OP_BAR && op->width > 4)
+	return false;
+    }
+  return true;
+}
+
 /* Find the best encoding for one instruction.
 
    Several encodings may share the low-12 opcode.  Each carries the bits it
@@ -129,7 +157,7 @@ cuda_find_insn (const struct cuda_sass_table *table, unsigned int opcode,
 		unsigned long long hw, bool *low_confidence)
 {
   unsigned int lo = 0, hi = table->count;
-  unsigned int best_score = 0;
+  int best_score = 0;
   bool found = false;
   bool have_exact_bit91 = false;
   const struct cuda_sass_insn *best = NULL;
@@ -153,7 +181,7 @@ cuda_find_insn (const struct cuda_sass_table *table, unsigned int opcode,
   for (hi = lo; hi < table->count && table->insns[hi].opcode == opcode; hi++)
     {
       const struct cuda_sass_insn *insn = &table->insns[hi];
-      unsigned int score;
+      int score;
 
       if (insn->bit91 != CUDA_SASS_BIT91_ANY && insn->bit91 != bit91)
 	continue;
@@ -174,6 +202,9 @@ cuda_find_insn (const struct cuda_sass_table *table, unsigned int opcode,
 	 operands is the more informative layout; sparse aliases otherwise
 	 hide descriptor and predicate operands.  */
       score += insn->nops;
+      /* Prefer a row that could describe a real instruction.  */
+      if (!cuda_insn_plausible (table, insn))
+	score -= 1000;
       if (!found || score > best_score)
 	{
 	  best = insn;
@@ -1673,12 +1704,19 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
      field makes the print opt-out rather than opt-in, so an instruction
      added to either mnemonic list later cannot print a fake target.
 
-     The displacement unit changed with Hopper: every mach below 90 uses
-     4-byte units, and every mach from 90 on uses 16-byte units.  The
-     condition is written as mach >= 90 rather than "70..86 vs 90.." so
-     that mach 91..99, which cpu-cuda.c does not define today, would take
-     the newer rule if it ever appears.  BSSY/SSY keep 4-byte units on
-     every generation (319/319 barrier branches in the sm_90 corpus).
+     The displacement encoding changed with Hopper.  Up to sm_89 it is a
+     signed 24-bit count at bit 34 in 4-byte units.  From sm_90 on it is a
+     signed 56-bit count split as an 8-bit low part at bits 16..23 and a
+     48-bit high part at bits 34..81; the whole count is in 4-byte units.
+     Writing it as ((hi48 << 8) | lo8) * 4 covers both the ordinary form
+     (hi48 = displacement/4 >> 8, lo8 = displacement/4 & 0xff, which is why
+     a branch to itself shows lo8 = 0xfc and hi48 = -1) and the compact
+     form seen on sm_90a, where hi48 is zero and only lo8 carries the
+     displacement.  Verified against every NVIDIA oracle we have: 7/7 on
+     sm_90a (including the two compact branches), 5/5 on each of
+     sm_100a/103a/120/121a, and 2340/2340 sm_90 branches land on an
+     instruction start.  BSSY/SSY keep the 30-bit field at bit 34 in
+     4-byte units on every generation (319/319 barrier branches).
 
      Note a deliberate asymmetry with the assembler: the decoder always
      takes the base to be pc + 16 and ignores instruction bit 32, which
@@ -1692,8 +1730,6 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       unsigned int family_bits =
 	cuda_is_barrier_branch (insn->mnemonic) ? 30 : 24;
       unsigned int width_bits;
-      unsigned int unit =
-	(info->mach >= 90 && cuda_is_branch (insn->mnemonic)) ? 16 : 4;
       unsigned long long field;
       long long off;
       bool has_target;
@@ -1728,10 +1764,36 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	 two.  The truncation is deliberate: bits above it are zero in
 	 every corpus word we have, and widening it would change printed
 	 targets that are currently verified against the oracle.  */
-      width_bits = (disp != NULL && disp->width < family_bits)
-	? disp->width : family_bits;
-      field = (lw >> 34) & (((unsigned long long) 1 << width_bits) - 1);
-      off = (long long) field;
+      if (cuda_is_barrier_branch (insn->mnemonic)
+	  || info->mach < 90)
+	{
+	  /* Signed 24-bit count at bit 34 (30 for BSSY/SSY), 4-byte units.
+	     The table says the branch field is 48 bits wide, but the
+	     assembler contract is signed 24 and widening it would change
+	     targets that are verified against the oracle; bits above 23
+	     are zero in every corpus word we have.  */
+	  width_bits = (disp != NULL && disp->width < family_bits)
+	    ? disp->width : family_bits;
+	  field = (lw >> 34) & (((unsigned long long) 1 << width_bits) - 1);
+	  off = (long long) field;
+	  if ((field & ((unsigned long long) 1 << (width_bits - 1))) != 0)
+	    off -= (long long) 1 << width_bits;
+	  off *= 4;
+	}
+      else
+	{
+	  /* sm_90 and newer: signed 56-bit count, low 8 bits at 16..23.  */
+	  long long hi48 = (long long) ((lw >> 34) | ((hw & 0x3ffff) << 30));
+	  unsigned int lo8 = (unsigned int) ((lw >> 16) & 0xff);
+	  long long raw;
+
+	  if (hi48 >= ((long long) 1 << 47))
+	    hi48 -= (long long) 1 << 48;
+	  raw = (hi48 << 8) | (long long) lo8;
+	  if (raw >= ((long long) 1 << 55))
+	    raw -= (long long) 1 << 56;
+	  off = raw * 4;
+	}
 
       /* An indirect jump through the constant bank has no displacement;
 	 its address is the constant-bank operand.  */
@@ -1743,8 +1805,6 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  return width;
 	}
 
-      if ((field & ((unsigned long long) 1 << (width_bits - 1))) != 0)
-	off -= (long long) 1 << width_bits;
       for (i = 0; i < insn->nops; i++)
 	{
 	  const struct cuda_sass_operand *op = &ops[i];
@@ -1765,7 +1825,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       if (has_target)
 	(*info->fprintf_func) (info->stream, "%s0x%llx",
 			       printed ? ", " : " ",
-			       (unsigned long long) (pc + 16 + unit * off));
+			       (unsigned long long) (pc + 16 + off));
       return width;
     }
 
