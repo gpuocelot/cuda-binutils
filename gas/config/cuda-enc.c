@@ -130,7 +130,18 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	    uint64_t *out_hi, unsigned int *cost)
 {
   uint64_t lo, hi;
-  unsigned int g, i;
+  unsigned int g, i, opidx = 0;
+  struct cuda_insn_request rcopy;
+
+  /* RET_R12 prints `RET R12 0x20`; the table stores sImm before Ra.  */
+  if (strcasecmp (req->mnemonic, "ret") == 0 && req->nops == 2
+      && req->ops[0].kind == CUDA_OP_GPR && req->ops[1].kind == CUDA_OP_IMM)
+    {
+      rcopy = *req;
+      rcopy.ops[0] = req->ops[1];
+      rcopy.ops[1] = req->ops[0];
+      req = &rcopy;
+    }
 
   lo = insn->opcode & 0xfff;
   hi = 0;
@@ -142,11 +153,21 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       const struct cuda_enc_group *grp = &groups[insn->first_group + g];
       const struct cuda_operand *op;
 
-      if (g >= req->nops)
+      if (grp->kind == K_GUARD)
+	{
+	  for (i = 0; i < grp->nf; i++)
+	    {
+	      const struct cuda_enc_field *f
+		= &fields[insn->first_field + grp->fidx[i]];
+	      put_bits (&lo, &hi, f->lo, f->width, req->guard);
+	    }
+	  continue;
+	}
+      if (opidx >= req->nops)
 	{
 	  /* BRA/CALL print only the target; the predicate is implicit PT.  */
 	  if ((insn->flags & CUDA_ENC_F_IMPLICIT_PT)
-	      && grp->kind == K_PRED && g == req->nops)
+	      && grp->kind == K_PRED && opidx == req->nops)
 	    {
 	      for (i = 0; i < grp->nf; i++)
 		{
@@ -158,7 +179,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	    }
 	  return false;
 	}
-      op = &req->ops[g];
+      op = &req->ops[opidx++];
       if (!operand_matches (grp->kind, op))
 	return false;
 
