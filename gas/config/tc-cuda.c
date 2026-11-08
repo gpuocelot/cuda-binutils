@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <string.h>
+#include <strings.h>
 
 const char comment_chars[]        = "#";
 const char line_comment_chars[]   = "#";
@@ -370,9 +371,10 @@ cuda_parse_cbank (char *s, struct cuda_operand *op, const char *tok)
   char *close, *inner, *next;
   long long bank;
 
-  memset (op, 0, sizeof (*op));
   op->reg = ~0U;
   op->bank = ~0U;
+  op->imm = 0;
+  op->width = 0;
   s = cuda_trim (s + 2);		/* skip "c["  */
   close = strchr (s, ']');
   if (close == NULL)
@@ -414,9 +416,10 @@ cuda_parse_desc (char *s, struct cuda_operand *op, const char *tok)
   unsigned int ureg;
   const char *rest;
 
-  memset (op, 0, sizeof (*op));
   op->reg = ~0U;
   op->bank = ~0U;
+  op->imm = 0;
+  op->width = 0;
   s = cuda_trim (s + 5);		/* skip "desc["  */
   if (!cuda_parse_reg (s, "UR", 63, &ureg, &rest))
     {
@@ -487,9 +490,9 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
       s++;
     }
 
-  if (strncmp (s, "c[", 2) == 0)
+  if (strncasecmp (s, "c[", 2) == 0)
     return cuda_parse_cbank (s, op, tok);
-  if (strncmp (s, "desc[", 5) == 0)
+  if (strncasecmp (s, "desc[", 5) == 0)
     return cuda_parse_desc (s, op, tok);
   if (*s == '[')
     {
@@ -502,40 +505,40 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
       *close = '\0';
       return cuda_parse_mem (s + 1, op, tok);
     }
-  if (strncmp (s, "tmem[", 5) == 0 || strncmp (s, "vec[", 4) == 0)
+  if (strncasecmp (s, "tmem[", 5) == 0 || strncasecmp (s, "vec[", 4) == 0)
     {
       op->kind = (s[0] == 't' ? CUDA_OP_TMEM : CUDA_OP_VECTOR);
       op->name = xstrdup (s);
       return true;
     }
 
-  if (strcmp (s, "RZ") == 0)
+  if (strcasecmp (s, "RZ") == 0)
     {
       op->kind = CUDA_OP_GPR;
       op->reg = 255;
       return true;
     }
-  if (strcmp (s, "URZ") == 0)
+  if (strcasecmp (s, "URZ") == 0)
     {
       op->kind = CUDA_OP_UGPR;
       op->reg = 63;
       op->flags |= CUDA_OPF_UNIFORM;
       return true;
     }
-  if (strcmp (s, "PT") == 0)
+  if (strcasecmp (s, "PT") == 0)
     {
       op->kind = CUDA_OP_PRED;
       op->reg = 7;
       return true;
     }
-  if (strcmp (s, "UPT") == 0)
+  if (strcasecmp (s, "UPT") == 0)
     {
       op->kind = CUDA_OP_UPRED;
       op->reg = 7;
       op->flags |= CUDA_OPF_UNIFORM;
       return true;
     }
-  if (strncmp (s, "SR_", 3) == 0 || strcmp (s, "SRZ") == 0)
+  if (strncasecmp (s, "SR_", 3) == 0 || strcasecmp (s, "SRZ") == 0)
     {
       op->kind = CUDA_OP_SYSREG;
       op->name = xstrdup (s);
@@ -595,9 +598,13 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
       cuda_op_error (tok, _("malformed floating-point immediate"));
       return false;
     }
-  else if (((s[0] == 'R' || s[0] == 'P' || s[0] == 'B')
+  else if (((toupper ((unsigned char) s[0]) == 'R'
+	     || toupper ((unsigned char) s[0]) == 'P'
+	     || toupper ((unsigned char) s[0]) == 'B')
 	    && isdigit ((unsigned char) s[1]))
-	   || (s[0] == 'U' && (s[1] == 'R' || s[1] == 'P')
+	   || (toupper ((unsigned char) s[0]) == 'U'
+	       && (toupper ((unsigned char) s[1]) == 'R'
+		   || toupper ((unsigned char) s[1]) == 'P')
 	       && isdigit ((unsigned char) s[2])))
     {
       cuda_op_error (tok, _("invalid register or register number out of range"));
@@ -844,6 +851,7 @@ md_assemble (char *str)
   if (req.mnemonic[0] == '\0')
     {
       as_bad (_("missing instruction mnemonic"));
+      free (orig_mnemonic);
       free (line);
       return;
     }
@@ -921,6 +929,31 @@ md_assemble (char *str)
     {
       cuda_dump_parsed (&req);
       goto done;
+    }
+
+  if (req.guard_uniform)
+    {
+      as_bad (_("uniform predicate guards are not supported by the SASS "
+		"encoder yet"));
+      goto fail;
+    }
+  for (i = 0; i < req.nops; i++)
+    {
+      if (req.ops[i].kind == CUDA_OP_SYMBOL)
+	{
+	  const char *pos = strstr (line, req.ops[i].name);
+	  as_bad (_("symbolic operand `%s' is not supported by the SASS "
+		    "encoder yet at column %ld"), req.ops[i].name,
+		  pos != NULL ? (long) (pos - line) + 1 : 0);
+	  goto fail;
+	}
+      if ((req.ops[i].flags & (CUDA_OPF_NEGATE | CUDA_OPF_COMPLEMENT
+			       | CUDA_OPF_ABSOLUTE)) != 0)
+	{
+	  as_bad (_("unary modifier on operand %u is not supported by the "
+		    "SASS encoder yet"), i + 1);
+	  goto fail;
+	}
     }
 
   if (cuda_encode_insn == NULL)

@@ -24,6 +24,7 @@
    in the source distribution of this port).  */
 
 #include "cuda-meta.h"
+#include "elf/nvidia.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -31,8 +32,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define SHT_CUDA_INFO 0x70000000u
 
 /* EIATTR identifiers used here.  */
 #define EIATTR_MAX_THREADS		5
