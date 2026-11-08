@@ -397,6 +397,9 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 
       if (strcasecmp (insn->mnemonic, req->mnemonic) != 0)
 	continue;
+      if (strcasecmp (req->mnemonic, "ret") == 0)
+	fprintf (stderr, "RETCAND %s nops %u req %u\n", insn->name,
+		 insn->nops, req->nops);
       if (insn->nops != req->nops
 	  && !((insn->flags & CUDA_ENC_F_IMPLICIT_PT)
 	       && insn->nops == req->nops + 1)
