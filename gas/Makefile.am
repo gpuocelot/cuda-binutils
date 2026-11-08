@@ -489,6 +489,14 @@ config/bfin-lex.c: $(srcdir)/config/bfin-lex.l
 
 config/bfin-lex-wrapper.@OBJEXT@: config/bfin-lex.c config/bfin-parse.h
 
+# tc-cuda.c #includes cuda-enc.c, which #includes the generated
+# cuda-enc-volta.c.  automake cannot see those edges (the files are
+# #included, not compiled), so state them explicitly; without this an edit
+# to the encoder leaves a stale tc-cuda.o behind and the assembler under
+# test is not the one built from the tree.
+config/tc-cuda.@OBJEXT@: config/cuda-enc.c config/cuda-enc.h \
+	config/cuda-enc-volta.c
+
 EXTRA_as_new_SOURCES += config/rl78-parse.y
 config/rl78-parse.c: $(srcdir)/config/rl78-parse.y
 	$(SHELL) $(YLWRAP) $(srcdir)/config/rl78-parse.y y.tab.c $@ y.tab.h config/rl78-parse.h -- $(YACCCOMPILE) -d ;
