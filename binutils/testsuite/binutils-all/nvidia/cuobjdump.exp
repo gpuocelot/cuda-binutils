@@ -191,3 +191,137 @@ if {$status != 0} then {
 } else {
   fail "cuobjdump fails on an empty file"
 }
+
+# ---------------------------------------------------------------------------
+# Content-level assertions.  The checks above only prove that a listing
+# mentions the right words; they would pass on a tool that wrote empty files
+# or wrong bytes.  Everything below compares actual payload bytes against
+# references that were produced by NVIDIA's own cuobjdump 12.9.1
+# (`cuobjdump -xelf all`) from the same containers, so agreement is
+# agreement with an independent implementation, not with ourselves.
+# ---------------------------------------------------------------------------
+
+# Extract into a clean directory and return the status.
+proc cuo_extract { dir cmd } {
+  file delete -force $dir
+  file mkdir $dir
+  return [lindex [remote_exec host "$cmd -o $dir"] 0]
+}
+
+# Byte-compare GOT against REF.  LIMIT>0 compares only the first LIMIT bytes.
+proc cuo_cmp { name got ref {limit 0} } {
+  if {![file exists $got]} then {
+    fail $name
+    return
+  }
+  if {$limit > 0} then {
+    set status [lindex [remote_exec host "cmp -s -n $limit $got $ref"] 0]
+  } else {
+    set status [lindex [remote_exec host "cmp -s $got $ref"] 0]
+  }
+  if {$status == 0} then {
+    pass $name
+  } else {
+    fail $name
+  }
+}
+
+set ref "$srcdir/$subdir"
+
+# A plain fatbin: both images must come out byte-exact.
+set fatdir "tmpdir/nvx-fatbin"
+cuo_extract $fatdir "${CUOBJDUMP} -x $fatbin"
+cuo_cmp "cuobjdump -x reproduces the sm_80 fatbin image" \
+  "$fatdir/fatbin-sample.1.sm_80.cubin" "$ref/fatbin-sample.sm_80.ref.cubin"
+cuo_cmp "cuobjdump -x reproduces the sm_86 fatbin image" \
+  "$fatdir/fatbin-sample.2.sm_86.cubin" "$ref/fatbin-sample.sm_86.ref.cubin"
+
+# A host ELF: the image bytes must match exactly.  The container stores
+# each image padded to 8 bytes; extraction must trim to the ELF's true
+# length (e_shoff + shnum * entsize), which is what NVIDIA's tool writes.
+set hostdir "tmpdir/nvx-host"
+cuo_extract $hostdir "${CUOBJDUMP} -x $host"
+cuo_cmp "cuobjdump -x reproduces the sm_80 host image" \
+  "$hostdir/host-sample.1.sm_80.cubin" "$ref/host-sample.sm_80.ref.cubin"
+cuo_cmp "cuobjdump -x reproduces the sm_86 host image" \
+  "$hostdir/host-sample.2.sm_86.cubin" "$ref/host-sample.sm_86.ref.cubin"
+
+# A relocatable fatbin (__nv_relfatbin): byte-exact, including the ET_REL
+# symbol table.
+set rdcdir "tmpdir/nvx-rdc"
+cuo_extract $rdcdir "${CUOBJDUMP} -x $ref/rdc-a.o"
+cuo_cmp "cuobjdump -x reproduces a relocatable image" \
+  "$rdcdir/rdc-a.1.sm_80.cubin" "$ref/rdc-a.sm_80.ref.cubin"
+
+# An archive: each member's image must match, so a member cannot be
+# silently duplicated or swapped.
+set ardir "tmpdir/nvx-arch-bytes"
+cuo_extract $ardir "${CUOBJDUMP} -x $archive"
+cuo_cmp "cuobjdump -x reproduces archive member a" \
+  "$ardir/libdev.a.o.1.sm_80.cubin" "$ref/rdc-a.sm_80.ref.cubin"
+cuo_cmp "cuobjdump -x reproduces archive member b" \
+  "$ardir/libdev.b.o.1.sm_80.cubin" "$ref/libdev.b.sm_80.ref.cubin"
+
+# LZ4: the LZ4 decoder is hand-written and had no fixture at all.  Extract
+# the PTX and compare with the uncompressed reference.
+set lz4 "$ref/lz4.fatbin"
+set lz4dir "tmpdir/nvx-lz4"
+file delete -force $lz4dir
+file mkdir $lz4dir
+remote_exec host "${CUOBJDUMP} --extract-ptx -o $lz4dir $lz4" "" "/dev/null" "/dev/null"
+cuo_cmp "cuobjdump decodes LZ4 payloads" \
+  "$lz4dir/lz4.1.sm_90.ptx" "$ref/lz4.ref.ptx"
+
+# --dump-ptx must reproduce the PTX text byte for byte: the payload is
+# already NUL terminated and no newline may be appended.
+set ptxref "$ref/fatbin-sample.sm_80.ref.ptx"
+set ptxout "tmpdir/nvx-dump.ptx"
+remote_exec host "${CUOBJDUMP} --dump-ptx $fatbin" "" "/dev/null" "$ptxout"
+cuo_cmp "cuobjdump --dump-ptx reproduces the PTX text" $ptxout $ptxref
+
+# SASS text: the same instruction must be produced by cuobjdump --sass and
+# by objdump -d, so the two disassembly paths cannot diverge silently.
+set sass_line "ISETP.EQ.U32.AND P0, PT, R0, RZ, PT"
+set sass [cuo_text "${CUOBJDUMP} --sass $cubin"]
+set dis [cuo_text "${OBJDUMP} -d --insn-width=16 $cubin"]
+if {[string match "*$sass_line*" $sass]
+    && [string match "*$sass_line*" $dis]} then {
+  pass "cuobjdump --sass agrees with objdump -d"
+} else {
+  fail "cuobjdump --sass agrees with objdump -d"
+}
+
+# Relocation content: assert the offsets, types and symbol names, not just
+# the section header.
+set reltext [cuo_text "${CUOBJDUMP} -r $cubin"]
+set relok 1
+foreach line {"00000120 R_CUDA_ABS32_LO_32 cg_entry_rasterLock"
+              "00000130 R_CUDA_ABS32_HI_32 cg_entry_rasterLock"
+              "00000190 R_CUDA_ABS32_LO_32 cg_entry_timeoutNotification"
+              "000001a0 R_CUDA_ABS32_HI_32 cg_entry_timeoutNotification"} {
+  if {![string match "*$line*" $reltext]} then {
+    set relok 0
+  }
+}
+if {$relok} then {
+  pass "cuobjdump -r prints exact relocation records"
+} else {
+  fail "cuobjdump -r prints exact relocation records"
+}
+
+# zstd: listable, but extraction must fail naming the codec and must not
+# leave an empty file behind.
+set zd "tmpdir/nvx-zstd"
+file delete -force $zd
+file mkdir $zd
+set zout "tmpdir/nvx-zstd.out"
+set zres [remote_exec host "${CUOBJDUMP} -x -o $zd $zstd 2>&1" "" "/dev/null" "$zout"]
+set zstatus [lindex $zres 0]
+set ztext [cuo_text "cat $zout"]
+set zfiles [glob -nocomplain -directory $zd *]
+if {$zstatus != 0 && [string match "*zstd*" $ztext]
+    && [llength $zfiles] == 0} then {
+  pass "cuobjdump -x fails closed on zstd and writes nothing"
+} else {
+  fail "cuobjdump -x fails closed on zstd and writes nothing"
+}

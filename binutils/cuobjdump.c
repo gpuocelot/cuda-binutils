@@ -96,6 +96,12 @@ static const char *arch_filter;
 static const char *output_dir = ".";
 static const char *target_option;
 static bool had_error;
+static bool ptx_dumped;
+
+/* Defined below; used when trimming a stored cubin payload to the size the
+   ELF headers declare.  */
+
+static bfd_size_type legacy_elf_size (const bfd_byte *, bfd_size_type);
 
 /* File name stem of ORIGIN: its base name without the extension.  */
 
@@ -454,17 +460,24 @@ process_fatbin_blob (const bfd_byte *data, bfd_size_type size,
 	    len = nul - buf;
 	}
 
-      /* The BFD section of an uncompressed image is trimmed to the ELF
-	 size; NVIDIA's tool extracts the stored payload, which includes
-	 the padding to the 8-byte boundary.  Copy from the blob in that
-	 case so that extraction is byte-identical.  */
+      /* The stored payload of an uncompressed image is padded to the
+	 8-byte boundary.  NVIDIA's tool extracts the ELF's true length,
+	 so trim to the size derived from the ELF headers; fall back to
+	 the stored payload if the headers do not parse.  The flat-cubin
+	 and archive paths are unaffected: they go through BFD sections,
+	 which are already trimmed.  */
       if (kind == NV_IMAGE_CUBIN && info.compression == 0
 	  && info.payload_offset <= size
 	  && info.payload_size <= size - info.payload_offset)
 	{
+	  const bfd_byte *payload = data + info.payload_offset;
+	  bfd_size_type plen = info.payload_size;
+	  bfd_size_type elen = legacy_elf_size (payload, plen);
+
+	  if (elen != 0 && elen <= plen)
+	    plen = elen;
 	  add_image (kind, origin, sec->name, sm, bits, elf_class, version,
-		     flags, data + info.payload_offset, info.payload_size,
-		     root, stem, false);
+		     flags, payload, plen, root, stem, false);
 	  free (buf);
 	  continue;
 	}
@@ -1690,9 +1703,15 @@ process_image (const struct nv_image *im)
     {
       if (actions & ACTION_DUMP_PTX)
 	{
+	  /* Write the PTX text exactly as stored: the payload is already
+	     NUL terminated and its length excludes the terminator, so no
+	     newline may be appended here.  Separate consecutive images
+	     with one newline, but do not add a trailing one.  */
+	  if (ptx_dumped)
+	    putchar ('\n');
 	  if (im->size > 0)
 	    fwrite (im->data, 1, im->size, stdout);
-	  putchar ('\n');
+	  ptx_dumped = true;
 	}
       if (actions & ACTION_EXTRACT_PTX)
 	extract_image (im);
