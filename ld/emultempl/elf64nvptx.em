@@ -63,12 +63,18 @@ gld${EMULATION_NAME}_after_open (void)
    every input function.  */
 
 extern bool bfd_cuda_prune_unreachable (struct bfd_link_info *);
+extern bool bfd_cuda_prepare_debug_frame (struct bfd_link_info *);
 
 static void
 gld${EMULATION_NAME}_after_check_relocs (void)
 {
-  if (cuda_dce && !bfd_link_relocatable (&link_info))
+  if (bfd_link_relocatable (&link_info))
+    return;
+  if (cuda_dce)
     bfd_cuda_prune_unreachable (&link_info);
+  /* nvlink keeps .debug_frame and bakes one relocation per retained
+     function.  Do this for every final link, with or without DCE.  */
+  bfd_cuda_prepare_debug_frame (&link_info);
 }
 
 EOF

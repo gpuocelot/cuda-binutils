@@ -396,10 +396,10 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
     return true;
 
   /* .debug_frame is the one section nvlink patches eagerly: self
-     relocations become section_base+addend and R_CUDA_UNUSED_CLEAR64
-     fields become zero.  The relocations themselves are then dropped.
-     Mark them R_CUDA_NONE/0; elfNN_cuda_update_relocs compacts them out
-     of the output relocation section.  */
+     relocations become section_base+addend, R_CUDA_UNUSED_CLEAR64 fields
+     of removed functions become zero, and relocations against removed
+     functions disappear.  The surviving R_CUDA_64 relocations (one per
+     retained function) are kept for the loader.  */
   if (info->emitrelocations
       && strcmp (bfd_section_name (input_section), ".debug_frame") == 0)
     {
@@ -410,10 +410,24 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 	  bfd_vma addend = 0;
 	  bfd_vma value;
 	  asection *symsec = NULL;
+	  bool dead = false;
 
 	  if (r_type == R_CUDA_UNUSED_CLEAR64)
 	    {
-	      if (rel->r_offset + 8 <= size)
+	      /* Keep the field for live functions; nvlink zeroes it only
+		 for the functions it removed.  */
+	      if (r_symndx < symtab_hdr->sh_info)
+		{
+		  Elf_Internal_Sym *sym = local_syms + r_symndx;
+
+		  if (sym->st_shndx != SHN_UNDEF)
+		    {
+		      symsec = bfd_section_from_elf_index (input_bfd,
+							   sym->st_shndx);
+		      dead = symsec != NULL && (symsec->flags & SEC_EXCLUDE);
+		    }
+		}
+	      if (dead && rel->r_offset + 8 <= size)
 		memset (contents + rel->r_offset, 0, 8);
 	      rel->r_info = ELFNN_R_INFO (0, R_CUDA_NONE);
 	      continue;
@@ -428,7 +442,13 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 		continue;
 	      symsec = bfd_section_from_elf_index (input_bfd, sym->st_shndx);
 	      if (symsec != input_section)
-		continue;
+		{
+		  /* A relocation to a function's .debug_frame entry.  Drop
+		     it when the linker removed that function.  */
+		  if (symsec != NULL && (symsec->flags & SEC_EXCLUDE) != 0)
+		    rel->r_info = ELFNN_R_INFO (0, R_CUDA_NONE);
+		  continue;
+		}
 	      addend = rel->r_addend;
 	      /* For SHT_REL the addend lives in the field being patched.  */
 	      if (addend == 0 && rel->r_offset + 8 <= size)
@@ -436,7 +456,18 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 	      value = input_section->output_offset + sym->st_value + addend;
 	    }
 	  else
-	    continue;
+	    {
+	      /* Global function symbol: drop it if the function is dead.  */
+	      struct elf_link_hash_entry *h = NULL;
+
+	      if (sym_hashes != NULL)
+		h = sym_hashes[r_symndx - symtab_hdr->sh_info];
+	      if (h != NULL && h->root.type == bfd_link_hash_defined
+		  && h->root.u.def.section != NULL
+		  && (h->root.u.def.section->flags & SEC_EXCLUDE) != 0)
+		rel->r_info = ELFNN_R_INFO (0, R_CUDA_NONE);
+	      continue;
+	    }
 	  if (rel->r_offset + 8 <= size)
 	    cuda_link_wr64 (contents + rel->r_offset, value);
 	  rel->r_info = ELFNN_R_INFO (0, R_CUDA_NONE);
@@ -1213,6 +1244,146 @@ static bool cuda_link_final;
    symbols, so the original .strtab must not be reinstated in that
    case.  */
 static bool cuda_gc_active;
+
+/* .rela.debug_frame carries information the REL section does not: self
+   relocations with an explicit addend and the UNUSED_CLEAR64 sites.  The
+   REL section is what nvlink emits in the output, so the RELA one is
+   consumed here (its bakes are recorded) and suppressed.  */
+struct cuda_df_bake
+{
+  asection *df;
+  bfd_vma off;
+  bfd_vma addend;
+  bool zero;
+};
+
+static struct cuda_df_bake *cuda_df_bakes;
+static unsigned int cuda_df_nbakes;
+static unsigned int cuda_df_bakes_alloc;
+
+static bool
+cuda_df_record_bake (asection *df, bfd_vma off, bfd_vma addend, bool zero)
+{
+  struct cuda_df_bake *p;
+
+  if (cuda_df_nbakes == cuda_df_bakes_alloc)
+    {
+      unsigned int n = cuda_df_bakes_alloc ? cuda_df_bakes_alloc * 2 : 16;
+      struct cuda_df_bake *np = bfd_malloc (n * sizeof (*np));
+
+      if (np == NULL)
+	return false;
+      if (cuda_df_bakes != NULL)
+	{
+	  memcpy (np, cuda_df_bakes, cuda_df_nbakes * sizeof (*np));
+	  free (cuda_df_bakes);
+	}
+      cuda_df_bakes = np;
+      cuda_df_bakes_alloc = n;
+    }
+  p = &cuda_df_bakes[cuda_df_nbakes++];
+  p->df = df;
+  p->off = off;
+  p->addend = addend;
+  p->zero = zero;
+  return true;
+}
+
+static void
+cuda_df_free (void)
+{
+  free (cuda_df_bakes);
+  cuda_df_bakes = NULL;
+  cuda_df_nbakes = 0;
+  cuda_df_bakes_alloc = 0;
+}
+
+/* Consume every input .rela.debug_frame: record the bakes and zero
+   sites, then hide the section from the output (nvlink writes REL).  */
+
+__attribute__ ((weak)) bool
+bfd_cuda_prepare_debug_frame (struct bfd_link_info *info)
+{
+  bfd *sub;
+
+  if (bfd_link_relocatable (info))
+    return true;
+
+  for (sub = info->input_bfds; sub != NULL; sub = sub->link.next)
+    {
+      asection *rs, *df;
+      arelent **rels;
+      asymbol **syms = NULL;
+      long nsyms, n, i;
+      bfd_size_type amt;
+
+      if (bfd_get_flavour (sub) != bfd_target_elf_flavour)
+	continue;
+      rs = bfd_get_section_by_name (sub, ".rela.debug_frame");
+      if (rs == NULL || rs->reloc_count == 0)
+	continue;
+      df = bfd_get_section_by_name (sub, ".debug_frame");
+      if (df == NULL)
+	continue;
+      nsyms = bfd_canonicalize_symtab (sub, NULL);
+      if (nsyms > 0)
+	{
+	  syms = bfd_malloc ((bfd_size_type) (nsyms + 1) * sizeof (*syms));
+	  if (syms == NULL)
+	    return false;
+	  nsyms = bfd_canonicalize_symtab (sub, syms);
+	}
+      amt = (bfd_size_type) (rs->reloc_count + 1) * sizeof (*rels);
+      rels = bfd_malloc (amt);
+      if (rels == NULL)
+	{
+	  free (syms);
+	  return false;
+	}
+      n = bfd_canonicalize_reloc (sub, rs, rels, syms);
+      for (i = 0; i < n; i++)
+	{
+	  arelent *r = rels[i];
+	  asymbol *sym;
+	  asection *tsec;
+	  unsigned int type;
+
+	  if (r == NULL || r->sym_ptr_ptr == NULL)
+	    continue;
+	  sym = *r->sym_ptr_ptr;
+	  if (sym == NULL)
+	    continue;
+	  type = r->howto != NULL ? r->howto->type : R_CUDA_NONE;
+	  tsec = sym->section;
+	  if (type == R_CUDA_UNUSED_CLEAR64)
+	    {
+	      /* Zero only the fields of functions the linker removed.  */
+	      if (tsec != NULL && (tsec->flags & SEC_EXCLUDE) != 0
+		  && !cuda_df_record_bake (df, r->address, 0, true))
+		goto fail;
+	      continue;
+	    }
+	  if (type == R_CUDA_64 && tsec == df)
+	    {
+	      if (!cuda_df_record_bake (df, r->address, r->addend, false))
+		goto fail;
+	    }
+	}
+      free (rels);
+      free (syms);
+      /* nvlink emits the REL form only.  */
+      rs->reloc_count = 0;
+      if (elf_section_data (rs)->rela.hdr != NULL)
+	elf_section_data (rs)->rela.hdr->sh_size = 0;
+      elf_section_data (rs)->rela.count = 0;
+      continue;
+    fail:
+      free (rels);
+      free (syms);
+      return false;
+    }
+  return true;
+}
 
 static void cuda_link_cache_names (struct cuda_link_part *part);
 
@@ -2405,6 +2576,7 @@ cuda_link_reset (void)
   free (cuda_saved_vmas);
   cuda_saved_vmas = NULL;
   cuda_saved_vma_count = 0;
+  cuda_df_free ();
   cuda_link_active = false;
 }
 
@@ -2962,6 +3134,12 @@ bfd_cuda_prune_unreachable (struct bfd_link_info *info)
 
 	  if (name == NULL)
 	    continue;
+	  /* .debug_frame is rebuilt for every final link: nvlink keeps it
+	     and bakes one relocation per retained function.  */
+	  if (strcmp (name, ".debug_frame") == 0
+	      || strcmp (name, ".rel.debug_frame") == 0
+	      || strcmp (name, ".rela.debug_frame") == 0)
+	    continue;
 	  if (strncmp (name, ".debug", 6) == 0
 	      || strncmp (name, ".rel.debug", 10) == 0
 	      || strncmp (name, ".rela.debug", 11) == 0)
@@ -2990,6 +3168,36 @@ bfd_cuda_prune_unreachable (struct bfd_link_info *info)
   return true;
 }
 #endif /* BFD_CUDA_PRUNE_DEFINED */
+
+/* Apply the recorded RELA bakes to the output .debug_frame bytes.  The
+   section was already written, so seek and patch.  */
+
+static void
+cuda_df_apply_bakes (bfd *abfd)
+{
+  asection *dfout;
+  bfd_vma df_offset;
+  unsigned int i;
+
+  if (cuda_df_nbakes == 0)
+    return;
+  dfout = bfd_get_section_by_name (abfd, ".debug_frame");
+  if (dfout == NULL)
+    return;
+  df_offset = elf_section_data (dfout)->this_hdr.sh_offset;
+
+  for (i = 0; i < cuda_df_nbakes; i++)
+    {
+      struct cuda_df_bake *b = &cuda_df_bakes[i];
+      bfd_byte buf[8];
+      bfd_vma value = b->zero ? 0 : b->df->output_offset + b->addend;
+
+      cuda_link_wr64 (buf, value);
+      if (bfd_seek (abfd, df_offset + b->df->output_offset + b->off,
+		    SEEK_SET) == 0)
+	bfd_write (buf, 8, abfd);
+    }
+}
 
 static bool
 elfNN_cuda_final_write_processing (bfd *abfd)
@@ -3030,6 +3238,7 @@ elfNN_cuda_final_write_processing (bfd *abfd)
 	    cuda_link_compact_debug_relocs
 	      (abfd, sec, &elf_section_data (sec)->this_hdr);
 	}
+      cuda_df_apply_bakes (abfd);
       for (sec = abfd->sections; sec != NULL; sec = sec->next)
 	{
 	  if ((sec->flags & SEC_EXCLUDE) != 0)
