@@ -13,7 +13,7 @@ extern bool bfd_cuda_get_apply_relocs (void);
 
 /* nvlink removes functions that no kernel can reach.  Do the same for
    a final cubin; --no-cuda-dce keeps every input function.  */
-static bool cuda_dce = true;
+static bool cuda_dce = false;
 
 /* elf.em defines this inside the block that is skipped when AFTER_OPEN is
    overridden.  Plugins are irrelevant for a cubin, but the entry must

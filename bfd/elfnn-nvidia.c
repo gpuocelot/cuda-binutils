@@ -2798,21 +2798,36 @@ cuda_gc_filter_reloc_header (bfd *abfd, asection *target,
   bfd_byte *buf, *out;
   asection *relsec = hdr->bfd_section;
   bool is64 = get_elf_backend_data (abfd)->s->arch_size == 64;
+  char relname[64];
 
   *kept_out = 0;
+  if (relsec == NULL)
+    {
+      const char *tname = bfd_section_name (target);
+      const char *suffix = tname != NULL ? tname : "";
+      const char *prefix = hdr->sh_type == SHT_RELA ? ".rela" : ".rel";
+
+      if (strlen (prefix) + strlen (suffix) + 1 < sizeof (relname))
+	{
+	  sprintf (relname, "%s%s", prefix, suffix);
+	  relsec = bfd_get_section_by_name (owner, relname);
+	}
+    }
   if (hdr->sh_size == 0 || entsize == 0 || relsec == NULL)
     return true;
   count = hdr->sh_size / entsize;
   buf = bfd_malloc (hdr->sh_size);
-  out = bfd_alloc (abfd, hdr->sh_size);
+  out = bfd_malloc (hdr->sh_size);
   if (buf == NULL || out == NULL)
     {
       free (buf);
+      free (out);
       return false;
     }
   if (! bfd_get_section_contents (owner, relsec, buf, 0, hdr->sh_size))
     {
       free (buf);
+      free (out);
       return false;
     }
   for (i = 0; i < count; i++)
@@ -2824,9 +2839,9 @@ cuda_gc_filter_reloc_header (bfd *abfd, asection *target,
 	? (unsigned int) (info >> 32) : (unsigned int) (info >> 8);
       bool drop = false;
 
-      if (sym != 0 && syms != NULL && sym <= (unsigned int) nsyms)
+      if (sym != 0 && syms != NULL && sym < (unsigned int) nsyms)
 	{
-	  asymbol *s = syms[sym - 1];
+	  asymbol *s = syms[sym];
 	  asection *ts = s != NULL ? s->section : NULL;
 
 	  if (ts != NULL && !ts->gc_mark
@@ -2839,17 +2854,11 @@ cuda_gc_filter_reloc_header (bfd *abfd, asection *target,
 	  kept++;
 	}
     }
-  if (strcmp (bfd_section_name (target), ".debug_frame") == 0)
-    fprintf (stderr, "DBG filter %s relsec=%s count=%lu kept=%lu hdr=%p\n",
-	     bfd_section_name (target),
-	     relsec ? bfd_section_name (relsec) : "-",
-	     (unsigned long) count, (unsigned long) kept, (void *) hdr);
   if (kept != count)
     {
       hdr->sh_size = kept * entsize;
       hdr->contents = out;
       relsec->size = kept * entsize;
-      relsec->contents = out;
     }
   free (buf);
   *kept_out = (unsigned int) kept;
