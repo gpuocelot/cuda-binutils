@@ -74,7 +74,7 @@ family_for_mach (unsigned int mach, const struct cuda_enc_field **fields,
       *count = cuda_enc_tu10x_count;
       return "tu10x";
     }
-  if (mach >= 80 && mach <= 89)
+  if (mach >= 80 && mach <= 99)
     {
       *fields = cuda_enc_ga10x_fields;
       *groups = cuda_enc_ga10x_groups;
@@ -108,7 +108,7 @@ operand_matches (unsigned int tkind, const struct cuda_operand *op)
     case K_UGPR: return op->kind == CUDA_OP_UGPR;
     case K_PRED: return op->kind == CUDA_OP_PRED || op->kind == CUDA_OP_UPRED;
     case K_BAR:  return op->kind == CUDA_OP_BARRIER;
-    case K_IMM:  return op->kind == CUDA_OP_IMM || op->kind == CUDA_OP_SYMBOL;
+    case K_IMM:  return op->kind == CUDA_OP_IMM;
     case K_MEM:  return op->kind == CUDA_OP_MEM;
     default:     return false;
     }
@@ -135,7 +135,22 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       const struct cuda_operand *op;
 
       if (g >= req->nops)
-	return false;
+	{
+	  /* BRA/CALL print only the target; the predicate is implicit PT.  */
+	  if ((strcasecmp (insn->mnemonic, "BRA") == 0
+	       || strcasecmp (insn->mnemonic, "CALL") == 0)
+	      && grp->kind == K_PRED && g == req->nops)
+	    {
+	      for (i = 0; i < grp->nf; i++)
+		{
+		  const struct cuda_enc_field *f
+		    = &fields[insn->first_field + grp->fidx[i]];
+		  put_bits (&lo, &hi, f->lo, f->width, 7);
+		}
+	      continue;
+	    }
+	  return false;
+	}
       op = &req->ops[g];
       if (!operand_matches (grp->kind, op))
 	return false;
@@ -179,8 +194,6 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       else if (grp->kind == K_IMM)
 	{
 	  uint64_t v;
-	  if (op->kind == CUDA_OP_SYMBOL)
-	    return false;	/* relocations are not emitted yet */
 	  if (op->kind != CUDA_OP_IMM)
 	    return false;
 	  if (op->flags & CUDA_OPF_FLOAT)
@@ -199,9 +212,9 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	    {
 	      int64_t vv = op->imm;
 	      /* Branch operands are absolute; encode the displacement.  */
-	      if ((strcmp (insn->mnemonic, "BRA") == 0
-		   || strcmp (insn->mnemonic, "BRX") == 0)
-		  && req->pc != 0)
+	      if (strcmp (insn->mnemonic, "BRA") == 0
+		  || strcmp (insn->mnemonic, "BRX") == 0
+		  || strcmp (insn->mnemonic, "CALL") == 0)
 		vv = (vv - (int64_t) (req->pc + 0x10)) >> 2;
 	      v = (uint64_t) vv;
 	    }
@@ -289,7 +302,8 @@ cuda_encode_insn (const struct cuda_insn_request *req,
   if (family == NULL)
     {
       snprintf (enc_err, sizeof (enc_err),
-		"no encoder for sm_%u (sm_70..sm_89 are supported)",
+		"no encoder for sm_%u (sm_70..sm_90 and sm_80..sm_89 family "
+		"are supported; sm_76..sm_79 are not)",
 		req->mach);
       *err = enc_err;
       return false;
@@ -302,12 +316,24 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 
       if (strcasecmp (insn->mnemonic, req->mnemonic) != 0)
 	continue;
-      if (insn->nops != req->nops)
+      if (insn->nops != req->nops
+	  && !((strcasecmp (insn->mnemonic, "BRA") == 0
+		|| strcasecmp (insn->mnemonic, "CALL") == 0)
+	       && insn->nops == req->nops + 1))
 	continue;
       /* A MEMDESC form needs descriptor operands; without them the
 	 plain SIMMOFFSET variant is the only meaningful choice.  */
       if (strstr (insn->name, "MEMDESC") != NULL)
-	continue;
+	{
+	  unsigned int oi;
+	  bool has_desc = false;
+	  for (oi = 0; oi < req->nops; oi++)
+	    if (req->ops[oi].kind == CUDA_OP_DESC
+		|| req->ops[oi].kind == CUDA_OP_TMEM)
+	      has_desc = true;
+	  if (!has_desc)
+	    continue;
+	}
       if (!encode_one (req, family, fields, groups, insn, &lo, &hi, &cost))
 	continue;
       if (!found || cost > best_cost)
@@ -330,6 +356,22 @@ cuda_encode_insn (const struct cuda_insn_request *req,
       *err = enc_err;
       return false;
     }
+  if ((strcmp (req->mnemonic, "bra") == 0
+       || strcmp (req->mnemonic, "call") == 0))
+    {
+      if (!req->has_bra32)
+	{
+	  snprintf (enc_err, sizeof (enc_err),
+		    "branch base bit is not modelled; add .bra32 0 or .bra32 1");
+	  *err = enc_err;
+	  return false;
+	}
+      if (req->bra32)
+	best_lo |= (uint64_t) 1 << 32;
+      else
+	best_lo &= ~((uint64_t) 1 << 32);
+    }
+
   if (ambiguous)
     {
       snprintf (enc_err, sizeof (enc_err),

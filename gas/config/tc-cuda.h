@@ -128,6 +128,8 @@ struct cuda_insn_request
   unsigned int nops;
   unsigned long long control;
   unsigned int has_control;
+  unsigned int has_bra32;
+  unsigned int bra32;
   bfd_vma pc;
   struct cuda_operand ops[CUDA_MAX_OPERANDS];
 };

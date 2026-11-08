@@ -155,6 +155,7 @@ TARGET_CPU_CFILES = \
 	config/tc-cuda.c \
 	config/cuda-meta.c \
 	config/cuda-enc.c \
+	config/cuda-enc-volta.c \
 	config/tc-csky.c \
 	config/tc-d10v.c \
 	config/tc-d30v.c \

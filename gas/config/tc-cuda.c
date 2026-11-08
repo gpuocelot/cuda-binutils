@@ -58,17 +58,33 @@ cuda_target_format (void)
    bits, which differs from ptxas output for every instruction.  */
 static unsigned long long cuda_control_value;
 static bool cuda_control_set;
+static unsigned int cuda_bra32;
+static bool cuda_bra32_set;
+
+static void
+cuda_directive_bra32 (int ignore ATTRIBUTE_UNUSED)
+{
+  offsetT value = get_absolute_expression ();
+
+  if (value != 0 && value != 1)
+    as_bad (_(".bra32 takes 0 or 1"));
+  else
+    {
+      cuda_bra32 = (unsigned int) value;
+      cuda_bra32_set = true;
+    }
+}
 
 static void
 cuda_directive_control (int ignore ATTRIBUTE_UNUSED)
 {
-  signed int value = get_absolute_expression ();
+  offsetT value = get_absolute_expression ();
 
-  if (value < 0 || value >= (1 << 23))
+  if (value < 0 || value > 0x7fffff)
     as_bad (_("control word must be in the range 0..0x7fffff"));
   else
     {
-      cuda_control_value = (unsigned int) value;
+      cuda_control_value = (unsigned long long) value;
       cuda_control_set = true;
     }
 }
@@ -793,6 +809,8 @@ md_assemble (char *str)
   memset (&req, 0, sizeof (req));
   req.control = cuda_control_value;
   req.has_control = cuda_control_set;
+  req.has_bra32 = cuda_bra32_set;
+  req.bra32 = cuda_bra32;
   req.pc = frag_now_fix ();
   if (!cuda_parse_guard (&p, &req))
     {
@@ -1167,6 +1185,7 @@ const pseudo_typeS md_pseudo_table[] =
 {
   { "target", cuda_directive_target, 0 },
   { "control", cuda_directive_control, 0 },
+  { "bra32", cuda_directive_bra32, 0 },
   { NULL, NULL, 0 }
 };
 
@@ -1174,5 +1193,4 @@ const pseudo_typeS md_pseudo_table[] =
    for clarity, but the gas build links only config/tc-<cpu>.o.  Include them
    here so a plain `--target=cuda` build always has the encoder and metadata
    builder available; the Makefile still lists them for distribution.  */
-#include "cuda-meta.c"
 #include "cuda-enc.c"
