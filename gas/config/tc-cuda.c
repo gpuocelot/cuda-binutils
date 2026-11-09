@@ -823,6 +823,10 @@ struct cuda_pc_entry
 {
   segT seg;
   addressT count;
+  /* Name of the last directive that emitted bytes into this section, so
+     the pc-drift diagnostic can point at it instead of printing counts
+     only.  NULL when no directive has emitted yet.  */
+  const char *last_directive;
   struct cuda_pc_entry *next;
 };
 
@@ -839,9 +843,27 @@ cuda_pc_slot (void)
   e = XNEW (struct cuda_pc_entry);
   e->seg = now_seg;
   e->count = 0;
+  e->last_directive = NULL;
   e->next = cuda_pc_entries;
   cuda_pc_entries = e;
   return &e->count;
+}
+
+/* Record that DIRECTIVE emitted bytes into the current section, so that a
+   pc drift can be reported against a named directive.  */
+static void
+cuda_note_directive (const char *directive)
+{
+  struct cuda_pc_entry *e;
+
+  for (e = cuda_pc_entries; e != NULL; e = e->next)
+    if (e->seg == now_seg)
+      {
+	e->last_directive = directive;
+	return;
+      }
+  (void) cuda_pc_slot ();
+  cuda_note_directive (directive);
 }
 
 static bfd_vma
@@ -883,10 +905,18 @@ cuda_post_relax_hook (void)
 	  /* Only the final section-align tail may differ; anything else is
 	     uncounted content.  */
 	  if (actual != rounded)
-	    as_fatal (_("CUDA pc drift in section %s: counter %lu, emitted "
-			"%lu; the output may exist and is invalid"),
-		      segment_name (e->seg), (unsigned long) e->count,
-		      (unsigned long) actual);
+	    {
+	      if (e->last_directive != NULL)
+		as_fatal (_("CUDA pc drift in section %s: counter %lu, emitted "
+			    "%lu; the last directive to emit was `.%s'; the "
+			    "output may exist and is invalid"),
+			  segment_name (e->seg), (unsigned long) e->count,
+			  (unsigned long) actual, e->last_directive);
+	      as_fatal (_("CUDA pc drift in section %s: counter %lu, emitted "
+			  "%lu; the output may exist and is invalid"),
+			segment_name (e->seg), (unsigned long) e->count,
+			(unsigned long) actual);
+	    }
 	}
     }
 }
@@ -899,6 +929,7 @@ cuda_emit_pad (addressT n, int fill)
       char *p = frag_more (n);
       memset (p, fill, n);
       *cuda_pc_slot () += n;
+      cuda_note_directive (".fill");
     }
 }
 
@@ -1030,6 +1061,7 @@ cuda_directive_cons (int nbytes)
     }
   cons (nbytes);
   *cuda_pc_slot () += (addressT) count * nbytes;
+  cuda_note_directive (".byte/.short/.hword/.2byte/.word/.4byte/.long/.8byte/.quad");
 }
 
 static void
@@ -1460,6 +1492,7 @@ md_assemble (char *str)
     out = frag_more (res.len);
     memcpy (out, res.bytes, res.len);
     *cuda_pc_slot () += res.len;
+    cuda_note_directive (".text (instruction)");
     for (i = 0; i < res.nrelocs; i++)
       {
 	const struct cuda_reloc_request *r = &res.relocs[i];
