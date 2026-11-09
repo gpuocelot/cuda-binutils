@@ -333,8 +333,12 @@ bfd_nvidia_fatbin_write (bfd *abfd,
 		  free (text);
 		  return false;
 		}
+	      /* Level 5 is what the system fatbinary uses.  Measured on a
+		 4350-byte PTX: only level 5 reproduces NVIDIA's payload byte
+		 for byte; levels 1-4 and 6-19 each give a different stream
+		 and a different size.  */
 	      img->compressed_size = bfd_cuda_nvvm_zstd_compress (text, text_size,
-								zst, bound, 3);
+								zst, bound, 5);
 	      if (img->compressed_size == (bfd_size_type) -1)
 		{
 		  _bfd_error_handler (_("%pB: cannot compress PTX"), abfd);
