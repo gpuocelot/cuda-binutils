@@ -40,6 +40,7 @@
    image: it claims nothing, runs no helper and adds no files.  */
 
 #include <stdbool.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -267,6 +268,50 @@ cuda_get64 (const unsigned char *p)
   return (uint64_t) cuda_get32 (p)
 	 | ((uint64_t) cuda_get32 (p + 4) << 32);
 }
+/* zstd, resolved at run time so the plugin does not need libzstd at link
+   time.  A kind 8 payload is compressed by the producer (flags 0x8000), and
+   the helper expects plain LLVM bitcode, so the plugin must expand it.  */
+typedef size_t (*cuda_zstd_decompress_fn) (void *, size_t, const void *, size_t);
+
+static bool
+cuda_zstd_expand (const unsigned char *src, size_t src_size,
+		  size_t expected, unsigned char **out, size_t *out_size)
+{
+  static cuda_zstd_decompress_fn decompress;
+  static bool tried;
+  void *handle;
+  unsigned char *buf;
+  size_t n;
+
+  if (!tried)
+    {
+      tried = true;
+      handle = dlopen ("libzstd.so.1", RTLD_LAZY);
+      if (handle == NULL)
+	handle = dlopen ("libzstd.so", RTLD_LAZY);
+      if (handle != NULL)
+	decompress = (cuda_zstd_decompress_fn)
+	  dlsym (handle, "ZSTD_decompress");
+    }
+  if (decompress == NULL)
+    return false;
+
+  if (expected == 0)
+    return false;
+  buf = (unsigned char *) malloc (expected);
+  if (buf == NULL)
+    return false;
+  n = decompress (buf, expected, src, src_size);
+  if (n == 0 || n > expected)
+    {
+      free (buf);
+      return false;
+    }
+  *out = buf;
+  *out_size = n;
+  return true;
+}
+
 /* Extract the payload of a kind 1 (PTX) entry from the raw fatbin
    container the helper wrote with --image-out.  Returns a malloc'd
    buffer, or NULL when the container has no such entry.  */
@@ -475,7 +520,7 @@ cuda_find_nvvm (const unsigned char *data, size_t size,
 	  out->payload_offset = off + hsize;
 	  out->payload_size = psize;
 	  out->compressed_size = csize;
-	  out->uncompressed_size = cuda_get64 (data + off + 64);
+	  out->uncompressed_size = cuda_get64 (data + off + 56);
 	  return true;
 	}
       off += hsize + psize;
@@ -827,13 +872,52 @@ cuda_claim_file (const struct ld_plugin_input_file *file, int *claimed)
       return LDPS_ERR;
     }
 
-  if (!cuda_write_file (module, data + sect.offset + entry.payload_offset,
-			entry.payload_size))
-    {
-      TV_MESSAGE (LDPL_INFO, "cannot write the extracted module\n");
-      free (data);
-      return LDPS_ERR;
-    }
+  /* A kind 8 payload is compressed by the producer (flags 0x8000 for
+     zstd); the helper expects plain LLVM bitcode, so expand it here.  The
+     plugin is the one that knows the container format, and the helper
+     should not have to.  */
+  {
+    const unsigned char *stored = data + sect.offset + entry.payload_offset;
+    size_t stored_size = entry.compressed_size
+      ? entry.compressed_size : entry.payload_size;
+    unsigned char *plain = NULL;
+    size_t plain_size = 0;
+    bool ok;
+
+    /* Expand only when the entry says the payload is compressed AND
+       records the uncompressed size.  A producer that sets the zstd flag
+       but no size (the test stub does) is taken at its word: the bytes are
+       passed through unchanged, which is what such a helper expects.  */
+    /* Only a payload that really starts with the zstd frame magic is
+       compressed.  The flag alone is not enough: an entry produced by
+       cicc carries the LTO marker and an obfuscated stream, and expanding
+       that as zstd would corrupt it.  */
+    if ((entry.flags & 0x8000) != 0 && entry.uncompressed_size != 0
+	&& stored_size >= 4 && stored[0] == 0x28 && stored[1] == 0xb5
+	&& stored[2] == 0x2f && stored[3] == 0xfd)
+      {
+	if (!cuda_zstd_expand (stored, stored_size, entry.uncompressed_size,
+			       &plain, &plain_size))
+	  {
+	    TV_MESSAGE (LDPL_INFO,
+			"cannot expand the compressed module of %s: the "
+			"payload is zstd but it does not decode\n", file->name);
+	    free (data);
+	    return LDPS_ERR;
+	  }
+	ok = cuda_write_file (module, plain, plain_size);
+	free (plain);
+      }
+    else
+      ok = cuda_write_file (module, stored, entry.payload_size);
+
+    if (!ok)
+      {
+	TV_MESSAGE (LDPL_INFO, "cannot write the extracted module\n");
+	free (data);
+	return LDPS_ERR;
+      }
+  }
 
   free (data);
 
