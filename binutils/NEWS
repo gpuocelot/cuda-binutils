@@ -11,6 +11,24 @@ Changes in 2.48:
   images contained in a cubin, a standalone fatbin, or a host ELF file with
   .nv_fatbin / __nv_relfatbin sections.
 
+* cuobjdump --dump-nvvm extracts the NVVM IR (link-time optimisation) images
+  from a fatbin or from a host object and writes them out as LLVM bitcode.
+  The kind 8 container is decoded natively: the cipher seed is read from the
+  fatbin entry header, and a payload that does not decode is reported as an
+  error rather than returned half decoded.
+
+* The CUDA device linker (-m elf64nvptx) can compile LTO modules with an
+  external engine.  --lto-engine={auto,nvvm,llvm,none} selects the engine,
+  --lto-engine-path=DIR says where to look for it, --lto-module=FILE adds a
+  module, --lto-output=FILE names the PTX result, and --lto-image={ptx,cubin}
+  says whether that PTX becomes a fatbin kind 1 container for the driver to
+  JIT or a cubin assembled with ptxas.  A linker plugin (libcudaplugin)
+  provides the same delegation for objects that carry the IR themselves.
+  LTO is supported by delegation: binutils owns the container and the
+  orchestration, the optimiser is an external program, and neither LLVM nor
+  libNVVM is linked in.  The generated device code therefore does not match
+  nvlink's; only the set of kernels does.
+
 Changes in 2.47:
 
 * The s390 32-bit target (s390-*) is deprecated and planned for removal in a
