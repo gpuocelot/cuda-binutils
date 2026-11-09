@@ -41,6 +41,7 @@
 
 #include <stdbool.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -134,6 +135,70 @@ cuda_strdup (const char *s)
 
   memcpy (p, s, n);
   return p;
+}
+
+/* A growable list of strings, used to compare sets of device stubs.  */
+struct cuda_strlist
+{
+  char **names;
+  size_t count;
+  size_t alloced;
+};
+
+static void
+cuda_strlist_init (struct cuda_strlist *l)
+{
+  l->names = NULL;
+  l->count = 0;
+  l->alloced = 0;
+}
+
+static void
+cuda_strlist_add (struct cuda_strlist *l, const char *name)
+{
+  if (l->count == l->alloced)
+    {
+      size_t n = l->alloced ? l->alloced * 2 : 16;
+      char **p = cuda_realloc (l->names, n * sizeof *p);
+
+      l->names = p;
+      l->alloced = n;
+    }
+  l->names[l->count++] = cuda_strdup (name);
+}
+
+static bool
+cuda_strlist_has (const struct cuda_strlist *l, const char *name)
+{
+  size_t i;
+
+  for (i = 0; i < l->count; i++)
+    if (strcmp (l->names[i], name) == 0)
+      return true;
+  return false;
+}
+
+/* How often NAME occurs in L.  */
+static size_t
+cuda_strlist_count (const struct cuda_strlist *l, const char *name)
+{
+  size_t i, n = 0;
+
+  for (i = 0; i < l->count; i++)
+    if (strcmp (l->names[i], name) == 0)
+      n++;
+  return n;
+}
+
+static void
+cuda_strlist_free (struct cuda_strlist *l)
+{
+  size_t i;
+
+  for (i = 0; i < l->count; i++)
+    free (l->names[i]);
+  free (l->names);
+  cuda_strlist_init (l);
 }
 
 static char *
@@ -553,6 +618,51 @@ cuda_find_section (const unsigned char *data, size_t size,
   return false;
 }
 
+/* Collect the device stub symbols defined in DATA.  A device stub is a
+   symbol whose mangled name contains "__device_stub__"; the frontend
+   helper registers one kernel per stub, so every stub we find must be
+   accounted for by the helper.  Uses the ELF reader above: the symbol
+   table is the .symtab section and its sh_link gives the string
+   table.  */
+static bool
+cuda_collect_stubs (const unsigned char *data, size_t size,
+		    struct cuda_strlist *out)
+{
+  struct cuda_elf_info info;
+  struct cuda_elf_sect symtab, strtab;
+  uint64_t entsize, n, i;
+
+  if (!cuda_elf_info (data, size, &info))
+    return false;
+  if (!cuda_find_section (data, size, ".symtab", &symtab))
+    return true;		/* no symbol table: nothing to check.  */
+  if (!cuda_elf_sect (data, size, &info, symtab.link, &strtab))
+    return false;
+  if (symtab.offset + symtab.size > size
+      || strtab.offset + strtab.size > size)
+    return false;
+
+  entsize = symtab.entsize ? symtab.entsize : (info.is64 ? 24 : 16);
+  if (entsize < (info.is64 ? 24 : 16))
+    return false;
+
+  n = symtab.size / entsize;
+  for (i = 0; i < n; i++)
+    {
+      const unsigned char *p = data + symtab.offset + i * entsize;
+      uint32_t nameoff = cuda_get32 (p);
+      const char *name;
+
+      if (nameoff == 0 || nameoff >= strtab.size)
+	continue;
+      name = (const char *) (data + strtab.offset + nameoff);
+      if (strstr (name, "__device_stub__") == NULL)
+	continue;
+      cuda_strlist_add (out, name);
+    }
+  return true;
+}
+
 /* The fatbin containers of an object live in .nv_fatbin (one
    container) or __nv_relfatbin (per-TU containers).  Return the name of
    the section that holds them, or NULL.  */
@@ -744,7 +854,7 @@ cuda_claim_file (const struct ld_plugin_input_file *file, int *claimed)
 /* Run ARGV, waiting for it to finish.  Returns NULL on success and a
    message when the program could not be started.  */
 static const char *
-cuda_run (char **argv, int *status)
+cuda_run (char **argv, int *status, const char *stdout_path)
 {
   pid_t pid = fork ();
 
@@ -752,6 +862,20 @@ cuda_run (char **argv, int *status)
     return "cannot fork";
   if (pid == 0)
     {
+      /* The helper prints its machine-readable report on stdout; capture
+	 it so that we can check it, and leave stderr alone so that its
+	 diagnostics reach the user immediately.  */
+      if (stdout_path != NULL)
+	{
+	  int fd = open (stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+
+	  if (fd < 0)
+	    _exit (127);
+	  if (dup2 (fd, STDOUT_FILENO) < 0)
+	    _exit (127);
+	  if (fd != STDOUT_FILENO)
+	    close (fd);
+	}
       execvp (argv[0], argv);
       _exit (127);
     }
@@ -759,6 +883,162 @@ cuda_run (char **argv, int *status)
     if (errno != EINTR)
       return "cannot wait for the child";
   return NULL;
+}
+
+/* The helper reports the kernels it registered on lines of the form
+
+     cuda-lto-registration: <stub_symbol> <kernel_mangled>
+
+   and the stubs it could not pair with a kernel on lines of the form
+
+     cuda-lto-unmatched: <stub_symbol>
+
+   Everything else it prints is diagnostic output, which we pass on to
+   the user.  */
+#define CUDA_LTO_REGISTRATION "cuda-lto-registration:"
+#define CUDA_LTO_UNMATCHED "cuda-lto-unmatched:"
+
+/* Parse the helper's captured stdout.  Return false only when the file
+   cannot be read.  */
+static bool
+cuda_parse_helper_report (const char *path,
+			   struct cuda_strlist *registered,
+			   struct cuda_strlist *unmatched)
+{
+  FILE *f = fopen (path, "r");
+  char line[4096];
+
+  if (f == NULL)
+    return false;
+
+  while (fgets (line, sizeof line, f) != NULL)
+    {
+      size_t len = strlen (line);
+      char *p = line;
+      char *end;
+
+      while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+	line[--len] = '\0';
+
+      if (strncmp (p, CUDA_LTO_REGISTRATION,
+		   sizeof CUDA_LTO_REGISTRATION - 1) == 0)
+	{
+	  p += sizeof CUDA_LTO_REGISTRATION - 1;
+	  while (*p == ' ' || *p == '\t')
+	    p++;
+	  end = p;
+	  while (*end != '\0' && *end != ' ' && *end != '\t')
+	    end++;
+	  if (end == p)
+	    continue;
+	  *end = '\0';
+	  cuda_strlist_add (registered, p);
+	}
+      else if (strncmp (p, CUDA_LTO_UNMATCHED,
+			  sizeof CUDA_LTO_UNMATCHED - 1) == 0)
+	{
+	  p += sizeof CUDA_LTO_UNMATCHED - 1;
+	  while (*p == ' ' || *p == '\t')
+	    p++;
+	  end = p;
+	  while (*end != '\0' && *end != ' ' && *end != '\t')
+	    end++;
+	  if (end == p)
+	    continue;
+	  *end = '\0';
+	  cuda_strlist_add (unmatched, p);
+	}
+      else if (len > 0)
+	fprintf (stderr, "%s\n", p);
+    }
+  fclose (f);
+  return true;
+}
+
+/* Check that the helper accounted for every device stub defined in the
+   claimed objects.  A stub that was not registered would never be
+   found by the runtime, and the host call to it fails at run time, so
+   every discrepancy is a link error here.  */
+static bool
+cuda_verify_stubs (const struct cuda_strlist *found,
+		   const struct cuda_strlist *registered,
+		   const struct cuda_strlist *unmatched)
+{
+  struct cuda_strlist reported, duplicates;
+  size_t i;
+  bool ok = true;
+
+  cuda_strlist_init (&reported);
+  cuda_strlist_init (&duplicates);
+
+  /* Every stub the helper mentions must be one we found.  */
+  for (i = 0; i < registered->count; i++)
+    if (!cuda_strlist_has (found, registered->names[i]))
+      {
+	TV_MESSAGE (LDPL_INFO,
+		    "the device link helper registered device stub `%s', "
+		    "which is not defined in the claimed objects\n",
+		    registered->names[i]);
+	ok = false;
+      }
+  for (i = 0; i < unmatched->count; i++)
+    if (!cuda_strlist_has (found, unmatched->names[i]))
+      {
+	TV_MESSAGE (LDPL_INFO,
+		    "the device link helper reported device stub `%s', "
+		    "which is not defined in the claimed objects\n",
+		    unmatched->names[i]);
+	ok = false;
+      }
+
+  /* Every stub we found must have been mentioned.  */
+  for (i = 0; i < found->count; i++)
+    if (!cuda_strlist_has (registered, found->names[i])
+	&& !cuda_strlist_has (unmatched, found->names[i]))
+      {
+	TV_MESSAGE (LDPL_INFO,
+		    "the device link helper did not report device stub `%s'\n",
+		    found->names[i]);
+	ok = false;
+      }
+
+  /* The same stub registered twice would register its kernel twice.  */
+  for (i = 0; i < registered->count; i++)
+    {
+      if (cuda_strlist_count (registered, registered->names[i]) > 1
+	  && !cuda_strlist_has (&duplicates, registered->names[i]))
+	{
+	  cuda_strlist_add (&duplicates, registered->names[i]);
+	  TV_MESSAGE (LDPL_INFO,
+		      "device stub `%s' is registered more than once\n",
+		      registered->names[i]);
+	  ok = false;
+	}
+    }
+
+  /* A stub without a kernel would never be registered.  */
+  for (i = 0; i < unmatched->count; i++)
+    {
+      TV_MESSAGE (LDPL_INFO,
+		  "device stub `%s' has no matching kernel in the merged "
+		  "module\n", unmatched->names[i]);
+      ok = false;
+    }
+
+  /* Belt and braces: the sets must have the same size.  */
+  if (registered->count + unmatched->count != found->count)
+    {
+      TV_MESSAGE (LDPL_INFO,
+		  "the device link helper reported %lu device stubs, but the "
+		  "claimed objects define %lu\n",
+		  (unsigned long) (registered->count + unmatched->count),
+		  (unsigned long) found->count);
+      ok = false;
+    }
+
+  cuda_strlist_free (&reported);
+  cuda_strlist_free (&duplicates);
+  return ok;
 }
 
 /* Run the device link helper over the collected modules.  */
@@ -770,6 +1050,7 @@ cuda_all_symbols_read (void)
   char **argv;
   size_t argc = 0;
   char *reg_obj;
+  char *report_obj;
   char *image_obj;
   char *helper;
   int status = 0;
@@ -848,19 +1129,86 @@ cuda_all_symbols_read (void)
     }
   argv[argc] = NULL;
 
-  /* Run the helper.  We cannot use pex_one: the plugin is a standalone
-     module and ld does not export libiberty.  */
-  msg = cuda_run (argv, &status);
-  if (msg != NULL || !WIFEXITED (status) || WEXITSTATUS (status) != 0)
+  /* Collect the device stubs defined in the claimed objects before we
+     run the helper: every one of them must be accounted for.  */
+  {
+    struct cuda_strlist found;
+    bool ok = true;
+
+    cuda_strlist_init (&found);
+    for (cl = cuda_claimed_list; cl != NULL; cl = cl->next)
+      {
+	unsigned char *data;
+	size_t size;
+
+	data = cuda_read_file (cl->path, &size);
+	if (data == NULL)
+	  {
+	    TV_MESSAGE (LDPL_INFO, "cannot read %s\n", cl->path);
+	    cuda_strlist_free (&found);
+	    free (argv);
+	    free (helper);
+	    return LDPS_ERR;
+	  }
+	if (!cuda_collect_stubs (data, size, &found))
+	  {
+	    TV_MESSAGE (LDPL_INFO,
+			"cannot read the symbol table of %s\n", cl->path);
+	    free (data);
+	    cuda_strlist_free (&found);
+	    free (argv);
+	    free (helper);
+	    return LDPS_ERR;
+	  }
+	free (data);
+      }
+
+    /* Capture the helper's report.  */
+    report_obj = cuda_temp_file ("report");
+    if (report_obj == NULL)
+      {
+	cuda_strlist_free (&found);
+	free (argv);
+	free (helper);
+	return LDPS_ERR;
+      }
+
+    /* Run the helper.  We cannot use pex_one: the plugin is a standalone
+       module and ld does not export libiberty.  */
+    msg = cuda_run (argv, &status, report_obj);
+    if (msg != NULL || !WIFEXITED (status) || WEXITSTATUS (status) != 0)
+      {
+	/* Check the exit status first: a helper that died before printing
+	   leaves an empty report, which must not be read as "everything
+	   matched".  */
+	TV_MESSAGE (LDPL_INFO, "device link helper `%s' failed: %s\n", helper,
+		    msg != NULL ? msg : "non-zero exit status");
+	cuda_strlist_free (&found);
+	free (argv);
+	free (helper);
+	return LDPS_ERR;
+      }
+    free (argv);
+    free (helper);
+
+    /* Now check that every device stub was accounted for.  */
     {
-      TV_MESSAGE (LDPL_INFO, "device link helper `%s' failed: %s\n", helper,
-		  msg != NULL ? msg : "non-zero exit status");
-      free (argv);
-      free (helper);
-      return LDPS_ERR;
+      struct cuda_strlist registered, unmatched;
+
+      cuda_strlist_init (&registered);
+      cuda_strlist_init (&unmatched);
+      if (!cuda_parse_helper_report (report_obj, &registered, &unmatched))
+	TV_MESSAGE (LDPL_INFO,
+		    "cannot read the report of the device link helper\n");
+      else
+	ok = cuda_verify_stubs (&found, &registered, &unmatched);
+      cuda_strlist_free (&registered);
+      cuda_strlist_free (&unmatched);
     }
-  free (argv);
-  free (helper);
+    cuda_strlist_free (&found);
+    if (!ok)
+      return LDPS_ERR;
+  }
 
   /* The merged image lives in the helper's --image-out file; a helper
      that does not know the option still works, because then the image
