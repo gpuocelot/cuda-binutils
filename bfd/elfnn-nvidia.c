@@ -477,7 +477,8 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 	  if (r_type == R_CUDA_UNUSED_CLEAR64)
 	    {
 	      /* Keep the field for live functions; nvlink zeroes it only
-		 for the functions it removed.  */
+		 for the functions it removed.  The symbol may be local or
+		 global, so both tables have to be consulted.  */
 	      if (r_symndx < symtab_hdr->sh_info)
 		{
 		  Elf_Internal_Sym *sym = local_syms + r_symndx;
@@ -488,6 +489,19 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 							   sym->st_shndx);
 		      dead = symsec != NULL && (symsec->flags & SEC_EXCLUDE);
 		    }
+		}
+	      else
+		{
+		  /* A global function symbol.  The hash table is indexed
+		     from the first global symbol, which is sh_info.  */
+		  struct elf_link_hash_entry *h = NULL;
+
+		  if (sym_hashes != NULL)
+		    h = sym_hashes[r_symndx - symtab_hdr->sh_info];
+		  if (h != NULL && h->root.type == bfd_link_hash_defined
+		      && h->root.u.def.section != NULL
+		      && (h->root.u.def.section->flags & SEC_EXCLUDE) != 0)
+		    dead = true;
 		}
 	      if (dead && rel->r_offset + 8 <= size)
 		memset (contents + rel->r_offset, 0, 8);
@@ -1376,8 +1390,8 @@ cuda_df_free (void)
 /* Consume every input .rela.debug_frame: record the bakes and zero
    sites, then hide the section from the output (nvlink writes REL).  */
 
-__attribute__ ((weak)) bool
-bfd_cuda_prepare_debug_frame (struct bfd_link_info *info)
+bool
+bfd_cudaNN_prepare_debug_frame (struct bfd_link_info *info)
 {
   bfd *sub;
 
