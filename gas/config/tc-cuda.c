@@ -312,12 +312,24 @@ cuda_parse_long (const char *s, long long *out)
    corpus uses registers up to R255 on sm_80, so a hardcoded R0..R63 limit
    rejected valid instructions.  */
 static unsigned int
+cuda_pred_count (void)
+{
+  /* gm10x encodes the guard in 4 bits (0..15, with 7 meaning "no guard"),
+     so 8..15 name real predicates.  Volta and later have P0..P6.  */
+  if (cuda_mach >= 50 && cuda_mach < 70)
+    return 16;
+  return 7;
+}
+
+static unsigned int
 cuda_gpr_count (void)
 {
-  if (cuda_mach >= 70)
-    return 256;
+  /* The register field is 8 bits wide in every generation the tables
+     cover: the gm10x table declares GPR operands as {kind=GPR, width=8}
+     for all 1136 entries, and the Volta+ tables use the same width.  A
+     smaller limit would reject registers the hardware has.  */
   if (cuda_mach >= 50)
-    return 64;
+    return 256;
   return 32;
 }
 
@@ -817,7 +829,11 @@ cuda_parse_guard (char **pp, struct cuda_insn_request *req)
   else
     {
       const char *rest;
-      if (!cuda_parse_reg (p, "P", 7, &r, &rest))
+      /* The predicate count is per architecture: Volta and later have
+	 P0..P6 (7 means "no guard" in the gm10x encoding and is not a
+	 predicate there either), while the gm10x guard field is 4 bits wide
+	 and 8..15 are ordinary predicates.  */
+      if (!cuda_parse_reg (p, "P", cuda_pred_count () - 1, &r, &rest))
 	{
 	  as_bad (_("invalid predicate guard at column %ld"),
 		  cuda_stmt_start != NULL ? (long) (p - cuda_stmt_start) + 1 : 0);
@@ -1302,7 +1318,15 @@ md_assemble (char *str)
   char *orig_mnemonic = NULL;
   unsigned int i;
 
-  line = xstrdup (str);
+  /* One spare byte: the mnemonic split below shifts a bracketed operand
+     one byte to the right to make room for a terminator, and xstrdup
+     allocates exactly strlen + 1.  Without the spare byte that shift
+     writes past the end of the buffer.  */
+  {
+    size_t len = strlen (str);
+    line = (char *) xmalloc (len + 2);
+    memcpy (line, str, len + 1);
+  }
   cuda_strip_comments (line);
   p = cuda_trim (line);
   cuda_stmt_start = line;
