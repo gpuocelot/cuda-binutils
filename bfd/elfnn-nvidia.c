@@ -2472,9 +2472,12 @@ elfNN_cuda_update_relocs (asection *sec,
 	   | ((unsigned long long) cuda_link_rd32 (p + 12) << 32))
 	: cuda_link_rd32 (p + 4);
       unsigned int type = is64 ? (unsigned int) info : (info & 0xff);
-      unsigned int sym = is64 ? (unsigned int) (info >> 32) : (info >> 8);
 
-      if (type == R_CUDA_NONE && sym == 0)
+      /* An R_CUDA_NONE entry carries no relocation: it is what the
+	 linker leaves behind for an entry it dropped, and what an input
+	 that has a placeholder holds.  nvlink writes no such entry, so it
+	 must not survive here either.  */
+      if (type == R_CUDA_NONE)
 	continue;
       memcpy (out + (bfd_size_type) kept * entsize, p, entsize);
       kept++;
