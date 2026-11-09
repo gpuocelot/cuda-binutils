@@ -722,6 +722,8 @@ libldtestplug4_la_LDFLAGS = -no-undefined -rpath /nowhere
 # finds it.
 cudaplugindir = $(libdir)/ld-plugins
 cudaplugin_LTLIBRARIES = libcudaplugin.la
+
+noinst_LTLIBRARIES += libcudaplugin.la
 libcudaplugin_la_SOURCES = cuda-plugin.c
 libcudaplugin_la_LDFLAGS = -no-undefined -rpath /nowhere -module -avoid-version
 libcudaplugin_la_LINK = $(LIBTOOL) $(AM_V_lt) --tag=CC $(AM_LIBTOOLFLAGS) \

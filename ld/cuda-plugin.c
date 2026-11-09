@@ -56,6 +56,8 @@
    kind of the NVVM/LTO image.  */
 #define CUDA_FATBIN_MAGIC	0xBA55ED50u
 #define CUDA_FATBIN_KIND_NVVM	8u
+#define CUDA_FATBIN_KIND_PTX	1u
+#define CUDA_FATBIN_ZSTD	0x8000u
 
 /* Options given with -plugin-opt.  */
 static char *cuda_plugin_archs = NULL;
@@ -200,6 +202,61 @@ cuda_get64 (const unsigned char *p)
   return (uint64_t) cuda_get32 (p)
 	 | ((uint64_t) cuda_get32 (p + 4) << 32);
 }
+/* Extract the payload of a kind 1 (PTX) entry from the raw fatbin
+   container the helper wrote with --image-out.  Returns a malloc'd
+   buffer, or NULL when the container has no such entry.  */
+static unsigned char *
+cuda_take_ptx_image (const unsigned char *data, size_t size, size_t *out_size)
+{
+  uint64_t off = 16;
+  uint64_t end;
+  unsigned char *out;
+
+  if (size < 16 || cuda_get32 (data) != CUDA_FATBIN_MAGIC)
+    return NULL;
+
+  end = 16 + cuda_get64 (data + 8);
+  if (end > size)
+    end = size;
+
+  while (off + 16 <= end)
+    {
+      uint32_t kind = cuda_get16 (data + off);
+      uint32_t hsize = cuda_get32 (data + off + 4);
+      uint32_t psize = cuda_get32 (data + off + 8);
+      uint32_t csize = cuda_get32 (data + off + 16);
+      uint64_t usize = cuda_get64 (data + off + 64);
+      uint64_t flags = cuda_get64 (data + off + 40);
+      const unsigned char *pay;
+
+      if (kind == 0)
+	break;
+      if (hsize < 0x40 || off + hsize + psize > size)
+	break;
+
+      if (kind == CUDA_FATBIN_KIND_PTX)
+	{
+	  pay = data + off + hsize;
+	  if (flags & CUDA_FATBIN_ZSTD)
+	    {
+	      /* The helper stores the image uncompressed; if it did
+		 compress it, we cannot expand it here without libzstd.  */
+	      free (NULL);
+	      return NULL;
+	    }
+	  if (csize != 0 && csize < psize)
+	    psize = csize;
+	  out = (unsigned char *) malloc (psize ? psize : 1);
+	  memcpy (out, pay, psize);
+	  *out_size = psize;
+	  (void) usize;
+	  return out;
+	}
+      off += hsize + psize;
+    }
+  return NULL;
+}
+
 
 /* Read the ELF header of DATA (SIZE bytes).  Returns false when the
    data is not an ELF file we understand.  */
@@ -330,10 +387,14 @@ cuda_find_nvvm (const unsigned char *data, size_t size,
 
   while (off + 16 <= end)
     {
+      /* Entry header: u16 kind, u16 version, u32 header_size,
+	 u32 payload_size, u32 unused, u32 compressed_size, u32 unused,
+	 u32 ptx_version, u32 sm, u32 bit_width, u32 unused,
+	 u64 flags, u64 unused, u64 uncompressed_size.  */
       uint32_t kind = cuda_get16 (data + off);
-      uint32_t hsize = cuda_get16 (data + off + 2);
-      uint32_t psize = cuda_get32 (data + off + 4);
-      uint32_t csize = cuda_get32 (data + off + 12);
+      uint32_t hsize = cuda_get32 (data + off + 4);
+      uint32_t psize = cuda_get32 (data + off + 8);
+      uint32_t csize = cuda_get32 (data + off + 16);
 
       if (kind == 0)
 	break;
@@ -343,13 +404,13 @@ cuda_find_nvvm (const unsigned char *data, size_t size,
       if (kind == CUDA_FATBIN_KIND_NVVM)
 	{
 	  out->kind = kind;
-	  out->sm = cuda_get32 (data + off + 24);
+	  out->sm = cuda_get32 (data + off + 28);
 	  out->flags = cuda_get64 (data + off + 40);
 	  out->header_offset = off;
 	  out->payload_offset = off + hsize;
 	  out->payload_size = psize;
 	  out->compressed_size = csize;
-	  out->uncompressed_size = cuda_get64 (data + off + 56);
+	  out->uncompressed_size = cuda_get64 (data + off + 64);
 	  return true;
 	}
       off += hsize + psize;
@@ -709,6 +770,7 @@ cuda_all_symbols_read (void)
   char **argv;
   size_t argc = 0;
   char *reg_obj;
+  char *image_obj;
   char *helper;
   int status = 0;
   const char *msg;
@@ -757,6 +819,19 @@ cuda_all_symbols_read (void)
       free (helper);
       return LDPS_ERR;
     }
+  /* The helper writes the merged device image to its own file and leaves
+     the registration object without one.  A helper that does not know
+     the option still works: we then take the image out of reg.o.  */
+  image_obj = cuda_temp_file ("merged");
+  if (image_obj == NULL)
+    {
+      free (argv);
+      free (helper);
+      return LDPS_ERR;
+    }
+  /* The frontend helper takes --image-out=FILE as one argument.  */
+  argv[argc] = cuda_asprintf ("--image-out=%s", image_obj);
+  argc++;
   argv[argc++] = "-o";
   argv[argc++] = reg_obj;
   /* One --module= per extracted payload and one --object= per claimed
@@ -787,26 +862,62 @@ cuda_all_symbols_read (void)
   free (argv);
   free (helper);
 
-  /* The merged image lives in the helper's output.  */
+  /* The merged image lives in the helper's --image-out file; a helper
+     that does not know the option still works, because then the image
+     is embedded in its output object.  Either way exactly one image
+     ends up in the claimed objects.  */
   {
     unsigned char *regdata;
+    unsigned char *imgdata = NULL;
     size_t regsize;
+    size_t imgsize = 0;
     struct cuda_elf_sect regsect;
     const char *regname;
 
-    regdata = cuda_read_file (reg_obj, &regsize);
-    if (regdata == NULL)
-      return LDPS_ERR;
-
-    regname = cuda_fatbin_section_name (regdata, regsize);
-    if (regname == NULL
-	|| !cuda_find_section (regdata, regsize, regname, &regsect)
-	|| regsect.offset + regsect.size > regsize)
+    imgdata = cuda_read_file (image_obj, &imgsize);
+    if (imgdata != NULL && imgsize > 0)
       {
-	TV_MESSAGE (LDPL_INFO,
-		    "the device link helper produced no device image\n");
-	free (regdata);
-	return LDPS_ERR;
+	/* The helper writes the merged image as a fatbin container, which
+	   is what the .nv_fatbin section must hold.  When the helper
+	   instead puts it inside its output object, the file is an ELF
+	   and we take the section from it.  */
+	if (cuda_get32 (imgdata) == CUDA_FATBIN_MAGIC)
+	  regname = NULL;		/* a raw container: use it as is */
+	else
+	  {
+	    regname = cuda_fatbin_section_name (imgdata, imgsize);
+	    if (regname == NULL
+		|| !cuda_find_section (imgdata, imgsize, regname, &regsect)
+		|| regsect.offset + regsect.size > imgsize)
+	      {
+		TV_MESSAGE (LDPL_INFO,
+			    "the device link helper produced no device image\n");
+		free (imgdata);
+			return LDPS_ERR;
+	      }
+	  }
+      }
+    else
+      {
+	/* The helper put the image inside its output object.  */
+	free (imgdata);
+	regdata = cuda_read_file (reg_obj, &regsize);
+	if (regdata == NULL)
+	  {
+	    return LDPS_ERR;
+	  }
+	imgdata = regdata;
+	imgsize = regsize;
+	regname = cuda_fatbin_section_name (imgdata, imgsize);
+	if (regname == NULL
+	    || !cuda_find_section (imgdata, imgsize, regname, &regsect)
+	    || regsect.offset + regsect.size > imgsize)
+	  {
+	    TV_MESSAGE (LDPL_INFO,
+			"the device link helper produced no device image\n");
+	    free (imgdata);
+	    return LDPS_ERR;
+	  }
       }
 
     /* Rewrite the .nv_fatbin of every claimed object with the merged
@@ -816,20 +927,29 @@ cuda_all_symbols_read (void)
 	unsigned char *data;
 	size_t size;
 	struct cuda_elf_sect sect;
+	const char *sect_name = NULL;
 	uint64_t off;
 	char *out;
 
 	data = cuda_read_file (cl->path, &size);
 	if (data == NULL)
 	  {
-	    free (regdata);
+	    free (imgdata);
 	    return LDPS_ERR;
 	  }
-	if (!cuda_find_section (data, size, regname, &sect)
+	/* The section we rewrite is the fatbin section of this object.  */
+	sect_name = cuda_fatbin_section_name (data, size);
+	if (sect_name == NULL)
+	  {
+	    free (data);
+	    free (imgdata);
+	    return LDPS_ERR;
+	  }
+	if (!cuda_find_section (data, size, sect_name, &sect)
 	    || sect.offset + sect.size > size)
 	  {
 	    free (data);
-	    free (regdata);
+	    free (imgdata);
 	    return LDPS_ERR;
 	  }
 
@@ -837,7 +957,7 @@ cuda_all_symbols_read (void)
 	if (out == NULL)
 	  {
 	    free (data);
-	    free (regdata);
+	    free (imgdata);
 	    return LDPS_ERR;
 	  }
 
@@ -845,41 +965,44 @@ cuda_all_symbols_read (void)
 	   the same, so the rest of the object needs no fixup; when the
 	   merged image does not fit we cannot rewrite in place and say
 	   so.  */
-	if (regsect.size > sect.size)
+	if (imgsize > sect.size)
 	  {
 	    TV_MESSAGE (LDPL_INFO,
 			"the merged device image (%llu bytes) does not fit "
 			"into %s of %s (%llu bytes)\n",
-			(unsigned long long) regsect.size, regname, cl->path,
+			(unsigned long long) imgsize, sect_name, cl->path,
 			(unsigned long long) sect.size);
 	    free (data);
-	    free (regdata);
+	    free (imgdata);
 	    return LDPS_ERR;
 	  }
 
-	memcpy (data + sect.offset, regdata + regsect.offset, regsect.size);
+	memcpy (data + sect.offset, imgdata + (regname ? regsect.offset : 0), imgsize);
 	/* Zero the tail so that the old image cannot be read back.  */
-	memset (data + sect.offset + regsect.size, 0,
-		sect.size - regsect.size);
+	memset (data + sect.offset + imgsize, 0,
+		sect.size - imgsize);
 
 	/* Update the section header's size, in place.  */
-	off = cuda_sect_header_offset (data, size, regname);
+	off = cuda_sect_header_offset (data, size, sect_name);
 	if (off != 0)
-	  cuda_set_sect_size (data, size, off, regsect.size);
+	  cuda_set_sect_size (data, size, off, imgsize);
 
 	if (!cuda_write_file (out, data, size))
 	  {
 	    free (data);
-	    free (regdata);
+	    free (imgdata);
 	    return LDPS_ERR;
 	  }
 	free (data);
 	cl->rewritten = out;
       }
-    free (regdata);
+    free (imgdata);
+    /* image_obj belongs to the temp-file registry: cuda_remove_temp_files()
+       unlinks and frees it, so we must not free it here.  */
   }
 
-  /* Hand the rewritten objects to the linker.  */
+  /* Hand the rewritten objects to the linker, then the registration
+     object: the stubs it refers to stay defined in the claimed objects.  */
   for (cl = cuda_claimed_list; cl != NULL; cl = cl->next)
     if (cl->rewritten != NULL)
       {
@@ -891,6 +1014,15 @@ cuda_all_symbols_read (void)
 	    return LDPS_ERR;
 	  }
       }
+
+  {
+    int r = (*tv_add_input_file) (reg_obj);
+    if (r != 0)
+      {
+	TV_MESSAGE (LDPL_INFO, "cannot add %s to the link\n", reg_obj);
+	return LDPS_ERR;
+      }
+  }
 
   return LDPS_OK;
 }
