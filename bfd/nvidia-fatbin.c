@@ -327,10 +327,9 @@ fatbin_get_section_contents (bfd *abfd, sec_ptr section, void *location,
       bfd_size_type got;
 
       if (entry->info.compression != NVIDIA_FATBIN_LZ4
-	  && entry->info.compression != NVIDIA_FATBIN_DEFLATE)
+	  && entry->info.compression != NVIDIA_FATBIN_DEFLATE
+	  && entry->info.compression != NVIDIA_FATBIN_ZSTD)
 	{
-	  /* Zstd is recognised but not decoded; report it instead of
-	     returning data that is not the image.  */
 	  _bfd_error_handler (_("%pB: unsupported fatbin compression %s"),
 			      abfd,
 			      fatbin_compression_name (entry->info.compression));
@@ -364,6 +363,11 @@ fatbin_get_section_contents (bfd *abfd, sec_ptr section, void *location,
 				     entry->info.compressed_size,
 				     entry->decoded,
 				     entry->info.uncompressed_size);
+      else if (entry->info.compression == NVIDIA_FATBIN_ZSTD)
+	got = bfd_cuda_nvvm_zstd_decompress (compressed,
+					     entry->info.compressed_size,
+					     entry->decoded,
+					     entry->info.uncompressed_size);
       else
 	got = fatbin_inflate (compressed,
 			      entry->info.compressed_size,

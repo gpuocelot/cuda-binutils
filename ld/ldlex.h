@@ -302,6 +302,9 @@ enum option_values
   OPTION_LTO_ENGINE_PATH,
   OPTION_LTO_MODULE,
   OPTION_LTO_OUTPUT,
+  OPTION_LTO_IMAGE,
+  OPTION_LTO_PTXAS,
+  OPTION_LTO_ARCH,
   /* Used by emultempl/hppaelf.em.  */
   OPTION_MULTI_SUBSPACE,
   /* Used by emultempl/ia64elf.em.  */

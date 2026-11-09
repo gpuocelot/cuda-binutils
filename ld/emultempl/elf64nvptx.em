@@ -9,6 +9,11 @@
 fragment <<EOF
 
 #include "lto-engine.h"
+#include "lto-output.h"
+#include "cuda-link.h"
+
+/* Defined below; the hooks that call them come first in this file.  */
+static void cuda_run_lto (void);
 
 extern void bfd_cuda_set_apply_relocs (bool);
 extern bool bfd_cuda_get_apply_relocs (void);
@@ -30,6 +35,16 @@ static const char *cuda_lto_output = NULL;
 static char **cuda_lto_modules = NULL;
 static size_t cuda_lto_nmodules = 0;
 static size_t cuda_lto_alloc = 0;
+
+/* What the engine's PTX becomes.  The default is a fatbin kind=1
+   container for the driver to JIT: it needs no external assembler and
+   our own writer produces it.  --lto-image=cubin assembles the PTX
+   with ptxas instead and links the resulting cubin.  */
+static enum lto_output_kind cuda_lto_image = LTO_OUTPUT_PTX;
+static const char *cuda_lto_ptxas = NULL;
+static unsigned int cuda_lto_sm = 0;
+/* The device image file, removed when the link is done.  */
+static char *cuda_lto_image_file = NULL;
 
 static void
 cuda_lto_add_module (const char *name)
@@ -146,6 +161,19 @@ cuda_check_archives (void)
    sense for a CUDA-only link.  A host object in the same link must not
    be dragged into the CUDA relocation model.  */
 
+/* A fatbin container is a valid device input: its kind 2 images are
+   ELF cubins and become ordinary inputs.  Without this the linker
+   tries to add symbols from the container itself and fails with
+   "error adding symbols: invalid operation".  */
+
+static bool
+gld${EMULATION_NAME}_recognized_file (lang_input_statement_type *entry)
+{
+  if (cuda_link_expand_fatbin_input (entry))
+    return true;
+  return false;
+}
+
 static void
 gld${EMULATION_NAME}_after_open (void)
 {
@@ -166,6 +194,14 @@ gld${EMULATION_NAME}_after_open (void)
     = user_emit || (all_cuda && !bfd_cuda_get_apply_relocs ());
 
   cuda_check_archives ();
+
+  /* Every device input must target the same architecture: a cubin is
+     loaded for exactly one ABI.  nvlink rejects a mix outright.  */
+  cuda_link_check_architectures ();
+
+  /* The LTO engine runs here, not later: the device image it produces
+     has to be added as an input before the sections are sized.  */
+  cuda_run_lto ();
 }
 
 /* After the symbol table and relocations are known, drop functions that
@@ -173,7 +209,7 @@ gld${EMULATION_NAME}_after_open (void)
    every input function.  */
 
 extern bool bfd_cuda64_prune_unreachable (struct bfd_link_info *);
-extern bool bfd_cuda_prepare_debug_frame (struct bfd_link_info *);
+extern bool bfd_cuda64_prepare_debug_frame (struct bfd_link_info *);
 
 /* Run the external LTO engine over the collected bitcode modules.
 
@@ -182,6 +218,113 @@ extern bool bfd_cuda_prepare_debug_frame (struct bfd_link_info *);
    stage and lives elsewhere.  A relocatable link keeps its modules
    untouched, because LTO is a whole-program step that belongs to the
    final link.  */
+
+/* Remove the device image file when the linker is done with it.  */
+
+static void
+cuda_lto_remove_image (void)
+{
+  if (cuda_lto_image_file != NULL)
+    {
+      unlink (cuda_lto_image_file);
+      free (cuda_lto_image_file);
+      cuda_lto_image_file = NULL;
+    }
+}
+
+/* Turn the engine's PTX into a device image and put it in the link.
+
+   The image is added as an ordinary input object, so the linker merges
+   it like any other device code: with the PTX path the container is a
+   fatbin kind=1 image for the driver to JIT, and with the cubin path
+   ptxas has already produced a cubin to link.  */
+
+static void
+cuda_emit_device_image (const char *ptx_path)
+{
+  char *err = NULL;
+  char *image;
+  bool ok;
+  const char *arch;
+  char archbuf[32];
+
+  /* The arch for the container and for ptxas.  It comes from the
+     --lto-arch option when given, and otherwise from the first input
+     object: a device link targets one architecture.  */
+  if (cuda_lto_sm == 0)
+    cuda_lto_sm = 90;
+
+  snprintf (archbuf, sizeof archbuf, "sm_%u", cuda_lto_sm);
+  arch = archbuf;
+
+  image = make_temp_file ("ltimg");
+  if (image == NULL)
+    {
+      einfo (_("%P: LTO: cannot create a temporary file for the device "
+	       "image\n"));
+      config.make_executable = false;
+      return;
+    }
+
+  /* The writer needs a BFD to allocate from; the output BFD is not
+     necessarily open yet, so use the first input object, or the output
+     when there is one.  */
+  {
+    bfd *alloc_bfd = link_info.output_bfd;
+
+    if (alloc_bfd == NULL)
+      alloc_bfd = link_info.input_bfds;
+    if (alloc_bfd == NULL)
+      {
+	einfo (_("%P: LTO: no BFD to allocate the device image from\n"));
+	config.make_executable = false;
+	free (image);
+	return;
+      }
+    ok = lto_output_build (alloc_bfd, cuda_lto_image, ptx_path,
+			    cuda_lto_sm, arch, cuda_lto_ptxas, image, &err);
+  }
+  if (!ok)
+    {
+      einfo (_("%P: LTO: %s\n"), err != NULL ? err
+	     : "cannot build the device image");
+      free (err);
+      config.make_executable = false;
+      unlink (image);
+      free (image);
+      return;
+    }
+
+  /* A cubin is a device object: it is linked like any other one.  A PTX
+     container is not — a device cubin carries SASS, not PTX — so it is
+     written out for the host side to embed in its own fatbin, and the
+     link itself is left without device code.  */
+  if (cuda_lto_image == LTO_OUTPUT_CUBIN)
+    {
+      lang_input_statement_type *entry;
+
+      entry = lang_add_input_file (image, lang_input_file_is_file_enum,
+				   NULL);
+      if (entry == NULL)
+	{
+	  einfo (_("%P: LTO: cannot add the device image to the link\n"));
+	  config.make_executable = false;
+	  unlink (image);
+	  free (image);
+	  return;
+	}
+      einfo (_("%P: LTO: device image (cubin) added to the link\n"));
+    }
+  else
+    einfo (_("%P: LTO: device image (PTX container) written to %s; "
+	     "it is not linked into a device cubin\n"), image);
+
+  cuda_lto_image_file = image;
+
+  /* The file is removed when the linker exits: it must outlive this
+     function, because the linker opens its inputs later.  */
+  xatexit (cuda_lto_remove_image);
+}
 
 static void
 cuda_run_lto (void)
@@ -232,9 +375,15 @@ cuda_run_lto (void)
       config.make_executable = false;
     }
   else
-    einfo (_("%P: LTO: %s (%s) compiled %lu module(s) to %s\n"),
-	   lto_engine_name (engine), lto_engine_version (engine),
-	   (unsigned long) cuda_lto_nmodules, out);
+    {
+      einfo (_("%P: LTO: %s (%s) compiled %lu module(s) to %s\n"),
+	     lto_engine_name (engine), lto_engine_version (engine),
+	     (unsigned long) cuda_lto_nmodules, out);
+
+      /* The PTX is now a device image.  Put it in the link so the output
+	 carries device code.  */
+      cuda_emit_device_image (out);
+    }
 
   lto_engine_destroy (engine);
   free (out);
@@ -243,21 +392,22 @@ cuda_run_lto (void)
 static void
 gld${EMULATION_NAME}_after_check_relocs (void)
 {
-  /* LTO runs before the relocatable early return: a relocatable link must
-     report that it is keeping the modules as bitcode, not ignore them.  */
-  cuda_run_lto ();
+  /* LTO ran in after_open: the device image has to be an input before
+     the sections are sized, and a relocatable link must report that it
+     is keeping the modules as bitcode, not ignore them.  */
   if (bfd_link_relocatable (&link_info))
     return;
   if (cuda_dce)
     bfd_cuda64_prune_unreachable (&link_info);
   /* nvlink keeps .debug_frame and bakes one relocation per retained
      function.  Do this for every final link, with or without DCE.  */
-  bfd_cuda_prepare_debug_frame (&link_info);
+  bfd_cuda64_prepare_debug_frame (&link_info);
 }
 
 EOF
 LDEMUL_BEFORE_PARSE=gld"${EMULATION_NAME}"_before_parse
 LDEMUL_AFTER_OPEN=gld"${EMULATION_NAME}"_after_open
+LDEMUL_RECOGNIZED_FILE=gld"${EMULATION_NAME}"_recognized_file
 LDEMUL_AFTER_CHECK_RELOCS=gld"${EMULATION_NAME}"_after_check_relocs
 
 PARSE_AND_LIST_LONGOPTS=${PARSE_AND_LIST_LONGOPTS}'
@@ -268,6 +418,9 @@ PARSE_AND_LIST_LONGOPTS=${PARSE_AND_LIST_LONGOPTS}'
   { "lto-engine-path", required_argument, NULL, OPTION_LTO_ENGINE_PATH },
   { "lto-module", required_argument, NULL, OPTION_LTO_MODULE },
   { "lto-output", required_argument, NULL, OPTION_LTO_OUTPUT },
+  { "lto-image", required_argument, NULL, OPTION_LTO_IMAGE },
+  { "lto-ptxas", required_argument, NULL, OPTION_LTO_PTXAS },
+  { "lto-arch", required_argument, NULL, OPTION_LTO_ARCH },
 '
 
 PARSE_AND_LIST_OPTIONS=${PARSE_AND_LIST_OPTIONS}'
@@ -280,7 +433,13 @@ PARSE_AND_LIST_OPTIONS=${PARSE_AND_LIST_OPTIONS}'
                               external engine used to compile LTO modules\n\
   --lto-engine-path=DIR       where to look for the engine programs\n\
   --lto-module=FILE           LLVM bitcode module to compile (repeatable)\n\
-  --lto-output=FILE           write the PTX result here\n"));
+  --lto-output=FILE           write the PTX result here\n\
+  --lto-image={ptx,cubin}     what the engine PTX becomes: a fatbin kind 1\n\
+                              container for the driver to JIT (default), or a\n\
+                              cubin assembled with ptxas\n\
+  --lto-ptxas=PROGRAM         ptxas to use for --lto-image=cubin\n\
+                              (default: searched on PATH)\n\
+  --lto-arch=sm_NN            target architecture of the device image\n"));
 '
 
 PARSE_AND_LIST_ARGS_CASES=${PARSE_AND_LIST_ARGS_CASES}'
@@ -297,6 +456,25 @@ PARSE_AND_LIST_ARGS_CASES=${PARSE_AND_LIST_ARGS_CASES}'
       if (!lto_engine_kind_from_string (optarg, &cuda_lto_kind))
 	einfo (_("%P: unrecognised --lto-engine value `%s` (expected auto, "
 		 "nvvm, llvm or none)\n"), optarg);
+      break;
+    case OPTION_LTO_IMAGE:
+      if (strcmp (optarg, "ptx") == 0)
+	cuda_lto_image = LTO_OUTPUT_PTX;
+      else if (strcmp (optarg, "cubin") == 0)
+	cuda_lto_image = LTO_OUTPUT_CUBIN;
+      else
+	einfo (_("%P: unrecognised --lto-image value `%s` (expected ptx or "
+		 "cubin)\n"), optarg);
+      break;
+    case OPTION_LTO_PTXAS:
+      cuda_lto_ptxas = optarg;
+      break;
+    case OPTION_LTO_ARCH:
+      if (strncmp (optarg, "sm_", 3) == 0)
+	cuda_lto_sm = (unsigned int) strtoul (optarg + 3, NULL, 10);
+      else
+	einfo (_("%P: unrecognised --lto-arch value `%s` (expected sm_NN)\n"),
+	       optarg);
       break;
     case OPTION_LTO_ENGINE_PATH:
       cuda_lto_path = optarg;

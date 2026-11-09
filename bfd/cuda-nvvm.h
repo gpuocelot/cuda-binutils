@@ -111,6 +111,14 @@ extern bfd_size_type bfd_cuda_nvvm_zstd_compress (const bfd_byte *src,
 
 extern bfd_size_type bfd_cuda_nvvm_zstd_compress_bound (bfd_size_type src_size);
 
+/* Decompress SRC into DST with zstd.  Returns the number of bytes
+   written, or (bfd_size_type) -1 on failure; the caller must have
+   made room for the worst case.  */
+
+extern bfd_size_type bfd_cuda_nvvm_zstd_decompress (const bfd_byte *src,
+					       bfd_size_type src_size,
+					       bfd_byte *dst, bfd_size_type dst_size);
+
 /* The cipher's `cl` register starts at the complement of the seed's low
    byte (fatbinary 0x21186: `cl = ~seed & 0xff`).  Verified on two
    independent containers: 0xC3F28492 -> 0x6D, 0x638B6728 -> 0xD7.  */

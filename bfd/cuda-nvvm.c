@@ -214,9 +214,9 @@ nvvm_zstd_load (void)
 }
 #endif
 
-static bfd_size_type
-nvvm_zstd_decompress (const bfd_byte *src, bfd_size_type src_size,
-		      bfd_byte *dst, bfd_size_type dst_size)
+bfd_size_type
+bfd_cuda_nvvm_zstd_decompress (const bfd_byte *src, bfd_size_type src_size,
+			       bfd_byte *dst, bfd_size_type dst_size)
 {
 #ifdef HAVE_ZSTD
   size_t got;
@@ -515,7 +515,7 @@ bfd_cuda_nvvm_decode (bfd *abfd, const bfd_byte *stored,
   if (plain == NULL)
     return false;
 
-  plain_size = nvvm_zstd_decompress (cipher, stored_size, plain, plain_size);
+  plain_size = bfd_cuda_nvvm_zstd_decompress (cipher, stored_size, plain, plain_size);
   if (plain_size == (bfd_size_type) -1)
     {
       _bfd_error_handler
