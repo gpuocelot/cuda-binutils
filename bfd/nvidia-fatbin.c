@@ -589,10 +589,15 @@ fatbin_object_p (bfd *abfd)
 	    else if (compression == NVIDIA_FATBIN_DEFLATE
 		     && fatbin_inflate (cbuf, csize, dbuf, usize) == usize)
 	      decoded = dbuf;
+	    else if (compression == NVIDIA_FATBIN_ZSTD
+		     && bfd_cuda_nvvm_zstd_decompress (cbuf, csize, dbuf,
+						     usize) == usize)
+	      decoded = dbuf;
 	    else if (compression != NVIDIA_FATBIN_LZ4
-		     && compression != NVIDIA_FATBIN_DEFLATE)
-	      /* Zstd is rejected when the contents are read; the entry
-		 stays visible in objdump -h and cuobjdump -l.  */
+		     && compression != NVIDIA_FATBIN_DEFLATE
+		     && compression != NVIDIA_FATBIN_ZSTD)
+	      /* An unknown codec: the entry stays visible in objdump -h and
+		 cuobjdump -l, but its contents cannot be read.  */
 	      decoded = NULL;
 	    else
 	      {
