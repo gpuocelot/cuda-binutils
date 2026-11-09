@@ -249,8 +249,10 @@ cuda_emit_device_image (const char *ptx_path)
   char archbuf[32];
 
   /* The arch for the container and for ptxas.  It comes from the
-     --lto-arch option when given, and otherwise from the first input
-     object: a device link targets one architecture.  */
+     --lto-arch option when given; otherwise it defaults to sm_90.  It is
+     NOT derived from the input objects -- the device linker rejects a mix
+     of architectures, but that check happens elsewhere and does not pick
+     the architecture for the LTO image.  */
   if (cuda_lto_sm == 0)
     cuda_lto_sm = 90;
 

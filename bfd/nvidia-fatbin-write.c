@@ -241,8 +241,10 @@ fatbin_build_entry (bfd_byte *buf, unsigned int kind, unsigned int sm,
   fatbin_put32 (e + 32, 0);
   fatbin_put32 (e + 36, 0);
   fatbin_put64 (e + 40, flags);
-  /* The cipher seed of a kind 8 entry is recorded at +0x30, which is
-     where a reader looks for it; the field at +0x28 stays zero.  */
+  /* The cipher seed of a kind 8 entry is recorded at +0x30, which is where
+     a reader looks for it.  Do not confuse this with the envelope's own
+     +0x28: that one is zeroed inside the compressed payload, while here
+     +0x28 is the flags field written just above.  */
   fatbin_put64 (e + 48, 0);
   fatbin_put32 (e + 0x30, seed);
   fatbin_put64 (e + 56, (unsigned long long) uncompressed_size);
