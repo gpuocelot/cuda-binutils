@@ -509,7 +509,23 @@ elfNN_cuda_relocate_section (struct bfd_link_info *info,
 	      continue;
 	    }
 	  if (r_type != R_CUDA_64)
-	    continue;
+	    {
+	      /* A .debug_frame table holds one R_CUDA_64 per function
+		 and the R_CUDA_UNUSED_CLEAR64 fields of the functions that
+		 were removed.  An R_CUDA_NONE entry says that there is no
+		 relocation.  Anything else means that the input is not what
+		 the linker expects: copying it would produce an output whose
+		 relocation table the driver cannot read, so refuse the link.  */
+	      if (r_type != R_CUDA_NONE)
+		{
+		  _bfd_error_handler
+		    /* xgettext:c-format */
+		    (_("%pB: unexpected relocation type %u in section %pA"),
+		     input_bfd, r_type, input_section);
+		  return false;
+		}
+	      continue;
+	    }
 	  if (cuda_sym_is_local (input_bfd, r_symndx, symtab_hdr,
 				 local_sections))
 	    {
@@ -2406,70 +2422,17 @@ cuda_link_filter_externs (bfd_byte *buf, bfd_size_type size)
 }
 
 /* Compact away the .debug_frame relocations that were baked into the
-   section contents in elfNN_cuda_relocate_section.  */
-/* Final chance to drop the .debug_frame relocations that were baked into
-   the section: the generic writer keeps its own count while update_relocs
-   runs, so compact the section contents here, after they were written but
-   before the section headers are emitted.  */
-static void
-cuda_link_compact_debug_relocs (bfd *abfd, asection *sec,
-				Elf_Internal_Shdr *hdr)
-{
-  struct elf_backend_data *bed = get_elf_backend_data (abfd);
-  bfd_size_type entsize = hdr->sh_entsize;
-  bfd_size_type count;
-  bfd_byte *buf;
-  bfd_byte *out;
-  bfd_size_type i, kept = 0;
-  bool is64 = bed->s->arch_size == 64;
+   section contents in elfNN_cuda_relocate_section.  The relocation
+   section of the output is built by the generic linker from the input
+   relocation sections, and the entries that name a function nvlink
+   dropped are still in it: they were turned into R_CUDA_NONE by
+   elfNN_cuda_relocate_section.  nvlink keeps one R_CUDA_64 entry per
+   retained function and nothing else, so the table is compacted here.
 
-  if (hdr->sh_size == 0 || entsize == 0)
-    return;
-  count = hdr->sh_size / entsize;
-  buf = bfd_malloc (hdr->sh_size);
-  out = bfd_malloc (hdr->sh_size);
-  if (buf == NULL || out == NULL)
-    {
-      free (buf);
-      free (out);
-      return;
-    }
-  if (! bfd_get_section_contents (abfd, sec, buf, 0, hdr->sh_size))
-    {
-      free (buf);
-      free (out);
-      return;
-    }
-  for (i = 0; i < count; i++)
-    {
-      bfd_byte *p = buf + i * entsize;
-      unsigned long long info = is64
-	? ((unsigned long long) cuda_link_rd32 (p + 8)
-	   | ((unsigned long long) cuda_link_rd32 (p + 12) << 32))
-	: cuda_link_rd32 (p + 4);
-      unsigned int type = is64 ? (unsigned int) info : (info & 0xff);
-      unsigned int sym = is64 ? (unsigned int) (info >> 32) : (info >> 8);
-
-      if (type == R_CUDA_NONE && sym == 0)
-	continue;
-      memcpy (out + kept * entsize, p, entsize);
-      kept++;
-    }
-  if (kept != count)
-    {
-      if (bfd_seek (abfd, hdr->sh_offset, SEEK_SET) != 0
-	  || bfd_write (out, kept * entsize, abfd) != kept * entsize)
-	_bfd_error_handler
-	  /* xgettext:c-format */
-	  (_("%pB: warning: cannot compact %s"),
-	   abfd, bfd_section_name (sec));
-      else
-	hdr->sh_size = kept * entsize;
-    }
-  free (buf);
-  free (out);
-}
-
+   This runs from elf_link_adjust_relocs, before the generic linker
+   sorts the table.  The sort uses the count that is left after this
+   hook, so the entries that were removed cannot come back: the generic
+   linker refreshes the count for the CUDA backend only.  */
 static void
 elfNN_cuda_update_relocs (asection *sec,
 			  struct bfd_elf_section_reloc_data *reldata)
@@ -3345,18 +3308,11 @@ elfNN_cuda_final_write_processing (bfd *abfd)
       /* Rewrite the symbol indices stored in the metadata sections.
 	 They can only be resolved now: the output symbol table is
 	 complete, while the section contents were written earlier.  */
-      for (sec = abfd->sections; sec != NULL; sec = sec->next)
-	{
-	  const char *sname = bfd_section_name (sec);
-
-	  if ((sec->flags & SEC_EXCLUDE) != 0)
-	    continue;
-	  if (sname != NULL
-	      && (strcmp (sname, ".rel.debug_frame") == 0
-		  || strcmp (sname, ".rela.debug_frame") == 0))
-	    cuda_link_compact_debug_relocs
-	      (abfd, sec, &elf_section_data (sec)->this_hdr);
-	}
+      /* The relocation table of .debug_frame was compacted in
+	 elfNN_cuda_update_relocs, while the generic linker built it.  The
+	 output relocation sections are not in abfd->sections: they are
+	 section headers that belong to the .debug_frame section, so they
+	 cannot be reached from here.  */
       cuda_df_apply_bakes (abfd);
       for (sec = abfd->sections; sec != NULL; sec = sec->next)
 	{

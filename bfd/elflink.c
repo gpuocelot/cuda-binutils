@@ -9817,6 +9817,15 @@ elf_link_adjust_relocs (bfd *abfd,
   if (bed->elf_backend_update_relocs)
     (*bed->elf_backend_update_relocs) (sec, reldata);
 
+  /* The hook may have removed relocations from the table.  The removed
+     entries are still in the tail of the buffer, so the sort below has
+     to work on the entries that are left: sorting the whole buffer
+     would move a removed entry into the part of the table that the
+     writer emits.  Only the CUDA backend changes the count, so the
+     refresh leaves every other target alone.  */
+  if (elf_elfheader (abfd)->e_machine == EM_CUDA)
+    count = reldata->count;
+
   if (sort && count != 0)
     {
       bfd_vma (*ext_r_off) (const void *);
