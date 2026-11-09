@@ -570,8 +570,13 @@ fatbin_object_p (bfd *abfd)
 	/* Decompress the image eagerly.  The section contents are the
 	   decompressed image, which lets objdump -s and bfd_openr_iovec
 	   see a real cubin/PTX file, and a compressed ELF entry hides
-	   its ELF class until decoded.  */
-	if (compression != 0 && csize != 0 && usize != 0)
+	   its ELF class until decoded.
+
+	   A kind 8 entry is NOT handled here: its payload is zstd and then
+	   a stream cipher, so it has to be unwrapped in the order the
+	   format defines (see the NVVM block below).  */
+	if (compression != 0 && csize != 0 && usize != 0
+	    && kind != NVIDIA_FATBIN_KIND_NVVM)
 	  {
 	    bfd_byte *cbuf = bfd_alloc (abfd, csize);
 	    bfd_byte *dbuf = bfd_alloc (abfd, usize);
