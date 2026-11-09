@@ -22,6 +22,7 @@
 #include "subsegs.h"
 #include "elf/common.h"
 #include "tc-cuda.h"
+#include "cuda-enc-arch.h"
 #include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
@@ -93,6 +94,18 @@ cuda_directive_control (int ignore ATTRIBUTE_UNUSED)
 
   while (isblank ((unsigned char) *p))
     p++;
+
+  /* On Maxwell and Pascal the scheduling word is a separate word of the
+     32-byte group, not a field of the instruction word; the disassembler
+     prints it as data and the assembler reproduces it as data.  There is
+     no control field to fill, so the directive has no meaning there.  */
+  if (cuda_mach >= 50 && cuda_mach <= 62)
+    {
+      as_bad (_("`.control' is not supported on sm_%u: the scheduling word "
+		"of this architecture is a separate word of the group, not a "
+		"field of the instruction"), cuda_mach);
+      return;
+    }
 
   /* `.control none' opts in to zero control bits explicitly.  */
   if (strncasecmp (p, "none", 4) == 0
@@ -611,6 +624,21 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
       op->kind = CUDA_OP_SYSREG;
       op->name = xstrdup (s);
       return true;
+    }
+  /* The special registers the disassembler has no name for are printed
+     as SR<number>; they are special registers, not symbols.  */
+  if (strncasecmp (s, "SR", 2) == 0 && isdigit ((unsigned char) s[2]))
+    {
+      const char *p = s + 2;
+
+      while (isdigit ((unsigned char) *p))
+	p++;
+      if (*p == '\0')
+	{
+	  op->kind = CUDA_OP_SYSREG;
+	  op->name = xstrdup (s);
+	  return true;
+	}
     }
   if (cuda_parse_reg (s, "UR", 63, &r, &rest))
     {
@@ -1430,8 +1458,11 @@ md_assemble (char *str)
 
   /* Neither `.control 0x...' nor `.control none' has been given: emit
      zero bits but say so once, so the difference from ptxas is never
-     silent.  */
-  if (!cuda_control_set && !cuda_control_none && !cuda_control_warned)
+     silent.  The Maxwell and Pascal targets have no control field in the
+     instruction word (the scheduling word is a separate word of the
+     group, printed as data), so there is nothing to warn about there.  */
+  if (!cuda_control_set && !cuda_control_none && !cuda_control_warned
+      && !(req.mach >= 50 && req.mach <= 62))
     {
       cuda_control_warned = true;
       as_warn (_("no `.control' word for `%s': emitting zero control bits, "
@@ -1448,18 +1479,29 @@ md_assemble (char *str)
     }
   for (i = 0; i < req.nops; i++)
     {
-      /* A symbolic branch target is encoded as a CUDA relocation.  Every
-	 other symbolic operand still has no encoding.  */
+      /* A symbolic branch target is encoded as a CUDA relocation.  On the
+	 Maxwell and Pascal targets a symbol that names a special register
+	 is one too; the gm10x encoder resolves it.  Every other symbolic
+	 operand still has no encoding.  */
       if (req.ops[i].kind == CUDA_OP_SYMBOL
-	  && !cuda_mnemonic_is_branch (req.mnemonic))
+	  && !cuda_mnemonic_is_branch (req.mnemonic)
+	  && !(req.mach >= 50 && req.mach <= 62))
 	{
 	  as_bad (_("symbolic operand `%s' is not supported by the SASS "
 		    "encoder yet at column %u"), req.ops[i].name,
 		  req.ops[i].column);
 	  goto fail;
 	}
+      /* A complemented predicate is the negated form LOP3.LUT prints as
+	 its last operand; the encoder has a field for it (bit 90) and
+	 refuses the instruction if the row cannot express it.  Every other
+	 unary modifier is still not modelled.  */
       if ((req.ops[i].flags & (CUDA_OPF_NEGATE | CUDA_OPF_COMPLEMENT
-			       | CUDA_OPF_ABSOLUTE)) != 0)
+			       | CUDA_OPF_ABSOLUTE)) != 0
+	  && !(req.ops[i].kind == CUDA_OP_PRED
+	       && (req.ops[i].flags & CUDA_OPF_COMPLEMENT) != 0
+	       && (req.ops[i].flags & (CUDA_OPF_NEGATE | CUDA_OPF_ABSOLUTE))
+		  == 0))
 	{
 	  as_bad (_("unary modifier on operand %u is not supported by the "
 		    "SASS encoder yet"), i + 1);
@@ -1473,7 +1515,7 @@ md_assemble (char *str)
     char *out;
 
     memset (&res, 0, sizeof (res));
-    if (!cuda_encode_insn (&req, &res, &err))
+    if (!cuda_encode_insn_arch (&req, &res, &err))
       {
 	as_bad ("%s", err != NULL ? err : _("cannot encode instruction"));
 	goto fail;
@@ -1847,3 +1889,11 @@ const pseudo_typeS md_pseudo_table[] =
    cuda-meta.c is not wired into the assembler yet; it is distributed but
    not built (see its header comment).  */
 #include "cuda-enc.c"
+
+/* The encoders for the architectures that do not share the Volta+ layout:
+   gm10x (Maxwell/Pascal) and Blackwell.  They are included here for the
+   same reason as cuda-enc.c: gas links only the target's own object, so
+   the encoder is part of it.  */
+#include "cuda-enc-arch.c"
+#include "cuda-enc-gm10x.c"
+#include "cuda-enc-blackwell.c"

@@ -1367,34 +1367,47 @@ cuda_print_insn_gm10x (bfd_vma pc, disassemble_info *info)
     }
 
   name = cuda_sass_gm10x_table.names[insn->mnemonic];
-  s2r = (strcmp (name, "mov") == 0
-	 && cuda_gm10x_has_kind (insn, CUDA_SASS_GM10X_SPECIAL));
 
-  /* A few canonical names that the encoding table spells differently.
-     The suffixes dropped here are scheduler hints that NVIDIA's output
-     does not print; they are only meaningful for the given base names.  */
-  if (s2r)
-    (*info->fprintf_func) (info->stream, "S2R");
-  else if (strcmp (name, "st") == 0
-	   && cuda_gm10x_has_kind (insn, CUDA_SASS_GM10X_MEM))
-    (*info->fprintf_func) (info->stream, "STL");
-  else if (strcmp (name, "bpt") == 0)
-    (*info->fprintf_func) (info->stream, "BPT.TRAP");
-  else
-    {
-      unsigned int len = (unsigned int) strlen (name);
+  /* The name in the table is the printed name: the generator computes it
+     so that the disassembler and the assembler agree on it, and so that
+     it determines the encoding (the memory space and the subtable
+     variant are part of it).  */
+  s2r = (strcmp (name, "S2R") == 0);
+  (*info->fprintf_func) (info->stream, "%s", name);
 
-      if ((strncmp (name, "jmp.", 4) == 0
-	   || strncmp (name, "bra.", 4) == 0
-	   || strncmp (name, "nop.", 4) == 0)
-	  && strchr (name, '.') != NULL)
-	len = (unsigned int) (strchr (name, '.') - name);
-      for (i = 0; i < len; i++)
-	(*info->fprintf_func) (info->stream, "%c", TOUPPER (name[i]));
-    }
+  /* The bits the encoding facts do not describe (the envytools T(...)
+     subtables: cache and size modes, negate, compare, uniform flags) are
+     not part of any operand, so without them the printed form does not
+     determine the instruction.  They are printed as a modifier suffix on
+     the mnemonic, which the assembler writes back; the assembler refuses
+     to invent them.  */
+  {
+    unsigned long long covered = insn->mask;
+    unsigned long long extra;
+    bool hide_imm = (strncmp (name, "NOP", 3) == 0);
+
+    for (i = 0; i < insn->nops; i++)
+      {
+	const struct cuda_sass_gm10x_operand *op =
+	  &cuda_sass_gm10x_table.ops[insn->first_op + i];
+
+	if (op->kind == CUDA_SASS_GM10X_GUARD)
+	  {
+	    covered |= 0xFULL << 16;
+	    continue;
+	  }
+	if (op->kind == CUDA_SASS_GM10X_MEM && op->base_width)
+	  covered |= ((1ULL << op->base_width) - 1) << op->base_lo;
+	if (op->width && !(hide_imm && op->kind == CUDA_SASS_GM10X_IMM))
+	  covered |= ((1ULL << op->width) - 1) << op->lo;
+      }
+    extra = word & ~covered;
+    if (extra != 0)
+      (*info->fprintf_func) (info->stream, ".M0x%llx", extra);
+  }
 
   /* NVIDIA prints NOP without the encoded immediate.  */
-  if (strncmp (name, "nop", 3) == 0)
+  if (strncmp (name, "NOP", 3) == 0)
     return 8;
 
   for (i = 0; i < insn->nops; i++)

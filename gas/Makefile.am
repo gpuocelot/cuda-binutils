@@ -296,6 +296,12 @@ TARGET_CPU_HFILES = \
 TARGET_EXTRA_FILES = \
 	config/cuda-enc.c \
 	config/cuda-enc-volta.c \
+	config/cuda-enc-arch.c \
+	config/cuda-enc-arch.h \
+	config/cuda-enc-gm10x.c \
+	config/cuda-enc-gm10x-tab.c \
+	config/cuda-enc-blackwell.c \
+	config/cuda-enc-blackwell-tab.c \
 	config/cuda-meta.c \
 	config/bfin-lex-wrapper.c \
 	config/obj-elf-attr.c \
@@ -495,7 +501,9 @@ config/bfin-lex-wrapper.@OBJEXT@: config/bfin-lex.c config/bfin-parse.h
 # to the encoder leaves a stale tc-cuda.o behind and the assembler under
 # test is not the one built from the tree.
 config/tc-cuda.@OBJEXT@: config/cuda-enc.c config/cuda-enc.h \
-	config/cuda-enc-volta.c
+	config/cuda-enc-volta.c config/cuda-enc-arch.c config/cuda-enc-arch.h \
+	config/cuda-enc-gm10x.c config/cuda-enc-gm10x-tab.c \
+	config/cuda-enc-blackwell.c config/cuda-enc-blackwell-tab.c
 
 EXTRA_as_new_SOURCES += config/rl78-parse.y
 config/rl78-parse.c: $(srcdir)/config/rl78-parse.y

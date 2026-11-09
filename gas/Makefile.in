@@ -798,6 +798,12 @@ TARGET_CPU_HFILES = \
 TARGET_EXTRA_FILES = \
 	config/cuda-enc.c \
 	config/cuda-enc-volta.c \
+	config/cuda-enc-arch.c \
+	config/cuda-enc-arch.h \
+	config/cuda-enc-gm10x.c \
+	config/cuda-enc-gm10x-tab.c \
+	config/cuda-enc-blackwell.c \
+	config/cuda-enc-blackwell-tab.c \
 	config/cuda-meta.c \
 	config/bfin-lex-wrapper.c \
 	config/obj-elf-attr.c \
@@ -2118,7 +2124,9 @@ config/bfin-lex-wrapper.@OBJEXT@: config/bfin-lex.c config/bfin-parse.h
 # tc-cuda.c #includes cuda-enc.c, which #includes the generated
 # cuda-enc-volta.c; automake cannot see those edges.
 config/tc-cuda.@OBJEXT@: config/cuda-enc.c config/cuda-enc.h \
-	config/cuda-enc-volta.c
+	config/cuda-enc-volta.c config/cuda-enc-arch.c config/cuda-enc-arch.h \
+	config/cuda-enc-gm10x.c config/cuda-enc-gm10x-tab.c \
+	config/cuda-enc-blackwell.c config/cuda-enc-blackwell-tab.c
 config/rl78-parse.c: $(srcdir)/config/rl78-parse.y
 	$(SHELL) $(YLWRAP) $(srcdir)/config/rl78-parse.y y.tab.c $@ y.tab.h config/rl78-parse.h -- $(YACCCOMPILE) -d ;
 config/rl78-parse.h: config/rl78-parse.c
