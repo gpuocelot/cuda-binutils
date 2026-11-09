@@ -25,6 +25,7 @@
 #define K_IMM		5
 #define K_MEM		6
 #define K_BAR		7
+#define K_NEGPRED	9	/* the negated predicate of LOP3.LUT */
 
 static char enc_err[192];
 static bool enc_err_fatal;
@@ -122,6 +123,7 @@ operand_matches (unsigned int tkind, const struct cuda_operand *op)
     case K_GPR:  return op->kind == CUDA_OP_GPR;
     case K_UGPR: return op->kind == CUDA_OP_UGPR;
     case K_PRED: return op->kind == CUDA_OP_PRED || op->kind == CUDA_OP_UPRED;
+    case K_NEGPRED: return op->kind == CUDA_OP_PRED;
     case K_BAR:  return op->kind == CUDA_OP_BARRIER;
     case K_IMM:  return op->kind == CUDA_OP_IMM;
     case K_MEM:  return op->kind == CUDA_OP_MEM;
@@ -154,6 +156,7 @@ struct cuda_suffixes
   struct cuda_suffix item[CUDA_MAX_SUFFIX];
   unsigned int n;
   bool strong_gpu;		/* .STRONG.GPU also sets hw bit 13  */
+  bool syncall;		/* .SYNCALL: the barrier form without operands  */
 };
 
 static const struct
@@ -207,6 +210,99 @@ static const struct
   { NULL, 0 }
 };
 
+/* ------------------------------------------------------------------ */
+/* Constant-bank descriptor.
+
+   The address of a c[bank][offset] operand is not described by any field
+   of the instruction tables: it lives in bits that no encoder row claims.
+   The layout was measured over every c[...] operand of NVIDIA's own
+   disassembly and is written down in nvbinutils/docs/cbank-geometry.md:
+
+     bank    bits 54..58   (5 bits)
+     offset  bits 40..53   (14 bits, the byte offset divided by four)
+     offset  bits 39..53   (15 bits) for LDCU
+
+   The encoder sets those bits directly, after the fields of the row are
+   placed, and keeps the corpus defaults from overwriting them.  */
+
+#define CUDA_CBANK_BANK_LO 54
+#define CUDA_CBANK_BANK_WIDTH 5
+#define CUDA_CBANK_OFF_LO 40
+#define CUDA_CBANK_OFF_WIDTH 14
+#define CUDA_CBANK_OFF_LO_WIDE 39
+#define CUDA_CBANK_OFF_WIDTH_WIDE 15
+
+/* LDCU is the form with the wider offset field.  */
+static bool
+cuda_cbank_wide (const struct cuda_enc_insn *insn)
+{
+  return strncasecmp (insn->mnemonic, "LDCU", 4) == 0;
+}
+
+/* Write the descriptor of the constant-bank operand OP into LO/HI and
+   record the bits it uses in MASK_LO/MASK_HI, so that the corpus facts
+   about the other bits cannot overwrite them.  */
+static bool
+cuda_put_cbank (const struct cuda_insn_request *req,
+		const struct cuda_operand *op, bool wide,
+		uint64_t *lo, uint64_t *hi, uint64_t *mask_lo,
+		uint64_t *mask_hi)
+{
+  unsigned int off_lo = wide ? CUDA_CBANK_OFF_LO_WIDE : CUDA_CBANK_OFF_LO;
+  unsigned int off_w = wide ? CUDA_CBANK_OFF_WIDTH_WIDE
+			    : CUDA_CBANK_OFF_WIDTH;
+  uint64_t off;
+
+  if (op->bank == ~0U || op->bank >= (1U << CUDA_CBANK_BANK_WIDTH))
+    {
+      snprintf (enc_err, sizeof (enc_err),
+		"constant bank 0x%x in `%s' does not fit the %u-bit bank field",
+		op->bank, req->mnemonic, CUDA_CBANK_BANK_WIDTH);
+      enc_err_fatal = true;
+      return false;
+    }
+  if (op->imm < 0 || (op->imm & 3) != 0)
+    {
+      snprintf (enc_err, sizeof (enc_err),
+		"constant-bank offset 0x%llx in `%s' is not a multiple of four",
+		(unsigned long long) op->imm, req->mnemonic);
+      enc_err_fatal = true;
+      return false;
+    }
+  off = (uint64_t) op->imm / 4;
+  if (off >= ((uint64_t) 1 << off_w))
+    {
+      snprintf (enc_err, sizeof (enc_err),
+		"constant-bank offset 0x%llx in `%s' does not fit the %u-bit "
+		"offset field", (unsigned long long) op->imm, req->mnemonic,
+		off_w);
+      enc_err_fatal = true;
+      return false;
+    }
+  put_bits (lo, hi, off_lo, off_w, off);
+  put_bits (lo, hi, CUDA_CBANK_BANK_LO, CUDA_CBANK_BANK_WIDTH, op->bank);
+  *mask_lo = (mask_width (off_w) << off_lo)
+	     | (mask_width (CUDA_CBANK_BANK_WIDTH) << CUDA_CBANK_BANK_LO);
+  *mask_hi = 0;
+  return true;
+}
+
+/* A constant-bank operand is an address, not a register.  It fills a
+   group only when the row keeps a register for it: the LDC form prints
+   the index register inside the c[bank][Rn+offset] operand, so the
+   register it names is the row's own source register.  Every other form
+   computes the address and has no register slot for one, so the operand
+   only sets the descriptor bits.  */
+static bool
+cuda_group_takes_cbank (const struct cuda_enc_insn *insn,
+			const struct cuda_enc_group *grp)
+{
+  if (grp->kind != K_GPR && grp->kind != K_UGPR)
+    return false;
+  return strcasecmp (insn->mnemonic, "LDC") == 0
+	 || strcasecmp (insn->mnemonic, "LDCU") == 0;
+}
+
 static bool
 mnemonic_is_setp (const char *m)
 {
@@ -214,134 +310,218 @@ mnemonic_is_setp (const char *m)
 	  || strncasecmp (m, "FSETP", 5) == 0 || strncasecmp (m, "HSETP", 5) == 0);
 }
 
-/* Parse "BASE.SUF.SUF" into BASE and the suffix tokens.  Returns false
+/* The maximum number of dotted parts of a mnemonic, and the maximum length
+   of the printed form the tables are keyed by.  */
+#define CUDA_MAX_TOKEN 8
+#define CUDA_MAX_FORM 64
+
+/* Copy SRC to DST in upper case.  The printed form of an instruction is
+   the mnemonic the disassembler prints, and the tables are keyed by it.  */
+static void
+cuda_upper (char *dst, size_t size, const char *src)
+{
+  size_t i;
+
+  for (i = 0; i + 1 < size && src[i] != '\0'; i++)
+    dst[i] = (char) toupper ((unsigned char) src[i]);
+  dst[i] = '\0';
+}
+
+/* Split the mnemonic of the request on '.' into its dotted parts.  The
+   parts are copied into BUF and TOKENS points at them.  Returns the number
+   of parts, or zero if there are more than MAXTOK of them.  */
+static unsigned int
+cuda_split_mnemonic (const char *mnemonic, char *buf, size_t buf_size,
+		     char *tokens[], unsigned int maxtok)
+{
+  size_t len = strlen (mnemonic);
+  char *p;
+  unsigned int n = 0;
+
+  if (len + 1 > buf_size)
+    return 0;
+  memcpy (buf, mnemonic, len + 1);
+  for (p = buf; ; )
+    {
+      char *dot = strchr (p, '.');
+
+      if (n >= maxtok)
+	return 0;
+      tokens[n++] = p;
+      if (dot == NULL)
+	break;
+      *dot = '\0';
+      p = dot + 1;
+    }
+  return n;
+}
+
+/* Does the row's mnemonic name the leading parts of the source mnemonic?
+   If it does, return the first suffix token; otherwise return NULL.  A row
+   whose mnemonic has dots of its own ("ATOM.CAS") matches the same number
+   of leading parts.  */
+static char **
+cuda_suffix_tokens (const char *row_mnemonic, char *tokens[], unsigned int ntok)
+{
+  const char *p = row_mnemonic;
+  unsigned int i = 0;
+
+  while (i < ntok)
+    {
+      size_t len = strcspn (p, ".");
+
+      if (strlen (tokens[i]) != len || strncasecmp (tokens[i], p, len) != 0)
+	return NULL;
+      p += len;
+      if (*p == '\0')
+	return tokens + i + 1;
+      p++;
+      i++;
+    }
+  return NULL;
+}
+
+/* What the corpus says about the printed form of this row, if it says
+   anything at all.  */
+static const struct cuda_enc_form *
+cuda_find_form (const struct cuda_enc_insn *insn, const char *form)
+{
+  unsigned int i;
+
+  for (i = 0; i < insn->nforms; i++)
+    {
+      const struct cuda_enc_form *f = &cuda_enc_forms[insn->first_form + i];
+
+      if (strcmp (f->form, form) == 0)
+	return f;
+    }
+  return NULL;
+}
+
+/* True when the corpus has this row in this printed form.  */
+static bool
+cuda_form_known (const struct cuda_enc_insn *insn, const char *form)
+{
+  return cuda_find_form (insn, form) != NULL;
+}
+
+/* Parse the modifier suffixes of a mnemonic.  PREFIX is the mnemonic of
+   the row the suffixes belong to (the part of the source mnemonic before
+   them); TOKENS[0..NTOK-1] are the suffixes themselves.  Returns false
    when a suffix is not one the encoder can model, so the caller can fail
    closed instead of dropping it.  */
 static bool
-parse_suffixes (const char *mnemonic, char *base, size_t base_size,
+parse_suffixes (const char *prefix, char *tokens[], unsigned int ntok,
 		struct cuda_suffixes *out, const char **err)
 {
-  const char *dot = strchr (mnemonic, '.');
-  const char *p;
   /* The front end lower-cases the mnemonic, so every classifier here has
      to be case-insensitive.  */
-  bool atom = (strncasecmp (mnemonic, "ATOM", 4) == 0
-	       || strncasecmp (mnemonic, "RED", 3) == 0);
-  bool setp = mnemonic_is_setp (mnemonic);
-  bool imad = (strncasecmp (mnemonic, "imad", 4) == 0);
+  bool atom = (strncasecmp (prefix, "atom", 4) == 0
+	       || strncasecmp (prefix, "red", 3) == 0)
+	      && strstr (prefix, ".cas") == NULL;
+  bool setp = mnemonic_is_setp (prefix);
+  bool imad = (strncasecmp (prefix, "imad", 4) == 0);
+  unsigned int t;
 
   out->n = 0;
   out->strong_gpu = false;
-  if (dot == NULL)
-    {
-      size_t n = strlen (mnemonic);
+  out->syncall = false;
 
-      if (n + 1 > base_size)
-	return false;
-      memcpy (base, mnemonic, n + 1);
-      return true;
-    }
-  if ((size_t) (dot - mnemonic) + 1 > base_size)
-    return false;
-  memcpy (base, mnemonic, (size_t) (dot - mnemonic));
-  base[dot - mnemonic] = '\0';
-
-  for (p = dot + 1; *p != '\0'; )
+  for (t = 0; t < ntok; t++)
     {
-      const char *end = strchr (p, '.');
-      size_t len = end != NULL ? (size_t) (end - p) : strlen (p);
-      char token[16];
+      const char *token = tokens[t];
       unsigned int i;
 
-      if (len >= sizeof (token))
-	return false;
-      memcpy (token, p, len);
-      token[len] = '\0';
+      /* BAR.SYNCALL is the warp-wide barrier: NVIDIA prints it without
+	 operands, because the barrier id and the count are both zero.  */
+      if (strcasecmp (token, "SYNCALL") == 0)
+	{
+	  if (strcasecmp (prefix, "bar") != 0)
+	    {
+	      *err = "the .SYNCALL suffix belongs to BAR only";
+	      return false;
+	    }
+	  out->syncall = true;
+	  continue;
+	}
 
       /* IMAD.MOV/.SHL/.IADD are operand-value aliases: the operands
 	 already carry RZ / the constant, so nothing is written here.  */
       if (imad
 	  && (strcasecmp (token, "MOV") == 0 || strcasecmp (token, "SHL") == 0
 	      || strcasecmp (token, "IADD") == 0))
-	;
-      else if (strcasecmp (token, "STRONG") == 0 && end != NULL)
+	continue;
+      if (strcasecmp (token, "STRONG") == 0)
 	{
-	  const char *q = end + 1;
-
-	  if (strncasecmp (q, "GPU", 3) == 0
-	      && (q[3] == '\0' || q[3] == '.'))
+	  if (t + 1 >= ntok)
+	    {
+	      *err = "unrecognised .STRONG scope";
+	      return false;
+	    }
+	  if (strcasecmp (tokens[t + 1], "GPU") == 0)
 	    {
 	      out->item[out->n].field = "sem";
 	      out->item[out->n].value = 1;
 	      out->n++;
 	      out->strong_gpu = true;
-	      p = q + 3;
-	      if (*p == '.')
-		p++;
+	      t++;
 	      continue;
 	    }
-	  if (strncasecmp (q, "SYS", 3) == 0
-	      && (q[3] == '\0' || q[3] == '.'))
+	  if (strcasecmp (tokens[t + 1], "SYS") == 0)
 	    {
 	      out->item[out->n].field = "sem";
 	      out->item[out->n].value = 2;
 	      out->n++;
-	      p = q + 3;
-	      if (*p == '.')
-		p++;
+	      t++;
 	      continue;
 	    }
 	  *err = "unrecognised .STRONG scope";
 	  return false;
 	}
-      else if (atom)
+      /* The atomic operation is the only suffix of an ATOM or RED that
+	 names an operation; every other suffix (the cache and scope
+	 modifiers) is a modifier like any other and is looked up in the
+	 general table below.  */
+      if (atom)
 	{
 	  for (i = 0; cuda_atom_map[i].token != NULL; i++)
 	    if (strcasecmp (token, cuda_atom_map[i].token) == 0)
 	      break;
-	  if (cuda_atom_map[i].token == NULL)
+	  if (cuda_atom_map[i].token != NULL)
 	    {
-	      *err = "unrecognised atomic operation suffix";
-	      return false;
+	      if (out->n >= CUDA_MAX_SUFFIX)
+		{
+		  *err = "too many modifier suffixes";
+		  return false;
+		}
+	      out->item[out->n].field = "op";
+	      out->item[out->n].value = cuda_atom_map[i].value;
+	      out->n++;
+	      continue;
 	    }
-	  if (out->n >= CUDA_MAX_SUFFIX)
-	    {
-	      *err = "too many modifier suffixes";
-	      return false;
-	    }
-	  out->item[out->n].field = "op";
-	  out->item[out->n].value = cuda_atom_map[i].value;
-	  out->n++;
 	}
-      else
+      for (i = 0; cuda_suffix_map[i].token != NULL; i++)
+	if (strcasecmp (token, cuda_suffix_map[i].token) == 0)
+	  break;
+      if (cuda_suffix_map[i].token == NULL)
 	{
-	  for (i = 0; cuda_suffix_map[i].token != NULL; i++)
-	    if (strcasecmp (token, cuda_suffix_map[i].token) == 0)
-	      break;
-	  if (cuda_suffix_map[i].token == NULL)
-	    {
-	      *err = "unrecognised modifier suffix";
-	      return false;
-	    }
-	  /* .AND/.OR/.XOR is a boolean-op suffix only on SETP.  */
-	  if (strcmp (cuda_suffix_map[i].field, "iswzA") == 0 && !setp)
-	    {
-	      *err = "boolean-op suffix on a non-SETP instruction";
-	      return false;
-	    }
-	  if (out->n >= CUDA_MAX_SUFFIX)
-	    {
-	      *err = "too many modifier suffixes";
-	      return false;
-	    }
-	  out->item[out->n].field = cuda_suffix_map[i].field;
-	  out->item[out->n].value = cuda_suffix_map[i].value;
-	  out->n++;
+	  *err = "unrecognised modifier suffix";
+	  return false;
 	}
-
-      if (end == NULL)
-	break;
-      p = end + 1;
+      /* .AND/.OR/.XOR is a boolean-op suffix only on SETP.  */
+      if (strcmp (cuda_suffix_map[i].field, "iswzA") == 0 && !setp)
+	{
+	  *err = "boolean-op suffix on a non-SETP instruction";
+	  return false;
+	}
+      if (out->n >= CUDA_MAX_SUFFIX)
+	{
+	  *err = "too many modifier suffixes";
+	  return false;
+	}
+      out->item[out->n].field = cuda_suffix_map[i].field;
+      out->item[out->n].value = cuda_suffix_map[i].value;
+      out->n++;
     }
   return true;
 }
@@ -392,7 +572,13 @@ apply_suffixes (const struct cuda_enc_field *fields,
 	return false;
     }
   if (suf->strong_gpu)
-    *mask_hi |= (uint64_t) 1 << 13;
+    {
+      /* .STRONG.GPU selects the GPU scope with bit 77 of the instruction
+	 (bit 13 of the high word); the disassembler prints .STRONG.SYS
+	 when that bit is clear.  */
+      put_bits (lo, hi, 77, 1, 1);
+      *mask_hi |= (uint64_t) 1 << 13;
+    }
   return true;
 }
 
@@ -401,12 +587,20 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	    const struct cuda_enc_field *fields,
 	    const struct cuda_enc_group *groups,
 	    const struct cuda_enc_insn *insn,
-	    const struct cuda_suffixes *suf, uint64_t *out_lo,
+	    const struct cuda_suffixes *suf, const char *form,
+	    uint64_t *out_lo,
 	    uint64_t *out_hi, unsigned int *cost,
 	    struct cuda_reloc_request *relout, unsigned int *nrelout)
 {
   uint64_t lo, hi;
   unsigned int g, i, opidx = 0;
+  /* The predicate the negated operand (LOP3.LUT) negates.  */
+  unsigned int pred_value = 0;
+  bool pred_set = false;
+  /* The bits the constant-bank descriptors of the source occupy: the
+     corpus facts about the other bits must not overwrite them.  */
+  uint64_t cbank_lo = 0, cbank_hi = 0;
+  bool wide = cuda_cbank_wide (insn);
 
   *nrelout = 0;
   lo = insn->opcode & 0xfff;
@@ -429,8 +623,36 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	    }
 	  continue;
 	}
+      /* A constant-bank operand is an address, not a register: it fills a
+	 group only when the row keeps a register for it (the index
+	 register of LDC); otherwise it only sets the descriptor bits.  */
+      while (opidx < req->nops
+	     && req->ops[opidx].kind == CUDA_OP_CBANK
+	     && !cuda_group_takes_cbank (insn, grp))
+	{
+	  uint64_t m_lo, m_hi;
+
+	  if (!cuda_put_cbank (req, &req->ops[opidx], wide, &lo, &hi,
+			       &m_lo, &m_hi))
+	    return false;
+	  cbank_lo |= m_lo;
+	  cbank_hi |= m_hi;
+	  opidx++;
+	}
       if (opidx >= req->nops)
 	{
+	  /* BAR.SYNCALL has no operands: the barrier id and the count are
+	     both zero.  */
+	  if (suf->syncall)
+	    {
+	      for (i = 0; i < grp->nf; i++)
+		{
+		  const struct cuda_enc_field *f
+		    = &fields[insn->first_field + grp->fidx[i]];
+		  put_bits (&lo, &hi, f->lo, f->width, 0);
+		}
+	      continue;
+	    }
 	  /* BRA/CALL and RET print no predicate; it is implicit PT.  */
 	  if (grp->kind == K_PRED && opidx == req->nops
 	      && g == insn->nops - 1)
@@ -446,6 +668,25 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	  return false;
 	}
       op = &req->ops[opidx++];
+      if (op->kind == CUDA_OP_CBANK)
+	{
+	  /* The group holds the register the address is indexed by; the
+	     descriptor itself lives in the bits no field covers.  */
+	  uint64_t m_lo, m_hi;
+
+	  if (!cuda_put_cbank (req, op, wide, &lo, &hi, &m_lo, &m_hi))
+	    return false;
+	  cbank_lo |= m_lo;
+	  cbank_hi |= m_hi;
+	  for (i = 0; i < grp->nf; i++)
+	    {
+	      const struct cuda_enc_field *f
+		= &fields[insn->first_field + grp->fidx[i]];
+	      put_bits (&lo, &hi, f->lo, f->width,
+			op->reg == ~0U ? 0xff : op->reg);
+	    }
+	  continue;
+	}
       /* A branch target may be written as a symbol: the immediate field
 	 then receives zero and the front end emits a CUDA relocation, the
 	 same shape nvcc produces for a cross-function branch.  */
@@ -483,11 +724,35 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	}
       else if (grp->kind == K_PRED && op->kind == CUDA_OP_PRED)
 	{
+	  if (!pred_set)
+	    {
+	      pred_value = op->reg;
+	      pred_set = true;
+	    }
 	  for (i = 0; i < grp->nf; i++)
 	    {
 	      const struct cuda_enc_field *f
 		= &fields[insn->first_field + grp->fidx[i]];
 	      put_bits (&lo, &hi, f->lo, f->width, op->reg);
+	    }
+	}
+      else if (grp->kind == K_NEGPRED)
+	{
+	  /* The negated predicate operand of LOP3.LUT: the disassembler
+	     prints the row's first predicate in its negated form, and the
+	     negation is a bit of its own (bit 90).  The operand must name
+	     the same predicate, or the instruction would not print back
+	     as it was written.  */
+	  if (op->kind != CUDA_OP_PRED)
+	    return false;
+	  if (pred_set && op->reg != pred_value)
+	    return false;
+	  for (i = 0; i < grp->nf; i++)
+	    {
+	      const struct cuda_enc_field *f
+		= &fields[insn->first_field + grp->fidx[i]];
+	      put_bits (&lo, &hi, f->lo, f->width,
+			(op->flags & CUDA_OPF_COMPLEMENT) ? 1 : 0);
 	    }
 	}
       else if (grp->kind == K_IMM)
@@ -624,6 +889,21 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	}
     }
 
+  /* A constant-bank operand that no group holds (the source of a form
+     without a register slot, e.g. ULDC) still has to set its
+     descriptor bits.  */
+  for (; opidx < req->nops; opidx++)
+    if (req->ops[opidx].kind == CUDA_OP_CBANK)
+      {
+	uint64_t m_lo, m_hi;
+
+	if (!cuda_put_cbank (req, &req->ops[opidx], wide, &lo, &hi,
+			     &m_lo, &m_hi))
+	  return false;
+	cbank_lo |= m_lo;
+	cbank_hi |= m_hi;
+      }
+
   /* Guard.  */
   for (i = 0; i < insn->nfields; i++)
     {
@@ -651,14 +931,42 @@ encode_one (const struct cuda_insn_request *req, const char *family,
     else
       suf_lo = suf_hi = 0;
 
-    /* Corpus defaults for bits the macros do not describe.  */
+    /* What the corpus says about the bits the macros do not describe.  */
     {
+      const struct cuda_enc_form *f = cuda_find_form (insn, form);
       const struct cuda_enc_default *d
 	= find_default (family, insn->opcode, insn->name);
-      if (d != NULL)
+
+      if (f != NULL)
 	{
-	  uint64_t mask_lo = d->mask_lo & ~suf_lo;
-	  uint64_t mask_hi = d->mask_hi & ~suf_hi;
+	  /* The corpus knows this printed form.  The bits the encoder has
+	     to fill (the ones no field of the row covers, plus the
+	     modifier bits) have one value in this form; the modifier bits
+	     that still differ between its instances are named, and such a
+	     form is refused rather than guessed.  */
+	  uint64_t mm_lo = f->mask_lo & ~suf_lo & ~cbank_lo;
+	  uint64_t mm_hi = f->mask_hi & ~suf_hi & ~cbank_hi;
+	  uint64_t mv_lo = f->modvar_lo & ~suf_lo;
+	  uint64_t mv_hi = f->modvar_hi & ~suf_hi;
+
+	  if ((mv_lo | mv_hi) != 0
+	      && (((f->value_lo & mv_lo) | (f->value_hi & mv_hi)) != 0))
+	    {
+	      snprintf (enc_err, sizeof (enc_err),
+			"modifier '%s' is not modelled for `%s' on sm_%u; "
+			"refusing to emit a different instruction",
+			insn->mods != NULL ? insn->mods : "?",
+			req->mnemonic, req->mach);
+	      enc_err_fatal = true;
+	      return false;
+	    }
+	  lo = (lo & ~mm_lo) | (f->value_lo & mm_lo & ~mv_lo);
+	  hi = (hi & ~mm_hi) | (f->value_hi & mm_hi & ~mv_hi);
+	}
+      else if (d != NULL)
+	{
+	  uint64_t mask_lo = d->mask_lo & ~suf_lo & ~cbank_lo;
+	  uint64_t mask_hi = d->mask_hi & ~suf_hi & ~cbank_hi;
 
 	  lo = (lo & ~mask_lo) | (d->value_lo & mask_lo);
 	  hi = (hi & ~mask_hi) | (d->value_hi & mask_hi);
@@ -677,8 +985,8 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		 suffix for them), so refuse rather than emit a different
 		 instruction.  */
 	  {
-	    uint64_t mm_lo = d->modmask_lo & ~suf_lo;
-	    uint64_t mm_hi = d->modmask_hi & ~suf_hi;
+	    uint64_t mm_lo = d->modmask_lo & ~suf_lo & ~cbank_lo;
+	    uint64_t mm_hi = d->modmask_hi & ~suf_hi & ~cbank_hi;
 
 	    if ((mm_lo | mm_hi) != 0)
 	      {
@@ -739,11 +1047,14 @@ cuda_encode_insn (const struct cuda_insn_request *req,
   unsigned int cnrel = 0, best_nrel = 0;
   unsigned int best_cost = 0;
   const struct cuda_enc_insn *chosen = NULL;
-  bool found = false, ambiguous = false;
+  bool found = false, ambiguous = false, best_confirmed = false;
   struct cuda_suffixes suf;
-  char base[32];
+  char mbuf[64], form[CUDA_MAX_FORM];
+  char *tokens[CUDA_MAX_TOKEN];
+  unsigned int ntok;
   const char *suf_err = NULL;
-  bool saw_suffix_unfit = false;
+  bool saw_suffix_unfit = false, saw_suffix_error = false;
+  bool saw_suffix_parsed = false;
 
   res->len = 0;
   res->nrelocs = 0;
@@ -759,12 +1070,18 @@ cuda_encode_insn (const struct cuda_insn_request *req,
       return false;
     }
 
-  if (!parse_suffixes (req->mnemonic, base, sizeof (base), &suf, &suf_err))
+  /* The printed form of an instruction is the contract between the
+     disassembler and the assembler: it is the mnemonic the source spells,
+     and the corpus is grouped by it.  */
+  cuda_upper (form, sizeof form, req->mnemonic);
+
+  ntok = cuda_split_mnemonic (req->mnemonic, mbuf, sizeof mbuf, tokens,
+			       CUDA_MAX_TOKEN);
+  if (ntok == 0)
     {
       snprintf (enc_err, sizeof (enc_err),
-		"%s in `%s' on sm_%u; refusing to guess",
-		suf_err != NULL ? suf_err : "unparsable modifier suffix",
-		req->mnemonic, req->mach);
+		"the mnemonic `%s' has too many dotted parts",
+		req->mnemonic);
       *err = enc_err;
       return false;
     }
@@ -772,18 +1089,33 @@ cuda_encode_insn (const struct cuda_insn_request *req,
   for (i = 0; i < count; i++)
     {
       const struct cuda_enc_insn *insn = &insns[i];
+      char **suf_tokens;
       unsigned int cost;
+      bool confirmed;
 
-      if (strcasecmp (insn->mnemonic, base) != 0)
+      /* The row's mnemonic may name the instruction outright ("LOP3.LUT",
+	 "ATOM.CAS"); what is left of the source mnemonic are the modifier
+	 suffixes of that row.  */
+      suf_tokens = cuda_suffix_tokens (insn->mnemonic, tokens, ntok);
+      if (suf_tokens == NULL)
 	continue;
       /* A row may declare more operand groups than the source spells: the
 	 printer folds a trailing implicit PT predicate, and some rows carry
 	 both a guard group and a predicate group.  encode_one fills only a
 	 trailing PRED group with PT and fails on anything else, so a looser
 	 precheck here cannot silently accept a wrong shape.  A row with FEWER
-	 groups than the source is always wrong.  */
-      if (insn->nops < req->nops)
-	continue;
+	 groups than the source is always wrong.  A constant-bank operand is
+	 an address: the form that computes one has no register slot for it,
+	 so it does not take a group of its own.  */
+      {
+	unsigned int oi, ncbank = 0;
+
+	for (oi = 0; oi < req->nops; oi++)
+	  if (req->ops[oi].kind == CUDA_OP_CBANK)
+	    ncbank++;
+	if (insn->nops < req->nops - ncbank)
+	  continue;
+      }
       /* A MEMDESC form needs descriptor operands; without them the
 	 plain SIMMOFFSET variant is the only meaningful choice.  */
       if (strstr (insn->name, "MEMDESC") != NULL)
@@ -797,7 +1129,26 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	  if (!has_desc)
 	    continue;
 	}
-      if (!encode_one (req, family, fields, groups, insn, &suf,
+      memset (&suf, 0, sizeof suf);
+      if (!parse_suffixes (insn->mnemonic, suf_tokens,
+			   (unsigned int) (tokens + ntok - suf_tokens), &suf,
+			   &suf_err))
+	{
+	  /* A suffix the encoder cannot model: fail closed instead of
+	     dropping it.  */
+	  if (!saw_suffix_error)
+	    {
+	      saw_suffix_error = true;
+	      snprintf (enc_err, sizeof (enc_err),
+			"%s in `%s' on sm_%u; refusing to guess",
+			suf_err != NULL ? suf_err
+			: "unparsable modifier suffix",
+			req->mnemonic, req->mach);
+	    }
+	  continue;
+	}
+      saw_suffix_parsed = true;
+      if (!encode_one (req, family, fields, groups, insn, &suf, form,
 		       &lo, &hi, &cost, &crel, &cnrel))
 	{
 	  if (enc_err_fatal)
@@ -809,19 +1160,33 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	    saw_suffix_unfit = true;
 	  continue;
 	}
-      if (!found || cost > best_cost)
+      /* The corpus knows this row in this printed form.  A row it does
+	 not know is never preferred over one it does: the printed form is
+	 what tells the two apart, not the individual suffixes.  */
+      confirmed = cuda_form_known (insn, form);
+      if (found)
 	{
-	  best_lo = lo;
-	  best_hi = hi;
-	  best_cost = cost;
-	  chosen = insn;
-	  best_rel = crel;
-	  best_nrel = cnrel;
-	  found = true;
-	  ambiguous = false;
+	  if (confirmed != best_confirmed)
+	    {
+	      if (!confirmed)
+		continue;
+	    }
+	  else if (cost <= best_cost)
+	    {
+	      if (cost == best_cost && (lo != best_lo || hi != best_hi))
+		ambiguous = true;
+	      continue;
+	    }
 	}
-      else if (cost == best_cost && (lo != best_lo || hi != best_hi))
-	ambiguous = true;
+      best_lo = lo;
+      best_hi = hi;
+      best_cost = cost;
+      chosen = insn;
+      best_rel = crel;
+      best_nrel = cnrel;
+      found = true;
+      ambiguous = false;
+      best_confirmed = confirmed;
     }
 
   if (!found)
@@ -839,17 +1204,19 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	      return false;
 	    }
       }
-      if (saw_suffix_unfit)
+      if (saw_suffix_error && !saw_suffix_parsed)
+	;			/* the diagnostic is already in enc_err */
+      else if (saw_suffix_unfit)
 	snprintf (enc_err, sizeof (enc_err),
 		  "modifier suffix in `%s' cannot be expressed by any "
 		  "encoding row for its operand form on sm_%u; refusing to "
 		  "drop it", req->mnemonic, req->mach);
       else if (cuda_has_operand_kind (req, CUDA_OP_CBANK))
 	snprintf (enc_err, sizeof (enc_err),
-		  "constant-bank operand in `%s' is parsed but not encoded: "
-		  "bank (54..58) and offset (40..53, /4) are known, but the "
-		  "register field such a form leaves is not modelled",
-		  req->mnemonic);
+		  "constant-bank operand in `%s' has no encoding on sm_%u: the "
+		  "descriptor (bank 54..58, offset 40..53 in 4-byte units) is "
+		  "modelled, but this form has no row that takes one",
+		  req->mnemonic, req->mach);
       else if (cuda_has_operand_kind (req, CUDA_OP_DESC))
 	snprintf (enc_err, sizeof (enc_err),
 		  "descriptor operand in `%s' is parsed but not encoded: the "
@@ -860,15 +1227,30 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	snprintf (enc_err, sizeof (enc_err),
 		  "TMEM/vector operand in `%s' is parsed but not encoded on "
 		  "sm_%u", req->mnemonic, req->mach);
-      else if (strcasecmp (base, "ret") == 0)
+      else if (strncasecmp (req->mnemonic, "ret", 3) == 0)
 	snprintf (enc_err, sizeof (enc_err),
 		  "RET is parsed (`RET R12 0x20`) but the encoder table row "
 		  "requires 3 operand groups and no RET encoding is implemented "
 		  "for sm_%u", req->mach);
       else
-	snprintf (enc_err, sizeof (enc_err),
-		  "no encoding for `%s' with %u operand(s) on sm_%u",
-		  req->mnemonic, req->nops, req->mach);
+	{
+	  /* A complemented operand is only meaningful where the row has a
+	     field for it (the negated predicate of LOP3.LUT).  */
+	  unsigned int oi;
+	  bool complemented = false;
+
+	  for (oi = 0; oi < req->nops; oi++)
+	    if (req->ops[oi].flags & CUDA_OPF_COMPLEMENT)
+	      complemented = true;
+	  if (complemented)
+	    snprintf (enc_err, sizeof (enc_err),
+		      "unary modifier on an operand of `%s' is not "
+		      "supported by the SASS encoder yet", req->mnemonic);
+	  else
+	    snprintf (enc_err, sizeof (enc_err),
+		      "no encoding for `%s' with %u operand(s) on sm_%u",
+		      req->mnemonic, req->nops, req->mach);
+	}
       *err = enc_err;
       return false;
     }

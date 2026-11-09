@@ -34,11 +34,37 @@ struct cuda_enc_insn
   uint16_t first_group;
   uint16_t nfields;
   uint16_t first_field;
+  uint16_t first_form;		/* first entry of this row's form table */
+  uint16_t nforms;		/* number of printed forms seen for it */
   uint8_t flags;
   uint64_t match, value;
   const char *mnemonic;
   const char *name;
   const char *mods;		/* "name@bit,..." for kind-8 modifier fields */
+};
+
+/* What the corpus says about one printed form of one encoding row.
+
+   The disassembler prints a modifier only when its value is not "silent",
+   so the printed form does not name every modifier of the instruction.
+   Grouping the corpus by the printed form (and not by the row) is what
+   makes the remaining modifier bits unambiguous: within one printed form
+   they have one value, while the same row carries different values in
+   different forms (LD_SIMMOFFSET is LD.STRONG.GPU, LD.64.STRONG.GPU and
+   LD.E.STRONG.SYS, and their sz and cop differ).
+
+   MASK is the set of bits the encoder has to fill from the corpus: the
+   bits no field of the row covers, plus the modifier bits.  VALUE is what
+   those bits hold in this form.  MODVAR names the modifier bits that
+   differ between the instances of this form; the encoder refuses such a
+   form instead of guessing.  */
+
+struct cuda_enc_form
+{
+  const char *form;		/* the printed form, e.g. "LD.E.STRONG.GPU" */
+  uint64_t mask_lo, mask_hi;
+  uint64_t value_lo, value_hi;
+  uint64_t modvar_lo, modvar_hi;
 };
 
 struct cuda_enc_default
@@ -68,6 +94,8 @@ extern const struct cuda_enc_insn cuda_enc_ga10x_insns[];
 extern const unsigned int cuda_enc_ga10x_count;
 extern const struct cuda_enc_default cuda_enc_defaults[];
 extern const unsigned int cuda_enc_defaults_count;
+extern const struct cuda_enc_form cuda_enc_forms[];
+extern const unsigned int cuda_enc_forms_count;
 
 /* Row flags.  */
 #define CUDA_ENC_F_BRANCH     1	/* PC-relative branch immediate */
