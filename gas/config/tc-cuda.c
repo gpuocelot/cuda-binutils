@@ -795,6 +795,15 @@ cuda_parse_guard (char **pp, struct cuda_insn_request *req)
   p++;
   if (*p == '!')
     {
+      /* The gm10x encoder does not read guard_neg, so a negated guard
+	 there would be dropped and the instruction would encode as if the
+	 guard were not negated.  Refuse rather than emit different code.  */
+      if (cuda_mach >= 50 && cuda_mach < 70)
+	{
+	  as_bad (_("a negated predicate guard is not supported on sm_%u"),
+		  cuda_mach);
+	  return false;
+	}
       req->guard_neg = 1;
       p++;
     }
@@ -830,10 +839,12 @@ cuda_parse_guard (char **pp, struct cuda_insn_request *req)
     {
       const char *rest;
       /* The predicate count is per architecture: Volta and later have
-	 P0..P6 (7 means "no guard" in the gm10x encoding and is not a
-	 predicate there either), while the gm10x guard field is 4 bits wide
-	 and 8..15 are ordinary predicates.  */
-      if (!cuda_parse_reg (p, "P", cuda_pred_count () - 1, &r, &rest))
+	 P0..P6, while the gm10x guard field is 4 bits wide and 8..15 are
+	 ordinary predicates.  P7 is NOT a predicate on gm10x: the encoding
+	 uses 7 for "no guard", so accepting it would silently drop the
+	 guard.  */
+      if (!cuda_parse_reg (p, "P", cuda_pred_count () - 1, &r, &rest)
+	  || (cuda_mach >= 50 && cuda_mach < 70 && r == 7))
 	{
 	  as_bad (_("invalid predicate guard at column %ld"),
 		  cuda_stmt_start != NULL ? (long) (p - cuda_stmt_start) + 1 : 0);
