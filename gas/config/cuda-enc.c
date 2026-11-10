@@ -11,6 +11,7 @@
 #include "as.h"
 #include "cuda-enc.h"
 #include "tc-cuda.h"
+#include "elf/nvidia.h"
 
 #include <string.h>
 #include <strings.h>
@@ -115,6 +116,45 @@ find_default (const char *family, unsigned int opcode, const char *name)
   return NULL;
 }
 
+/* The number of a special register, from the name the assembler was
+   given.  The disassembler prints SR<n> for a number it has no name for,
+   SRZ for the zero register, and the name from the shared table
+   otherwise.  Returns false for a name that is not a special register.  */
+static bool
+cuda_sr_number (const char *name, unsigned int *num)
+{
+  unsigned int i;
+
+  if (name == NULL)
+    return false;
+  if (strcasecmp (name, "SRZ") == 0)
+    {
+      *num = CUDA_SR_ZERO;
+      return true;
+    }
+  if (strncasecmp (name, "SR", 2) == 0 && isdigit ((unsigned char) name[2]))
+    {
+      char *end;
+      unsigned long v;
+
+      errno = 0;
+      v = strtoul (name + 2, &end, 10);
+      if (*end == '\0' && errno == 0 && v <= 0xff)
+	{
+	  *num = (unsigned int) v;
+	  return true;
+	}
+      return false;
+    }
+  for (i = 0; i < sizeof (cuda_sr_names) / sizeof (cuda_sr_names[0]); i++)
+    if (strcasecmp (cuda_sr_names[i].name, name) == 0)
+      {
+	*num = cuda_sr_names[i].num;
+	return true;
+      }
+  return false;
+}
+
 static bool
 operand_matches (unsigned int tkind, const struct cuda_operand *op)
 {
@@ -125,7 +165,7 @@ operand_matches (unsigned int tkind, const struct cuda_operand *op)
     case K_PRED: return op->kind == CUDA_OP_PRED || op->kind == CUDA_OP_UPRED;
     case K_NEGPRED: return op->kind == CUDA_OP_PRED;
     case K_BAR:  return op->kind == CUDA_OP_BARRIER;
-    case K_IMM:  return op->kind == CUDA_OP_IMM;
+    case K_IMM:  return op->kind == CUDA_OP_IMM || op->kind == CUDA_OP_SYSREG;
     case K_MEM:  return op->kind == CUDA_OP_MEM;
     default:     return false;
     }
@@ -785,6 +825,21 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		  const struct cuda_enc_field *f
 		    = &fields[insn->first_field + grp->fidx[i]];
 		  put_bits (&lo, &hi, f->lo, f->width, 0);
+		}
+	      continue;
+	    }
+	  if (op->kind == CUDA_OP_SYSREG)
+	    {
+	      /* A special register goes into the field as its number.  */
+	      unsigned int sr;
+
+	      if (!cuda_sr_number (op->name, &sr))
+		return false;
+	      for (i = 0; i < grp->nf; i++)
+		{
+		  const struct cuda_enc_field *f
+		    = &fields[insn->first_field + grp->fidx[i]];
+		  put_bits (&lo, &hi, f->lo, f->width, sr);
 		}
 	      continue;
 	    }

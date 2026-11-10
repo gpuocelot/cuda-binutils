@@ -211,4 +211,39 @@ START_RELOC_NUMBERS (elf_cuda_reloc_type)
   RELOC_NUMBER (R_CUDA_SAMP_HEADER_INDEX_0,	101)
 END_RELOC_NUMBERS (R_CUDA_max)
 
+/* The special registers of the SASS ISA.  This table is the single source
+   for both directions: the disassembler prints the NAME for a number, and
+   the assembler turns a name back into the number that goes into the
+   instruction.  Keep them in one place so the two cannot drift apart --
+   a name that assembles to a different number than it disassembles from
+   is a silent corruption.  */
+
+struct cuda_sr_name
+{
+  unsigned int num;
+  const char *name;
+};
+
+static const struct cuda_sr_name cuda_sr_names[] =
+{
+  { 0, "SR_LANEID" },
+  { 3, "SR_VIRTID" },
+  { 32, "SR_TID" },
+  { 33, "SR_TID.X" },
+  { 34, "SR_TID.Y" },
+  { 35, "SR_TID.Z" },
+  { 37, "SR_CTAID.X" },
+  { 38, "SR_CTAID.Y" },
+  { 39, "SR_CTAID.Z" },
+  { 42, "SR_NLATC" },
+  { 50, "SR_SMEMSZ" },
+  { 61, "SR_REGALLOC" },
+  { 67, "SR_VIRTUALSMID" },
+  { 133, "SR_TTU_TICKET_INFO" },
+};
+
+/* The number of the zero special register: the disassembler prints it as
+   SRZ, and the encoding gives it the all-ones register number.  */
+#define CUDA_SR_ZERO 0xff
+
 #endif /* _ELF_NVIDIA_H */
