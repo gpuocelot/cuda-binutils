@@ -329,7 +329,11 @@ cuda_mem_size_suffix (unsigned int v, unsigned int width)
 static bool
 cuda_mnemonic_is_mem (const char *m)
 {
+  /* ULDC and ULEA are the uniform-register constant-bank loads: they carry
+     the same sz field, and NVIDIA prints ULDC.64 for a 64-bit load, so they
+     belong here even though the mnemonic starts with "UL".  */
   return (strncmp (m, "LD", 2) == 0
+	  || strncmp (m, "ULDC", 4) == 0
 	  || strncmp (m, "ST", 2) == 0
 	  || strncmp (m, "ATOM", 4) == 0
 	  || strncmp (m, "RED", 3) == 0);
