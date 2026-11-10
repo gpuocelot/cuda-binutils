@@ -339,6 +339,131 @@ cuda_mnemonic_is_mem (const char *m)
 	  || strncmp (m, "RED", 3) == 0);
 }
 
+/* The spellings the ISA uses for the size of a memory operation.  These
+   are the names cuda_mem_size_suffix produces, plus the U32 spelling the
+   compare instructions use.  */
+
+static bool
+cuda_size_suffix_p (const char *s)
+{
+  static const char *const names[] =
+    { "U8", "S8", "U16", "S16", "U32", "S32", "64", "128" };
+  unsigned int i;
+
+  for (i = 0; i < sizeof (names) / sizeof (names[0]); i++)
+    if (strcmp (s, names[i]) == 0)
+      return true;
+  return false;
+}
+
+/* The size of a memory instruction is part of its name in the decode
+   tables: the sized variant is a row of its own (LDC.64 against LDC,
+   LDCU.64 against LDCU) whose mask fixes the bits that carry the size.
+   A match mask can only say "these bits are one", never "these bits are
+   zero", so the unsuffixed row also matches the sized encoding, and the
+   row with the most fixed bits is not always the sized one: the rows
+   harvested from one register value fix more bits than the variant row
+   and win the scoring.
+
+   The size is therefore taken from the sibling rows: the row that fixes
+   every bit the selected row fixes in the high word, and the size bits
+   besides, is the sized variant of this instruction.  Only the name is
+   taken from it; the operands keep coming from the selected row, which
+   is the one that describes the register and offset fields.  */
+
+static const char *
+cuda_size_suffix (const struct cuda_sass_table *table,
+		  const struct cuda_sass_insn *insn, unsigned int opcode,
+		  unsigned int bit91, unsigned long long lw,
+		  unsigned long long hw)
+{
+  const char *m = insn->mnemonic;
+  size_t len = strlen (m);
+  const char *best = NULL;
+  unsigned int best_bits = 0;
+  unsigned int plain_bits = 0;
+  unsigned int lo, hi, i;
+
+  /* A name that already carries a suffix is not enlarged, and only a
+     memory instruction has a size.  */
+  if (strchr (m, '.') != NULL || !cuda_mnemonic_is_mem (m))
+    return NULL;
+
+  /* An instruction that carries an sz field prints its size through the
+     modifier machinery; its name is not enlarged here.  */
+  for (i = 0; i < insn->nops; i++)
+    {
+      const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+
+      if (op->name != NULL && strncmp (op->name, "sz", 2) == 0)
+	return NULL;
+    }
+
+  /* The rows of one opcode are contiguous.  */
+  lo = 0;
+  hi = table->count;
+  while (lo < hi)
+    {
+      unsigned int mid = (lo + hi) / 2;
+
+      if (table->insns[mid].opcode < opcode)
+	lo = mid + 1;
+      else
+	hi = mid;
+    }
+  if (lo >= table->count || table->insns[lo].opcode != opcode)
+    return NULL;
+
+  /* The most specific matching row that carries the unsuffixed name.
+     The size may only be claimed when the sized row pins the size bits
+     more tightly than that row does: a row whose mask does not name the
+     size bits at all matches every size of the instruction, and taking
+     its name would put the suffix on the unsuffixed encoding too.  */
+  plain_bits = 0;
+  for (i = lo; i < table->count && table->insns[i].opcode == opcode; i++)
+    {
+      const struct cuda_sass_insn *r = &table->insns[i];
+      unsigned int bits;
+
+      if (r->bit91 != CUDA_SASS_BIT91_ANY && r->bit91 != bit91)
+	continue;
+      if ((lw & r->match_lo) != r->value_lo
+	  || (hw & r->match_hi) != r->value_hi)
+	continue;
+      if (strcmp (r->mnemonic, m) != 0)
+	continue;
+      bits = cuda_popcount64 (r->match_hi);
+      if (bits > plain_bits)
+	plain_bits = bits;
+    }
+
+  for (i = lo; i < table->count && table->insns[i].opcode == opcode; i++)
+    {
+      const struct cuda_sass_insn *r = &table->insns[i];
+      const char *rm = r->mnemonic;
+      unsigned int bits;
+
+      if (r->bit91 != CUDA_SASS_BIT91_ANY && r->bit91 != bit91)
+	continue;
+      if ((lw & r->match_lo) != r->value_lo
+	  || (hw & r->match_hi) != r->value_hi)
+	continue;
+      if (strncmp (rm, m, len) != 0 || rm[len] != '.')
+	continue;
+      if (!cuda_size_suffix_p (rm + len + 1))
+	continue;
+      bits = cuda_popcount64 (r->match_hi);
+      if (bits <= plain_bits)
+	continue;
+      if (best == NULL || bits > best_bits)
+	{
+	  best = rm + len + 1;
+	  best_bits = bits;
+	}
+    }
+  return best;
+}
+
 static bool
 cuda_mnemonic_is_setp (const char *m)
 {
@@ -1528,7 +1653,17 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       }
     }
 
-  (*info->fprintf_func) (info->stream, "%s", insn->mnemonic);
+  /* The size of the instruction is a property of the encoding, not of
+     the row the scoring picked; the row that carries it names the
+     sized variant of this instruction.  */
+  {
+    const char *size = cuda_size_suffix (table, insn, opcode, bit91, lw, hw);
+
+    if (size != NULL)
+      (*info->fprintf_func) (info->stream, "%s.%s", insn->mnemonic, size);
+    else
+      (*info->fprintf_func) (info->stream, "%s", insn->mnemonic);
+  }
 
   /* IMAD aliases: with Ra == RZ it is a shift (Sb == RZ too: a move);
      multiplying by one is an add.  These are operand-value facts, not
