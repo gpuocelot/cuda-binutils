@@ -1943,10 +1943,12 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       if (op->kind == CUDA_SASS_OP_MEM && op->base != 0xff)
 	continue;
       /* IMAD/UIMAD have an implicit predicate field that NVIDIA never
-	 prints; IADD3 and friends do print their PT operands.  */
+	 prints; IADD3 and friends do print their PT operands.  LOP3.LUT
+	 has implicit PT operands in slots 3 and 6 that are never printed.  */
       if (op->kind == CUDA_SASS_OP_PRED
 	  && (strncmp (insn->mnemonic, "IMAD", 4) == 0
-	      || strncmp (insn->mnemonic, "UIMAD", 5) == 0))
+	      || strncmp (insn->mnemonic, "UIMAD", 5) == 0
+	      || strcmp (insn->mnemonic, "LOP3.LUT") == 0))
 	continue;
       /* BAR has a barrier id and an arrival count; NVIDIA prints only the
 	 id.  */
@@ -1973,7 +1975,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   /* LOP3 ends with its boolean predicate operand; NVIDIA prints the
      inverted form as !PT.  */
   if (strcmp (insn->mnemonic, "LOP3.LUT") == 0)
-    for (i = 0; i < insn->nops; i++)
+    for (i = insn->nops; i-- > 0; )
       {
 	const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
 
