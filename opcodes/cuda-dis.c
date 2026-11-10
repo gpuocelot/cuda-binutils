@@ -2043,62 +2043,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       return width;
     }
 
-  /* IADD3: destination register, two predicate operands (Pg_LO and Pu_HI),
-     then sources (Ra, Rb, Rc).  The last source is printed as RZ if its
-     value is 0xff.  */
-  if (strcmp (insn->mnemonic, "IADD3") == 0)
-    {
-      const struct cuda_sass_operand *ops = table->ops + insn->first_op;
 
-      for (int pass = 0; pass < 4; pass++)
-	for (i = 0; i < insn->nops; i++)
-	  {
-	    const struct cuda_sass_operand *op = &ops[i];
-
-	    /* Pass 0: destination register (Rd) */
-	    if (pass == 0 && !cuda_name_is (op, "Rd"))
-	      continue;
-	    /* Pass 1: predicate operands (Pg_LO and Pu_HI) */
-	    if (pass == 1
-		&& !cuda_name_is (op, "Pg") && !cuda_name_is (op, "Pu"))
-	      continue;
-	    /* Pass 2: source registers and immediates (Ra, Rb, Rc) */
-	    if (pass == 2
-		&& (op->kind != CUDA_SASS_OP_GPR
-		    && op->kind != CUDA_SASS_OP_IMM))
-	      continue;
-	    /* Skip other operand kinds in all passes */
-	    if (pass < 2 && op->kind == CUDA_SASS_OP_MODIFIER)
-	      continue;
-
-	    (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
-
-	    /* Print predicates as PT/Pn format */
-	    if (pass == 1 && op->kind == CUDA_SASS_OP_PRED)
-	      {
-		unsigned int v = cuda_field_value (op, lw, hw);
-
-		if (v == 7)
-		  (*info->fprintf_func) (info->stream, "PT");
-		else
-		  (*info->fprintf_func) (info->stream, "P%u", v);
-	      }
-	    else if (pass == 2 && op->kind == CUDA_SASS_OP_IMM)
-	      {
-		unsigned int v = (unsigned int) cuda_field_value (op, lw, hw);
-
-		/* Print 0xff as RZ */
-		if (v == 0xff)
-		  (*info->fprintf_func) (info->stream, "RZ");
-		else
-		  (*info->fprintf_func) (info->stream, "0x%x", v);
-	      }
-	    else
-	      cuda_print_operand (info, insn, ops, i, lw, hw);
-	    printed = 1;
-	  }
-      return width;
-    }
 
   {
     bool bar_imm = false;
@@ -2118,13 +2063,12 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       /* IMAD/UIMAD have an implicit predicate field that NVIDIA never
 	 prints; IADD3 and friends do print their PT operands.  LOP3.LUT
 	 has implicit PT operands in slots 3 and 6 that are never printed.
-	 EXIT and LDG.E also do not print their trailing predicate operand.  */
+	 EXIT does not print its trailing predicate operand.  */
       if (op->kind == CUDA_SASS_OP_PRED
 	  && (strncmp (insn->mnemonic, "IMAD", 4) == 0
 	      || strncmp (insn->mnemonic, "UIMAD", 5) == 0
 	      || strcmp (insn->mnemonic, "LOP3.LUT") == 0
-	      || strcmp (insn->mnemonic, "EXIT") == 0
-	      || strncmp (insn->mnemonic, "LDG.E", 5) == 0))
+	      || strcmp (insn->mnemonic, "EXIT") == 0))
 	continue;
       /* BAR has a barrier id and an arrival count; NVIDIA prints only the
 	 id.  */
@@ -2151,7 +2095,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   /* LOP3 ends with its boolean predicate operand; NVIDIA prints the
      inverted form as !PT.  */
   if (strcmp (insn->mnemonic, "LOP3.LUT") == 0)
-    for (i = insn->nops; i-- > 0; )
+    for (i = 0; i < insn->nops; i++)
       {
 	const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
 
