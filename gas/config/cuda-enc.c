@@ -232,11 +232,12 @@ static const struct
 #define CUDA_CBANK_OFF_LO_WIDE 39
 #define CUDA_CBANK_OFF_WIDTH_WIDE 15
 
-/* LDCU is the form with the wider offset field.  */
+/* LDCU and ULDC are the forms with the wider offset field.  */
 static bool
 cuda_cbank_wide (const struct cuda_enc_insn *insn)
 {
-  return strncasecmp (insn->mnemonic, "LDCU", 4) == 0;
+  return strncasecmp (insn->mnemonic, "LDCU", 4) == 0
+         || strncasecmp (insn->mnemonic, "ULDC", 4) == 0;
 }
 
 /* Write the descriptor of the constant-bank operand OP into LO/HI and
@@ -288,11 +289,12 @@ cuda_put_cbank (const struct cuda_insn_request *req,
 }
 
 /* A constant-bank operand is an address, not a register.  It fills a
-   group only when the row keeps a register for it: the LDC form prints
-   the index register inside the c[bank][Rn+offset] operand, so the
-   register it names is the row's own source register.  Every other form
-   computes the address and has no register slot for one, so the operand
-   only sets the descriptor bits.  */
+   group only when the row keeps a register for it: the LDC/LDCU forms
+   print the index register inside the c[bank][Rn+offset] operand, so
+   the register it names is the row's own source register.  ULDC has no
+   register slot for the address at all.  Every other form that computes
+   the address (IMAD, etc.) also has no register slot for one, so the
+   operand only sets the descriptor bits.  */
 static bool
 cuda_group_takes_cbank (const struct cuda_enc_insn *insn,
 			const struct cuda_enc_group *grp)
