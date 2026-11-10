@@ -30,6 +30,7 @@
 #include "safe-ctype.h"
 
 #include "cuda-sass.h"
+#include "elf/nvidia.h"
 #include "cuda-sass-gm10x.h"
 
 static unsigned long long
@@ -243,30 +244,6 @@ cuda_field_value (const struct cuda_sass_operand *op,
 
 /* Special register names for S2R, keyed by the 8-bit SR number.  These are
    the names NVIDIA's disassembler prints; unknown numbers stay numeric.  */
-
-struct cuda_sr_name
-{
-  unsigned int num;
-  const char *name;
-};
-
-static const struct cuda_sr_name cuda_sr_names[] =
-{
-  { 0, "SR_LANEID" },
-  { 3, "SR_VIRTID" },
-  { 32, "SR_TID" },
-  { 33, "SR_TID.X" },
-  { 34, "SR_TID.Y" },
-  { 35, "SR_TID.Z" },
-  { 37, "SR_CTAID.X" },
-  { 38, "SR_CTAID.Y" },
-  { 39, "SR_CTAID.Z" },
-  { 42, "SR_NLATC" },
-  { 50, "SR_SMEMSZ" },
-  { 61, "SR_REGALLOC" },
-  { 67, "SR_VIRTUALSMID" },
-  { 133, "SR_TTU_TICKET_INFO" },
-};
 
 static const char *
 cuda_sr_name (unsigned int num)
@@ -1025,7 +1002,11 @@ cuda_is_const_form (const struct cuda_sass_insn *insn,
   const char *m = insn->mnemonic;
   unsigned int i;
 
-  if (strcmp (m, "LDC") == 0)
+  /* LDC and LDCU are a destination register plus a constant-bank
+     address; the offset of that address is an immediate field, so the
+     checks below would reject them.  They are constant-bank forms by
+     construction.  */
+  if (strcmp (m, "LDC") == 0 || strcmp (m, "LDCU") == 0)
     return true;
   if (!(strcmp (m, "MOV") == 0
 	|| strcmp (m, "MOV32I") == 0
