@@ -930,8 +930,10 @@ cuda_claim_file (const struct ld_plugin_input_file *file, int *claimed)
   /* We claim the file: its host code must be linked exactly once, and
      the image inside it is replaced by the merged one later.  */
   *claimed = 1;
-  TV_MESSAGE (LDPL_INFO, "claimed %s: kind 8 image, %llu byte payload\n",
-	      file->name, (unsigned long long) entry.payload_size);
+  /* TV_MESSAGE goes through ld's own formatter, which does not know the
+     "ll" length modifier, so the size is printed as a plain long.  */
+  TV_MESSAGE (LDPL_INFO, "claimed %s: kind 8 image, %lu byte payload\n",
+	      file->name, (unsigned long) entry.payload_size);
   return LDPS_OK;
 }
 
@@ -1400,10 +1402,10 @@ cuda_all_symbols_read (void)
 	if (imgsize > sect.size)
 	  {
 	    TV_MESSAGE (LDPL_INFO,
-			"the merged device image (%llu bytes) does not fit "
-			"into %s of %s (%llu bytes)\n",
-			(unsigned long long) imgsize, sect_name, cl->path,
-			(unsigned long long) sect.size);
+			"the merged device image (%lu bytes) does not fit "
+			"into %s of %s (%lu bytes)\n",
+			(unsigned long) imgsize, sect_name, cl->path,
+			(unsigned long) sect.size);
 	    free (data);
 	    free (imgdata);
 	    return LDPS_ERR;
