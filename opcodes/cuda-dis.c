@@ -856,6 +856,10 @@ cuda_half_to_float (unsigned int h)
   return sign != 0 ? -v : v;
 }
 
+/* Forward declaration for use in cuda_print_operand */
+static void
+cuda_print_gpr (disassemble_info *info, unsigned int v);
+
 static void
 cuda_print_operand (disassemble_info *info,
 		    const struct cuda_sass_insn *insn,
@@ -871,6 +875,15 @@ cuda_print_operand (disassemble_info *info,
       || op->kind == CUDA_SASS_OP_TMEM
       || op->kind == CUDA_SASS_OP_VECTOR)
     return;
+
+  /* LOP3.LUT has an immediate field named "Rb" that should print as a register.  */
+  if (op->kind == CUDA_SASS_OP_IMM && strcmp (insn->mnemonic, "LOP3.LUT") == 0
+      && cuda_name_is (op, "Rb"))
+    {
+      unsigned int v = (unsigned int) cuda_field_value (op, lw, hw);
+      cuda_print_gpr (info, v);
+      return;
+    }
 
   if (op->kind == CUDA_SASS_OP_GPR || op->kind == CUDA_SASS_OP_UGPR)
     {
@@ -2127,6 +2140,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
     }
 
 
+
   {
     bool bar_imm = false;
 
@@ -2176,9 +2190,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   }
 
   /* LOP3.LUT ends with its boolean predicate operand; NVIDIA prints the
-     inverted form as !PT.  The operands are specially formatted: some
-     immediate fields should print as registers.  The generic loop skips
-     LOP3.LUT predicates, so we print them here.  */
+     inverted form as !PT.  */
   if (strcmp (insn->mnemonic, "LOP3.LUT") == 0)
     {
       const struct cuda_sass_operand *ops = table->ops + insn->first_op;
