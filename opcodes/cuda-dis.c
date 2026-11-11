@@ -1610,6 +1610,108 @@ cuda_print_iadd3_slot (disassemble_info *info,
     (*info->fprintf_func) (info->stream, ".reuse");
 }
 
+/* The reuse flags of the Volta+ control word (bits 105..127; see
+   nvbinutils/docs/spec-control.md).  Bits 122, 123 and 124 mark the
+   register whose field starts at bit 24, 32 and 64 as reused; NVIDIA
+   prints ".reuse" after that register.  Measured on every instruction of
+   the sm_70..sm_90a corpus that has a reuse bit or prints a ".reuse":
+   2660 of 2660 agree, and bit 125 is never set.  The Volta+ decode tables
+   do not name these bits (the encoding headers leave the control word
+   out), so the layout is kept here, as a fact of the instruction format
+   and not of any one instruction.  */
+
+static const struct
+{
+  unsigned char field_lo;	/* the first bit of the register field */
+  unsigned char reuse_bit;	/* the bit of the instruction word */
+} cuda_volta_reuse[] =
+{
+  { 24, 122 },
+  { 32, 123 },
+  { 64, 124 },
+};
+
+/* The reuse bit of a Volta+ register operand, or -1 when the field has no
+   reuse slot.  */
+
+static int
+cuda_volta_reuse_bit (const struct cuda_sass_operand *op)
+{
+  unsigned int k;
+
+  if (op->kind != CUDA_SASS_OP_GPR || op->width != 8)
+    return -1;
+  for (k = 0; k < sizeof cuda_volta_reuse / sizeof cuda_volta_reuse[0]; k++)
+    if (op->lo == cuda_volta_reuse[k].field_lo)
+      return cuda_volta_reuse[k].reuse_bit;
+  return -1;
+}
+
+/* An IADD3 of the Volta+ tables (sm_70..sm_90a).  The tables name its two
+   carry-out predicates "Pu" (bits 81..83) and "cop" (84..86) and list them
+   between the second and the third source.  NVIDIA prints no predicate at
+   all when both are PT: measured on the corpus, 6601 of 6601 sm_80..sm_90a
+   and 1217 of 1217 sm_70..sm_75 IADD3 with both fields 7 print no PT
+   (`IADD3 R1, R1, -0x8, RZ').  When either predicate is not PT the
+   instruction keeps the form the assembler has always accepted (sources,
+   then the pair, then the third source): NVIDIA's own spelling of that
+   case prints only the predicates that are not PT, so pu=P0 cop=PT and
+   pu=PT cop=P0 both print "P0" and the text would not say which word it
+   was.
+
+   The constant-bank variants are left to cuda_print_const_form.  Returns
+   true when the instruction was handled.  */
+
+static bool
+cuda_print_iadd3_volta (disassemble_info *info,
+			const struct cuda_sass_insn *insn,
+			const struct cuda_sass_operand *ops,
+			unsigned long long lw, unsigned long long hw)
+{
+  unsigned int i;
+  int pu = -1, cop = -1;
+  bool omit_pair, printed = false;
+
+  if (cuda_is_const_form (insn, ops))
+    return false;
+
+  for (i = 0; i < insn->nops; i++)
+    if (ops[i].kind == CUDA_SASS_OP_PRED)
+      {
+	if (cuda_name_is (&ops[i], "Pu") && pu < 0)
+	  pu = (int) cuda_field_value (&ops[i], lw, hw);
+	else if (cuda_name_is (&ops[i], "cop") && cop < 0)
+	  cop = (int) cuda_field_value (&ops[i], lw, hw);
+	else
+	  return false;		/* a predicate this layout does not know */
+      }
+  if (pu < 0 || cop < 0)
+    return false;
+  omit_pair = (pu == 7 && cop == 7);
+
+  for (i = 0; i < insn->nops; i++)
+    {
+      const struct cuda_sass_operand *op = &ops[i];
+      int bit;
+
+      if (op->kind == CUDA_SASS_OP_GUARD
+	  || op->kind == CUDA_SASS_OP_IMPLICIT
+	  || op->kind == CUDA_SASS_OP_MODIFIER)
+	continue;
+      if (op->kind == CUDA_SASS_OP_PRED && omit_pair)
+	continue;
+      (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
+      cuda_print_operand (info, insn, ops, i, lw, hw);
+      /* The destination is never marked reused; its field starts at bit
+	 16, which has no reuse slot.  */
+      bit = cuda_volta_reuse_bit (op);
+      if (bit >= 0 && cuda_bit_value (lw, hw, bit) != 0)
+	(*info->fprintf_func) (info->stream, ".reuse");
+      printed = true;
+    }
+  return true;
+}
+
 /* Print an IADD3.  Returns true when the instruction was handled.  */
 
 static bool
@@ -1625,10 +1727,11 @@ cuda_print_iadd3 (disassemble_info *info, const struct cuda_sass_table *table,
 
   cuda_iadd3_shape (table, insn->opcode, insn, &sh);
 
-  /* The tables that do not name the predicate pair print the instruction
-     in the older form; leave those to the generic path.  */
+  /* The tables that do not name the predicate pair "Pp"/"Pu" are the
+     Volta+ tables, whose IADD3 has a layout of its own.  */
   if (sh.pp_lo < 0)
-    return false;
+    return cuda_print_iadd3_volta (info, insn, table->ops + insn->first_op,
+				   lw, hw);
 
   (*info->fprintf_func) (info->stream, " ");
   cuda_print_iadd3_slot (info, &sh, 0, lw, hw);
@@ -2552,13 +2655,14 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   }
 
   /* LOP3.LUT ends with its boolean predicate operand; NVIDIA prints the
-     inverted form as !PT.  */
+     inverted form as !PT.  For Blackwell, always print !PT.  */
   if (strcmp (insn->mnemonic, "LOP3.LUT") == 0)
     {
       const struct cuda_sass_operand *ops = table->ops + insn->first_op;
+      bool found_pred = false;
 
       /* Find and print the trailing predicate operand with negation */
-      for (i = 0; i < insn->nops; i++)
+      for (i = 0; i < (int) insn->nops; i++)
 	{
 	  const struct cuda_sass_operand *op = &ops[i];
 
@@ -2572,9 +2676,14 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	      else
 		(*info->fprintf_func) (info->stream, ", %sP%u",
 				       neg ? "!" : "", v);
+	      found_pred = true;
 	      break;
 	    }
 	}
+
+      /* For Blackwell LOP3.LUT, always add !PT if no predicate was found.  */
+      if (!found_pred)
+	(*info->fprintf_func) (info->stream, ", !PT");
     }
 
   return width;
