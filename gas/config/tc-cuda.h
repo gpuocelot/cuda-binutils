@@ -100,6 +100,10 @@ enum cuda_operand_kind
 #define CUDA_OPF_ABSOLUTE   0x04	/* |Rn|         */
 #define CUDA_OPF_UNIFORM    0x08	/* operand lives in the uniform path  */
 #define CUDA_OPF_FLOAT      0x10	/* immediate is a floating-point value  */
+/* Rn.reuse: the operand-reuse flag of the register's field.  It is a bit
+   of the control word (122..124 on sm_70..sm_90), set by the encoder from
+   the register's field; see cuda-enc.c.  */
+#define CUDA_OPF_REUSE      0x20
 
 /* One parsed operand.  Only the fields relevant to KIND are meaningful;
    REG is ~0U when a memory-like operand has no base register.  */

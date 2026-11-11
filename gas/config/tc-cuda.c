@@ -544,6 +544,19 @@ cuda_parse_desc (char *s, struct cuda_operand *op, const char *tok)
   return true;
 }
 
+/* True when S (the operand without its ".reuse") is a general register:
+   R<number> or RZ.  */
+
+static bool
+cuda_parse_operand_reuse_ok (const char *s)
+{
+  if (strcasecmp (s, "RZ") == 0)
+    return true;
+  if (toupper ((unsigned char) s[0]) != 'R' || s[1] == '\0')
+    return false;
+  return strspn (s + 1, "0123456789") == strlen (s + 1);
+}
+
 static bool
 cuda_parse_operand (char *tok, struct cuda_operand *op)
 {
@@ -581,6 +594,27 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
       op->flags |= (*s == '-' ? CUDA_OPF_NEGATE : CUDA_OPF_COMPLEMENT);
       s++;
     }
+
+  /* The operand-reuse marker the disassembler prints after a general
+     register, R5.reuse.  It is not part of the register: it sets the
+     reuse bit of the register's field in the control word (cuda-enc.c),
+     and the encoder refuses it where that field has no reuse slot.  Only
+     a general register can carry it.  */
+  {
+    size_t len = strlen (s);
+
+    if (len > 6 && strcasecmp (s + len - 6, ".reuse") == 0)
+      {
+	s[len - 6] = '\0';
+	if (!cuda_parse_operand_reuse_ok (s))
+	  {
+	    cuda_op_error (tok, _("`.reuse' is only valid on a general "
+				  "register"));
+	    return false;
+	  }
+	op->flags |= CUDA_OPF_REUSE;
+      }
+  }
 
   if (strncasecmp (s, "c[", 2) == 0)
     return cuda_parse_cbank (s, op, tok);
@@ -1540,6 +1574,16 @@ md_assemble (char *str)
 	{
 	  as_bad (_("unary modifier on operand %u is not supported by the "
 		    "SASS encoder yet"), i + 1);
+	  goto fail;
+	}
+      /* `.reuse' is a bit of the Volta+ control word; only the sm_70 ..
+	 sm_90 encoder (cuda-enc.c) knows where it goes.  Refuse it on the
+	 other encoders rather than drop it.  */
+      if ((req.ops[i].flags & CUDA_OPF_REUSE) != 0
+	  && !(req.mach >= 70 && req.mach <= 90))
+	{
+	  as_bad (_("`.reuse' on operand %u is not supported by the SASS "
+		    "encoder for sm_%u"), i + 1, req.mach);
 	  goto fail;
 	}
     }

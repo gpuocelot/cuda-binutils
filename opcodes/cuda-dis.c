@@ -1005,7 +1005,15 @@ cuda_print_operand (disassemble_info *info,
 	if (cuda_token_mod_value (insn, ops, i, "abs", lw, hw, &absv)
 	    && absv != 0)
 	  (*info->fprintf_func) (info->stream, "|");
-	if (v == 0xff)
+	if (op->kind == CUDA_SASS_OP_UGPR
+	    && v == (op->width >= 32 ? 0xffffffffU
+				    : ((1U << op->width) - 1)))
+	  /* The zero uniform register is the all-ones value of the
+	     field: the Hopper tables name a six-bit field, the
+	     Blackwell ones an eight-bit one.  The width is the
+	     table's.  */
+	  (*info->fprintf_func) (info->stream, "URZ");
+	else if (v == 0xff)
 	  (*info->fprintf_func) (info->stream, "%s",
 				 op->kind == CUDA_SASS_OP_UGPR ? "URZ" : "RZ");
 	else
@@ -1114,7 +1122,16 @@ cuda_cbank_offset_ldcu (unsigned long long lw)
 }
 
 /* Print c[bank][offset] or c[bank][Rn+offset].  REG is the register index
-   or -1 when the address has no register component.  */
+   or -1 when the address has no register component.
+
+   The register of a constant-bank address is the index register of the
+   load; 0xff is the zero register, which contributes nothing to the
+   address.  NVIDIA therefore prints the offset alone when the register is
+   the zero register and the offset is not zero ("c[0x0][0x28]"), but
+   prints the register itself when there is no offset at all
+   ("c[0x0][RZ]").  Measured on NVIDIA's own disassembly: every LDC of
+   the sm_80/sm_86 corpus with a zero index register and a non-zero
+   offset prints the offset, and the one with a zero offset prints RZ.  */
 
 static void
 cuda_print_cbank (disassemble_info *info, unsigned int bank,
@@ -1123,7 +1140,15 @@ cuda_print_cbank (disassemble_info *info, unsigned int bank,
   if (reg < 0)
     (*info->fprintf_func) (info->stream, "c[0x%x][0x%x]", bank, offset);
   else if (offset == 0)
-    (*info->fprintf_func) (info->stream, "c[0x%x][R%u]", bank, reg);
+    {
+      /* The address is the index register alone.  */
+      (*info->fprintf_func) (info->stream, "c[0x%x][");
+      cuda_print_gpr (info, (unsigned int) reg);
+      (*info->fprintf_func) (info->stream, "]");
+    }
+  else if (reg == 0xff)
+    /* The zero register adds nothing: the address is the offset.  */
+    (*info->fprintf_func) (info->stream, "c[0x%x][0x%x]", bank, offset);
   else
     (*info->fprintf_func) (info->stream, "c[0x%x][R%u+0x%x]",
 			   bank, reg, offset);
@@ -1315,8 +1340,10 @@ cuda_print_const_form (disassemble_info *info,
 	}
       else
 	(*info->fprintf_func) (info->stream, " ");
-      cuda_print_cbank (info, bank, offset,
-			(has_ra && ra != 0xff) ? (int) ra : -1);
+      /* The index register is part of the address even when it is the
+	 zero register: NVIDIA prints "c[0x0][RZ]" for an LDC whose
+	 offset is zero.  */
+      cuda_print_cbank (info, bank, offset, has_ra ? (int) ra : -1);
       return true;
     }
 
@@ -2415,8 +2442,14 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       return width;
     }
 
-  /* S2R <reg>, <special register>: print the SR name when known.  */
-  if (strcmp (insn->mnemonic, "S2R") == 0)
+  /* S2R <reg>, <special register> and S2UR <uniform reg>, <special
+     register>: the source of the move is a special register, and its
+     number is printed by the name the shared table gives it.  The
+     special register of an S2UR is an immediate field in the tables that
+     describe it that way, so the number is taken from whatever field
+     carries it.  */
+  if (strcmp (insn->mnemonic, "S2R") == 0
+      || strcmp (insn->mnemonic, "S2UR") == 0)
     {
       unsigned int sr = 0;
       bool have_sr = false;
@@ -2425,9 +2458,11 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	{
 	  const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
 
-	  if (op->kind == CUDA_SASS_OP_GPR && !printed)
+	  if ((op->kind == CUDA_SASS_OP_GPR
+	       || op->kind == CUDA_SASS_OP_UGPR) && !printed)
 	    {
-	      (*info->fprintf_func) (info->stream, " R%u",
+	      (*info->fprintf_func) (info->stream,
+				     op->kind == CUDA_SASS_OP_UGPR ? " UR%u" : " R%u",
 				     (unsigned int) cuda_field_value (op, lw, hw));
 	      printed = 1;
 	    }
@@ -2604,8 +2639,11 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 
   /* ISETP: destination predicate, boolean predicate, sources, then the
      comparison predicate.  PLOP3: predicate operands in the same order,
-     with the two register fields interpreted as predicate registers.  */
-  if (strcmp (insn->mnemonic, "ISETP") == 0)
+     with the two register fields interpreted as predicate registers.
+     The uniform compare (UISETP) has the same shape, with the uniform
+     registers in the place of the general ones.  */
+  if (strcmp (insn->mnemonic, "ISETP") == 0
+      || strcmp (insn->mnemonic, "UISETP") == 0)
     {
       const struct cuda_sass_operand *ops = table->ops + insn->first_op;
       bool have_cbank = cuda_is_const_form (insn, ops);
@@ -2626,6 +2664,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	      continue;
 	    if (pass == 2
 		&& (op->kind != CUDA_SASS_OP_GPR
+		    && op->kind != CUDA_SASS_OP_UGPR
 		    && op->kind != CUDA_SASS_OP_IMM))
 	      continue;
 	    if (pass == 3 && !cuda_name_is (op, "Pp"))
@@ -2703,12 +2742,16 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       /* IMAD/UIMAD have an implicit predicate field that NVIDIA never
 	 prints; IADD3 and friends do print their PT operands.  LOP3.LUT
 	 has implicit PT operands in slots 3 and 6 that are never printed.
-	 LDG.E and EXIT do not print their trailing predicate operand.  */
+	 LDG.E and EXIT do not print their trailing predicate operand.
+	 MATCH does not print its trailing predicate either: the corpus
+	 shows "MATCH.ANY R5, R0" for an instruction whose table row
+	 carries the predicate field of the MATCH.ALL variant.  */
       if (op->kind == CUDA_SASS_OP_PRED
 	  && (strncmp (insn->mnemonic, "IMAD", 4) == 0
 	      || strncmp (insn->mnemonic, "UIMAD", 5) == 0
 	      || strcmp (insn->mnemonic, "LOP3.LUT") == 0
 	      || strncmp (insn->mnemonic, "LDG", 3) == 0
+	      || strncmp (insn->mnemonic, "MATCH", 5) == 0
 	      || strcmp (insn->mnemonic, "EXIT") == 0))
 	continue;
       /* BAR has a barrier id and an arrival count; NVIDIA prints only the

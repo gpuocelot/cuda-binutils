@@ -240,6 +240,7 @@ static const struct cuda_sr_name cuda_sr_names[] =
   { 61, "SR_REGALLOC" },
   { 67, "SR_VIRTUALSMID" },
   { 133, "SR_TTU_TICKET_INFO" },
+  { 136, "SR_CgaCtaId" },
 };
 
 /* The number of the zero special register: the disassembler prints it as
