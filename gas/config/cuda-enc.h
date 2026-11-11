@@ -72,12 +72,24 @@ struct cuda_enc_default
   const char *family;
   uint16_t opcode;
   const char *name;
+  /* The value of the row's negation bit (the "!" the printer writes in
+     front of the predicate it spells out), or -1 for a row that has no
+     such bit.  The corpus facts of a row that has one are recorded per
+     value: the predicate the printer writes negated and the one it writes
+     plain are different printed forms.  */
+  int8_t neg;
   uint64_t mask_lo, mask_hi, value_lo, value_hi;
   /* Modifier (kind 8) bits: their mask, the corpus majority value and the
      bits that differ across corpus instances.  The encoder has no source
      syntax for these, so a varying non-zero majority cannot be reproduced
      from an unsuffixed source line and must be refused rather than guessed.  */
   uint64_t modmask_lo, modmask_hi, mod_lo, mod_hi, modvar_lo, modvar_hi;
+  /* The predicate field the printed form does not spell out at all: its
+     bits, the corpus value of those bits and the bits on which the
+     corpus instances disagree.  A corpus that disagrees cannot be
+     encoded: the encoder refuses instead of guessing.  */
+  uint64_t implmask_lo, implmask_hi, implval_lo, implval_hi;
+  uint64_t implvar_lo, implvar_hi;
 };
 
 extern const struct cuda_enc_field cuda_enc_gv10x_fields[];

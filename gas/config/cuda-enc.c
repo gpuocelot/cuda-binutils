@@ -103,17 +103,46 @@ family_for_mach (unsigned int mach, const struct cuda_enc_field **fields,
 }
 
 static const struct cuda_enc_default *
-find_default (const char *family, unsigned int opcode, const char *name)
+find_default (const char *family, unsigned int opcode, const char *name,
+	      int neg)
 {
   unsigned int i;
   for (i = 0; i < cuda_enc_defaults_count; i++)
     {
       const struct cuda_enc_default *d = &cuda_enc_defaults[i];
       if (d->opcode == opcode && strcmp (d->name, name) == 0
-	  && strcmp (d->family, family) == 0)
+	  && strcmp (d->family, family) == 0
+	  && d->neg == neg)
 	return d;
     }
   return NULL;
+}
+
+/* The value of the row's negation bit: the "!" the printer writes in
+   front of the predicate it spells out.  It is -1 for a row that has no
+   such bit.  The value is read from the instruction word the encoder has
+   built so far, because the source says it: the operand the printer
+   negated.  */
+static int
+cuda_neg_value (const struct cuda_enc_insn *insn,
+		 const struct cuda_enc_field *fields,
+		 uint64_t lo, uint64_t hi)
+{
+  unsigned int i;
+
+  for (i = 0; i < insn->nfields; i++)
+    {
+      const struct cuda_enc_field *f = &fields[insn->first_field + i];
+      uint64_t mask, word;
+
+      if (f->kind != K_NEGPRED)
+	continue;
+      mask = f->width >= 64 ? ~(uint64_t) 0
+			     : (((uint64_t) 1 << f->width) - 1);
+      word = f->lo < 64 ? lo : hi;
+      return (int) ((word >> (f->lo & 63)) & mask);
+    }
+  return -1;
 }
 
 /* The number of a special register, from the name the assembler was
@@ -636,12 +665,15 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 {
   uint64_t lo, hi;
   unsigned int g, i, opidx = 0;
-  /* The predicate the negated operand (LOP3.LUT) negates.  */
-  unsigned int pred_value = 0;
-  bool pred_set = false;
   /* The bits the constant-bank descriptors of the source occupy: the
      corpus facts about the other bits must not overwrite them.  */
   uint64_t cbank_lo = 0, cbank_hi = 0;
+  /* The negation bit of the row (the "!" the printer writes in front of
+     the predicate it spells out) and the corpus facts of the row for that
+     value: the predicate the printer writes negated and the one it writes
+     plain are different printed forms.  */
+  int neg;
+  const struct cuda_enc_default *d;
   bool wide = cuda_cbank_wide (insn);
 
   *nrelout = 0;
@@ -766,35 +798,20 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	}
       else if (grp->kind == K_PRED && op->kind == CUDA_OP_PRED)
 	{
-	  if (!pred_set)
-	    {
-	      pred_value = op->reg;
-	      pred_set = true;
-	    }
 	  for (i = 0; i < grp->nf; i++)
 	    {
 	      const struct cuda_enc_field *f
 		= &fields[insn->first_field + grp->fidx[i]];
-	      put_bits (&lo, &hi, f->lo, f->width, op->reg);
-	    }
-	}
-      else if (grp->kind == K_NEGPRED)
-	{
-	  /* The negated predicate operand of LOP3.LUT: the disassembler
-	     prints the row's first predicate in its negated form, and the
-	     negation is a bit of its own (bit 90).  The operand must name
-	     the same predicate, or the instruction would not print back
-	     as it was written.  */
-	  if (op->kind != CUDA_OP_PRED)
-	    return false;
-	  if (pred_set && op->reg != pred_value)
-	    return false;
-	  for (i = 0; i < grp->nf; i++)
-	    {
-	      const struct cuda_enc_field *f
-		= &fields[insn->first_field + grp->fidx[i]];
-	      put_bits (&lo, &hi, f->lo, f->width,
-			(op->flags & CUDA_OPF_COMPLEMENT) ? 1 : 0);
+	      /* A predicate group may carry the negation bit of the
+		 predicate (the "!" the printer writes in front of it,
+		 bit 90 of LOP3.LUT).  That bit is the negation, not the
+		 predicate number, so it is filled from the operand's
+		 complement flag and not from the register number.  */
+	      if (f->kind == K_NEGPRED)
+		put_bits (&lo, &hi, f->lo, f->width,
+			  (op->flags & CUDA_OPF_COMPLEMENT) ? 1 : 0);
+	      else
+		put_bits (&lo, &hi, f->lo, f->width, op->reg);
 	    }
 	}
       else if (grp->kind == K_IMM)
@@ -988,11 +1005,12 @@ encode_one (const struct cuda_insn_request *req, const char *family,
     else
       suf_lo = suf_hi = 0;
 
+    neg = cuda_neg_value (insn, fields, lo, hi);
+    d = find_default (family, insn->opcode, insn->name, neg);
+
     /* What the corpus says about the bits the macros do not describe.  */
     {
       const struct cuda_enc_form *f = cuda_find_form (insn, form);
-      const struct cuda_enc_default *d
-	= find_default (family, insn->opcode, insn->name);
 
       if (f != NULL)
 	{
@@ -1075,6 +1093,37 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	}
     }
   }
+
+  /* A predicate field the printed form does not spell out at all: the
+     assembler has no source syntax for it, so the corpus says what it is
+     worth.  A corpus whose instances disagree about it cannot be
+     encoded, and a form the corpus has never seen cannot be encoded
+     either: refuse rather than guess a value.  */
+  if (neg >= 0 && d == NULL)
+    {
+      snprintf (enc_err, sizeof (enc_err),
+		"the corpus does not know the printed form of `%s' with a "
+		"%s predicate on sm_%u; refusing to guess the value of the "
+		"predicate it does not print",
+		req->mnemonic, neg ? "negated" : "plain", req->mach);
+      enc_err_fatal = true;
+      return false;
+    }
+  if (d != NULL && (d->implmask_lo | d->implmask_hi) != 0)
+    {
+      if ((d->implvar_lo | d->implvar_hi) != 0)
+	{
+	  snprintf (enc_err, sizeof (enc_err),
+			"modifier '%s' is not modelled for `%s' on sm_%u; "
+			"refusing to emit a different instruction",
+			insn->mods != NULL ? insn->mods : "?",
+			req->mnemonic, req->mach);
+	  enc_err_fatal = true;
+	  return false;
+	}
+      lo = (lo & ~d->implmask_lo) | (d->implval_lo & d->implmask_lo);
+      hi = (hi & ~d->implmask_hi) | (d->implval_hi & d->implmask_hi);
+    }
 
   /* Control/scheduling word.  Gas has no scheduler: encode only what the
      caller supplied, zero otherwise.  */
