@@ -135,22 +135,88 @@ cuda_printed_name (unsigned int mach, unsigned int opcode,
   return NULL;
 }
 
-/* Hopper-only opcodes that the Ampere encoder tables do not contain.
-   The layouts below are verified against NVIDIA's disassembly of real
-   sm_90 cubins: R2UR <URd>, <Rd> and the operand-less ENDCOLLECTIVE.  */
+/* Hopper layouts that the Ampere table does not describe.
+
+   sm_90 is decoded through the Ampere table, and three of its forms do
+   not have the Ampere operand layout.  NVIDIA's own disassembly of the
+   sm_90a fixtures prints them as
+
+     FFMA   <Rd>, <Ra>, <Rb>, <f32 constant>
+     HFMA2  <Rd>, <Ra>, <Rb>, <f16 constant>, <f16 constant>
+     IMAD   <Rd>, <Ra>, <Rb>, <Rc>          (the c source may be negated)
+
+   The Ampere rows lose three things: the negation and the absolute
+   value of a source (their bits are there, but the field names of the
+   generated table do not say what they are), the fact that a constant
+   is a float, and the order of the operands (the constant of the FFMA
+   and of the two halves of the HFMA2 constant come last).
+
+   The rows below are the corpus-confirmed layouts, in the style of the
+   generated tables: one token per printed operand, and the modifiers of
+   a source in the token of that source.  A constant is printed as the
+   decimal value NVIDIA prints it as; the name of the field says which
+   IEEE format its bits are in (f32 is a single, f16 a half).  The
+   table decides, not the value: an integer field such as VIADD's is
+   still printed as a number.
+
+   The rows of a table are sorted by opcode: the row search is a binary
+   search over them.  */
 
 static const struct cuda_sass_operand cuda_hopper_ops[] =
 {
+  /* IMAD with four register sources: the c source may be negated.  */
+  { 3, 14, 12, CUDA_SASS_OP_GUARD, 0, 0, 0xff, "Pg_LO" },
+  { 8, 23, 16, CUDA_SASS_OP_GPR, 1, 0, 0xff, "Rd_LO" },
+  { 8, 31, 24, CUDA_SASS_OP_GPR, 2, 0, 0xff, "Ra_LO" },
+  { 8, 39, 32, CUDA_SASS_OP_GPR, 3, 0, 0xff, "Rb_LO" },
+  { 1, 73, 73, CUDA_SASS_OP_MODIFIER, 4, 0, 0xff, "sz" },
+  { 8, 71, 64, CUDA_SASS_OP_GPR, 5, 0, 0xff, "Rc_HI" },
+  { 1, 75, 75, CUDA_SASS_OP_MODIFIER, 5, 1, 0xff, "neg" },
+  /* R2UR <URd>, <Rd>: an opcode the Ampere table does not contain.  */
   { 3, 14, 12, CUDA_SASS_OP_GUARD, 0, 0, 0xff, "Pg_LO" },
   { 8, 23, 16, CUDA_SASS_OP_UGPR, 1, 0, 0xff, "URd_LO" },
   { 8, 31, 24, CUDA_SASS_OP_GPR, 2, 0, 0xff, "Rd_LO" },
+  /* FFMA <Rd>, <Ra>, <Rb>, <f32>: the constant is the last operand,
+     and each source carries a negation and an absolute value bit.  */
+  { 3, 14, 12, CUDA_SASS_OP_GUARD, 0, 0, 0xff, "Pg_LO" },
+  { 8, 23, 16, CUDA_SASS_OP_GPR, 1, 0, 0xff, "Rd_LO" },
+  { 8, 31, 24, CUDA_SASS_OP_GPR, 2, 0, 0xff, "Ra_LO" },
+  { 1, 72, 72, CUDA_SASS_OP_MODIFIER, 2, 1, 0xff, "neg" },
+  { 1, 73, 73, CUDA_SASS_OP_MODIFIER, 2, 2, 0xff, "abs" },
+  { 1, 77, 77, CUDA_SASS_OP_MODIFIER, 2, 3, 0xff, "ntz" },
+  { 8, 71, 64, CUDA_SASS_OP_GPR, 3, 0, 0xff, "Rb_HI" },
+  { 1, 74, 74, CUDA_SASS_OP_MODIFIER, 3, 1, 0xff, "abs" },
+  { 1, 75, 75, CUDA_SASS_OP_MODIFIER, 3, 2, 0xff, "neg" },
+  { 32, 63, 32, CUDA_SASS_OP_IMM, 4, 0, 0xff, "f32" },
+  /* HFMA2 <Rd>, <Ra>, <Rb>, <f16>, <f16>: the constant is two halves,
+     the high one first.  The half-select bits belong to the sources:
+     they choose between a register and an immediate half.  */
+  { 3, 14, 12, CUDA_SASS_OP_GUARD, 0, 0, 0xff, "Pg_LO" },
+  { 8, 23, 16, CUDA_SASS_OP_GPR, 1, 0, 0xff, "Rd_LO" },
+  { 8, 31, 24, CUDA_SASS_OP_GPR, 2, 0, 0xff, "Ra_LO" },
+  { 1, 72, 72, CUDA_SASS_OP_MODIFIER, 2, 1, 0xff, "neg" },
+  { 1, 73, 73, CUDA_SASS_OP_MODIFIER, 2, 2, 0xff, "abs" },
+  { 2, 75, 74, CUDA_SASS_OP_IMM, 2, 3, 0xff, "hsel" },
+  { 8, 71, 64, CUDA_SASS_OP_GPR, 3, 0, 0xff, "Rb_HI" },
+  { 2, 82, 81, CUDA_SASS_OP_IMM, 3, 1, 0xff, "hsel" },
+  { 1, 83, 83, CUDA_SASS_OP_MODIFIER, 3, 2, 0xff, "abs" },
+  { 1, 84, 84, CUDA_SASS_OP_MODIFIER, 3, 3, 0xff, "neg" },
+  { 1, 86, 86, CUDA_SASS_OP_IMM, 3, 4, 0xff, "h0nh1" },
+  { 16, 63, 48, CUDA_SASS_OP_IMM, 4, 0, 0xff, "f16" },
+  { 16, 47, 32, CUDA_SASS_OP_IMM, 5, 0, 0xff, "f16" },
+  /* The second predicate of the MMA form: NVIDIA does not print it.  */
+  { 3, 89, 87, CUDA_SASS_OP_IMPLICIT, 0, 0, 0xff, "Pp_HI" },
+  /* ENDCOLLECTIVE: an opcode the Ampere table does not contain.  */
   { 3, 14, 12, CUDA_SASS_OP_GUARD, 0, 0, 0xff, "Pg_LO" },
 };
 
 static const struct cuda_sass_insn cuda_hopper_insns[] =
 {
-  { 0x2ca, 0xff, 3, 0, 0, 0, 0, 0, "R2UR" },
-  { 0x91b, 0xff, 1, 3, 0, 0, 0, 0, "ENDCOLLECTIVE" },
+  { 0x224, 0xff, 7, 0, 0, 0, 0, 0, "IMAD" },
+  { 0x2ca, 0xff, 3, 7, 0, 0, 0, 0, "R2UR" },
+  { 0x423, 0xff, 10, 10, 0, 0, 0, 0, "FFMA" },
+  { 0x435, 0xff, 14, 20, 0, 0, 0, 0, "HFMA2" },
+  { 0x91b, 0xff, 1, 34, 0, 0, 0, 0, "ENDCOLLECTIVE" },
 };
 
 static const struct cuda_sass_table cuda_hopper_table =
@@ -2125,8 +2191,11 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   insn = cuda_find_insn (table, opcode, bit91, lw, hw, &low_confidence);
 
   /* Opcodes introduced by Hopper are not in the Ampere table; check the
-     small verified override table before giving up.  */
-  if (info->mach >= 90)
+     small verified override table before giving up.  The rows describe
+     the Hopper ISA, so they must not be used for the Blackwell
+     architectures, which have tables of their own: R2UR and
+     ENDCOLLECTIVE exist there as well, with a different layout.  */
+  if (info->mach >= 90 && info->mach < 100)
     {
       const struct cuda_sass_insn *hop =
 	cuda_find_insn (&cuda_hopper_table, opcode, bit91, lw, hw,
