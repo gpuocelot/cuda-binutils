@@ -2127,7 +2127,6 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
     }
 
 
-
   {
     bool bar_imm = false;
 
@@ -2146,11 +2145,12 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       /* IMAD/UIMAD have an implicit predicate field that NVIDIA never
 	 prints; IADD3 and friends do print their PT operands.  LOP3.LUT
 	 has implicit PT operands in slots 3 and 6 that are never printed.
-	 EXIT does not print its trailing predicate operand.  */
+	 LDG.E and EXIT do not print their trailing predicate operand.  */
       if (op->kind == CUDA_SASS_OP_PRED
 	  && (strncmp (insn->mnemonic, "IMAD", 4) == 0
 	      || strncmp (insn->mnemonic, "UIMAD", 5) == 0
 	      || strcmp (insn->mnemonic, "LOP3.LUT") == 0
+	      || strncmp (insn->mnemonic, "LDG", 3) == 0
 	      || strcmp (insn->mnemonic, "EXIT") == 0))
 	continue;
       /* BAR has a barrier id and an arrival count; NVIDIA prints only the
@@ -2177,19 +2177,17 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 
   /* LOP3.LUT ends with its boolean predicate operand; NVIDIA prints the
      inverted form as !PT.  The operands are specially formatted: some
-     immediate fields should print as registers.  */
+     immediate fields should print as registers.  The generic loop skips
+     LOP3.LUT predicates, so we print them here.  */
   if (strcmp (insn->mnemonic, "LOP3.LUT") == 0)
     {
-      /* Check which operands are registers vs immediates by scanning the table.
-	 Operands that look like immediates might actually encode register indices.  */
       const struct cuda_sass_operand *ops = table->ops + insn->first_op;
 
-      /* Scan for register-encoded operands (operand kinds that are GPR).  */
+      /* Find and print the trailing predicate operand with negation */
       for (i = 0; i < insn->nops; i++)
 	{
 	  const struct cuda_sass_operand *op = &ops[i];
 
-	  /* Print the trailing predicate specially with negation  */
 	  if (op->kind == CUDA_SASS_OP_PRED)
 	    {
 	      unsigned int v = (unsigned int) cuda_field_value (op, lw, hw);
