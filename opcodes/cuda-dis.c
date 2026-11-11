@@ -137,13 +137,14 @@ cuda_printed_name (unsigned int mach, unsigned int opcode,
 
 /* Hopper layouts that the Ampere table does not describe.
 
-   sm_90 is decoded through the Ampere table, and three of its forms do
+   sm_90 is decoded through the Ampere table, and four of its forms do
    not have the Ampere operand layout.  NVIDIA's own disassembly of the
    sm_90a fixtures prints them as
 
      FFMA   <Rd>, <Ra>, <Rb>, <f32 constant>
      HFMA2  <Rd>, <Ra>, <Rb>, <f16 constant>, <f16 constant>
      IMAD   <Rd>, <Ra>, <Rb>, <Rc>          (the c source may be negated)
+     IMAD   <Rd>, <Ra>, <Rb>, <s32 constant>
 
    The Ampere rows lose three things: the negation and the absolute
    value of a source (their bits are there, but the field names of the
@@ -188,6 +189,14 @@ static const struct cuda_sass_operand cuda_hopper_ops[] =
   { 1, 74, 74, CUDA_SASS_OP_MODIFIER, 3, 1, 0xff, "abs" },
   { 1, 75, 75, CUDA_SASS_OP_MODIFIER, 3, 2, 0xff, "neg" },
   { 32, 63, 32, CUDA_SASS_OP_IMM, 4, 0, 0xff, "f32" },
+  /* IMAD <Rd>, <Ra>, <Rb>, <s32 constant>: the constant is the last
+     operand, after the register that the Ampere row prints it before.  */
+  { 3, 14, 12, CUDA_SASS_OP_GUARD, 0, 0, 0xff, "Pg_LO" },
+  { 8, 23, 16, CUDA_SASS_OP_GPR, 1, 0, 0xff, "Rd_LO" },
+  { 8, 31, 24, CUDA_SASS_OP_GPR, 2, 0, 0xff, "Ra_LO" },
+  { 8, 71, 64, CUDA_SASS_OP_GPR, 3, 0, 0xff, "Rb_HI" },
+  { 32, 63, 32, CUDA_SASS_OP_IMM, 4, 0, 0xff, "imm" },
+  { 1, 73, 73, CUDA_SASS_OP_MODIFIER, 5, 0, 0xff, "sz" },
   /* HFMA2 <Rd>, <Ra>, <Rb>, <f16>, <f16>: the constant is two halves,
      the high one first.  The half-select bits belong to the sources:
      they choose between a register and an immediate half.  */
@@ -215,8 +224,9 @@ static const struct cuda_sass_insn cuda_hopper_insns[] =
   { 0x224, 0xff, 7, 0, 0, 0, 0, 0, "IMAD" },
   { 0x2ca, 0xff, 3, 7, 0, 0, 0, 0, "R2UR" },
   { 0x423, 0xff, 10, 10, 0, 0, 0, 0, "FFMA" },
-  { 0x435, 0xff, 14, 20, 0, 0, 0, 0, "HFMA2" },
-  { 0x91b, 0xff, 1, 34, 0, 0, 0, 0, "ENDCOLLECTIVE" },
+  { 0x424, 0xff, 6, 20, 0, 0, 0, 0, "IMAD" },
+  { 0x435, 0xff, 14, 26, 0, 0, 0, 0, "HFMA2" },
+  { 0x91b, 0xff, 1, 40, 0, 0, 0, 0, "ENDCOLLECTIVE" },
 };
 
 static const struct cuda_sass_table cuda_hopper_table =
