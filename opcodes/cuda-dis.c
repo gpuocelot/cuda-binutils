@@ -1316,6 +1316,358 @@ cuda_print_const_form (disassemble_info *info,
   return false;
 }
 
+/* The IADD3 family.
+
+   NVIDIA prints an IADD3 as
+
+     IADD3 Rd, Pp, Pu, Ra, Rb, Rc
+
+   on the architectures whose decode tables name the two predicate fields
+   "Pp" and "Pu" (the Blackwell tables do; the Volta+ tables name the same
+   bits "Pu_HI" and "cop_HI", which are not predicates of an IADD3, and the
+   Volta+ assembler takes the predicate pair after the third source, so the
+   two forms are not the same instruction text).
+
+   The decode tables hold one row per encoding variant and the variants do
+   not all name the same fields: the row of a variant whose mask fixes the
+   third source does not name that source at all, and the rows of the
+   variants that take an immediate in the second source do not name the
+   predicate pair.  The printed form is therefore assembled from all the
+   rows of the opcode: the row the decoder selected says which variant the
+   instruction is (and so which of the sources is a register and which is
+   an immediate), and the other rows of the same opcode supply the fields
+   the selected row leaves out.  All of it comes from the table: the bit
+   positions, the roles and the names are the table's.
+
+   The reuse flag of a source is a bit of the control word; the tables name
+   it per source ("reuse" at bits 122, 123 and 124 for the first, second
+   and third source), so a row that does not name it still gets it from the
+   sibling rows.  */
+
+struct cuda_sass_iadd3
+{
+  /* The four printed slots: the destination and the three sources.  */
+  unsigned char kind[4];
+  unsigned char width[4], lo[4], hi[4];
+  bool have[4];
+  /* The bit position of the negate and of the reuse flag of a slot.  */
+  int neg[4], reuse[4];
+  /* The bit range of the two predicates, -1 when the instruction has
+     none.  */
+  int pp_lo, pp_hi, pu_lo, pu_hi;
+};
+
+/* Collect the fields of one IADD3 variant.  SEL is the row the decoder
+   selected; the other rows of the opcode are the donors for the fields
+   SEL does not name.  */
+
+static void
+cuda_iadd3_shape (const struct cuda_sass_table *table, unsigned int opcode,
+		  const struct cuda_sass_insn *sel,
+		  struct cuda_sass_iadd3 *sh)
+{
+  unsigned int i, j, k, pass;
+  unsigned int lo = 0, hi = table->count;
+  bool from_sel[4];
+
+  for (i = 0; i < 4; i++)
+    {
+      sh->kind[i] = CUDA_SASS_OP_IMPLICIT;
+      sh->width[i] = 0;
+      sh->lo[i] = sh->hi[i] = 0;
+      sh->have[i] = false;
+      sh->neg[i] = -1;
+      sh->reuse[i] = -1;
+      from_sel[i] = false;
+    }
+  sh->pp_lo = sh->pp_hi = sh->pu_lo = sh->pu_hi = -1;
+
+  /* The rows of one opcode are contiguous.  */
+  while (lo < hi)
+    {
+      unsigned int mid = (lo + hi) / 2;
+
+      if (table->insns[mid].opcode < opcode)
+	lo = mid + 1;
+      else
+	hi = mid;
+    }
+
+  /* The predicate pair of the printed form.  It is the pair of predicate
+     fields the table names "Pp" and "Pu" and that follow the
+     destination: a predicate field before the destination is the guard of
+     the instruction and not one of the pair, and the Volta+ tables name
+     the same bits "Pu_HI" and "cop_HI", which are not predicates of an
+     IADD3 at all.  The rows of the instruction itself name the pair; the
+     tables that have no such row for an opcode (the sm_120 table has
+     none for the IADD3 of opcode 0x210) are completed from the rows of
+     the .X variant of the same opcode, which name the same pair plus
+     two more.  */
+  for (pass = 0; pass < 2 && (sh->pp_lo < 0 || sh->pu_lo < 0); pass++)
+    for (i = lo; i < table->count && table->insns[i].opcode == opcode; i++)
+      {
+	const struct cuda_sass_insn *row = &table->insns[i];
+	const struct cuda_sass_operand *ops = table->ops + row->first_op;
+	int dest = -1;
+	int pp_lo = -1, pp_hi = -1, pu_lo = -1, pu_hi = -1;
+
+	/* The first pass looks at the rows of the instruction itself.  */
+	if ((pass == 0) != (strcmp (row->mnemonic, sel->mnemonic) == 0))
+	  continue;
+
+	for (j = 0; j < row->nops; j++)
+	  {
+	    const struct cuda_sass_operand *op = &ops[j];
+
+	    if (op->kind == CUDA_SASS_OP_GPR || op->kind == CUDA_SASS_OP_UGPR
+		|| op->kind == CUDA_SASS_OP_IMM)
+	      {
+		if (dest < 0)
+		  dest = j;
+		continue;
+	      }
+	    if (op->kind != CUDA_SASS_OP_PRED || op->name == NULL)
+	      continue;
+	    if (dest < 0 || (int) j < dest)
+	      continue;
+	    if (pp_lo < 0 && strcmp (op->name, "Pp") == 0)
+	      {
+		pp_lo = op->lo;
+		pp_hi = op->hi;
+	      }
+	    else if (pu_lo < 0 && strcmp (op->name, "Pu") == 0)
+	      {
+		pu_lo = op->lo;
+		pu_hi = op->hi;
+	      }
+	  }
+	if (pp_lo >= 0 && pu_lo >= 0)
+	  {
+	    sh->pp_lo = pp_lo;
+	    sh->pp_hi = pp_hi;
+	    sh->pu_lo = pu_lo;
+	    sh->pu_hi = pu_hi;
+	    break;
+	  }
+      }
+
+  for (i = lo; i < table->count && table->insns[i].opcode == opcode; i++)
+    {
+      const struct cuda_sass_insn *row = &table->insns[i];
+      const struct cuda_sass_operand *ops = table->ops + row->first_op;
+      bool is_sel = (row == sel);
+      int role_of_token[256];
+      int next = 0;
+
+      /* Only the rows of the same instruction take part: the tables hold
+	 the variants of IADD3 and of IADD3.X under the same opcode, and
+	 the two have a different printed form.  */
+      if (!is_sel && strcmp (row->mnemonic, sel->mnemonic) != 0)
+	continue;
+
+      for (k = 0; k < 256; k++)
+	role_of_token[k] = -1;
+
+      /* The printed slots: the first register is the destination, the
+	 registers and the immediates after it are the sources, in the
+	 order the table lists them.  */
+      for (j = 0; j < row->nops && next < 4; j++)
+	{
+	  const struct cuda_sass_operand *op = &ops[j];
+
+	  if (op->kind != CUDA_SASS_OP_GPR && op->kind != CUDA_SASS_OP_UGPR
+	      && op->kind != CUDA_SASS_OP_IMM)
+	    continue;
+	  role_of_token[op->token] = next;
+	  next++;
+	}
+
+      for (j = 0; j < row->nops; j++)
+	{
+	  const struct cuda_sass_operand *op = &ops[j];
+	  int role;
+
+	  if (op->kind == CUDA_SASS_OP_PRED)
+	    continue;
+
+	  if (op->kind == CUDA_SASS_OP_MODIFIER)
+	    {
+	      role = role_of_token[op->token];
+
+	      if (role < 0 || op->name == NULL)
+		continue;
+	      if (strcmp (op->name, "neg") == 0 && sh->neg[role] < 0)
+		sh->neg[role] = op->lo;
+	      else if (strcmp (op->name, "reuse") == 0 && sh->reuse[role] < 0)
+		sh->reuse[role] = op->lo;
+	      continue;
+	    }
+
+	  if (op->kind != CUDA_SASS_OP_GPR && op->kind != CUDA_SASS_OP_UGPR
+	      && op->kind != CUDA_SASS_OP_IMM)
+	    continue;
+	  role = role_of_token[op->token];
+	  if (role < 0)
+	    continue;
+
+	  if (is_sel)
+	    {
+	      /* The selected row says what the instruction is.  */
+	      sh->kind[role] = op->kind;
+	      sh->width[role] = op->width;
+	      sh->lo[role] = op->lo;
+	      sh->hi[role] = op->hi;
+	      sh->have[role] = true;
+	      from_sel[role] = true;
+	    }
+	  else if (!from_sel[role]
+		   && (!sh->have[role]
+		       || (sh->kind[role] == CUDA_SASS_OP_IMM
+			   && op->kind != CUDA_SASS_OP_IMM)))
+	    {
+	      /* A donor for a field the selected row does not name.  A
+		 register is preferred over an immediate: the third source
+		 of an IADD3 is a register field, and 0xff in it is the
+		 RZ encoding, not the number 255.  */
+	      sh->kind[role] = op->kind;
+	      sh->width[role] = op->width;
+	      sh->lo[role] = op->lo;
+	      sh->hi[role] = op->hi;
+	      sh->have[role] = true;
+	    }
+	}
+    }
+}
+
+/* The value of a single bit of the instruction word.  */
+
+static int
+cuda_bit_value (unsigned long long lw, unsigned long long hw, int bit)
+{
+  struct cuda_sass_operand op;
+
+  if (bit < 0)
+    return 0;
+  memset (&op, 0, sizeof (op));
+  op.width = 1;
+  op.hi = (unsigned char) bit;
+  op.lo = (unsigned char) bit;
+  return (int) cuda_field_value (&op, lw, hw);
+}
+
+/* Print one field of an IADD3: the register, the uniform register or the
+   immediate, with the negate and the reuse flag of its slot.  */
+
+static void
+cuda_print_iadd3_slot (disassemble_info *info,
+		       const struct cuda_sass_iadd3 *sh, unsigned int slot,
+		       unsigned long long lw, unsigned long long hw)
+{
+  struct cuda_sass_operand op;
+  unsigned int v;
+  int bit;
+
+  memset (&op, 0, sizeof (op));
+  op.width = sh->width[slot];
+  op.hi = sh->hi[slot];
+  op.lo = sh->lo[slot];
+  op.kind = sh->kind[slot];
+  v = (unsigned int) cuda_field_value (&op, lw, hw);
+
+  bit = sh->neg[slot];
+  if (cuda_bit_value (lw, hw, bit) != 0)
+    (*info->fprintf_func) (info->stream, "-");
+
+  if (sh->kind[slot] == CUDA_SASS_OP_UGPR)
+    {
+      if (v == 0xff)
+	(*info->fprintf_func) (info->stream, "URZ");
+      else
+	(*info->fprintf_func) (info->stream, "UR%u", v);
+    }
+  else if (sh->kind[slot] == CUDA_SASS_OP_IMM)
+    {
+      /* An eight-bit field is a register field: NVIDIA prints the RZ
+	 encoding as RZ, not as the number 255.  */
+      if (op.width == 8)
+	cuda_print_gpr (info, v);
+      else if ((v & 0x80000000U) != 0)
+	(*info->fprintf_func) (info->stream, "-0x%x",
+			       (unsigned int) (0x100000000ULL - v));
+      else
+	(*info->fprintf_func) (info->stream, "0x%x", v);
+    }
+  else
+    cuda_print_gpr (info, v);
+
+  bit = sh->reuse[slot];
+  if (cuda_bit_value (lw, hw, bit) != 0)
+    (*info->fprintf_func) (info->stream, ".reuse");
+}
+
+/* Print an IADD3.  Returns true when the instruction was handled.  */
+
+static bool
+cuda_print_iadd3 (disassemble_info *info, const struct cuda_sass_table *table,
+		  const struct cuda_sass_insn *insn,
+		  unsigned long long lw, unsigned long long hw)
+{
+  struct cuda_sass_iadd3 sh;
+  unsigned int slot;
+
+  if (strcmp (insn->mnemonic, "IADD3") != 0)
+    return false;
+
+  cuda_iadd3_shape (table, insn->opcode, insn, &sh);
+
+  /* The tables that do not name the predicate pair print the instruction
+     in the older form; leave those to the generic path.  */
+  if (sh.pp_lo < 0)
+    return false;
+
+  (*info->fprintf_func) (info->stream, " ");
+  cuda_print_iadd3_slot (info, &sh, 0, lw, hw);
+
+  if (sh.pp_lo >= 0)
+    {
+      struct cuda_sass_operand op;
+      unsigned int v;
+
+      memset (&op, 0, sizeof (op));
+      op.width = sh.pp_hi - sh.pp_lo + 1;
+      op.hi = sh.pp_hi;
+      op.lo = sh.pp_lo;
+      op.kind = CUDA_SASS_OP_PRED;
+      v = (unsigned int) cuda_field_value (&op, lw, hw);
+      (*info->fprintf_func) (info->stream, ", %s", v == 7 ? "PT" : "P");
+      if (v != 7)
+	(*info->fprintf_func) (info->stream, "%u", v);
+    }
+  if (sh.pu_lo >= 0)
+    {
+      struct cuda_sass_operand op;
+      unsigned int v;
+
+      memset (&op, 0, sizeof (op));
+      op.width = sh.pu_hi - sh.pu_lo + 1;
+      op.hi = sh.pu_hi;
+      op.lo = sh.pu_lo;
+      op.kind = CUDA_SASS_OP_PRED;
+      v = (unsigned int) cuda_field_value (&op, lw, hw);
+      (*info->fprintf_func) (info->stream, ", %s", v == 7 ? "PT" : "P");
+      if (v != 7)
+	(*info->fprintf_func) (info->stream, "%u", v);
+    }
+
+  for (slot = 1; slot < 4; slot++)
+    if (sh.have[slot])
+      {
+	(*info->fprintf_func) (info->stream, ", ");
+	cuda_print_iadd3_slot (info, &sh, slot, lw, hw);
+      }
+  return true;
+}
+
 /* Maxwell and Pascal (sm_50..sm_62) instructions are 8 bytes, laid out in
    32-byte groups: one control word followed by three instructions.  The
    control word is not an instruction; it is printed as data so that the
@@ -1788,6 +2140,11 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       && info->disassembler_options != NULL
       && strstr (info->disassembler_options, "bit91") != NULL)
     (*info->fprintf_func) (info->stream, " /* bit91 */");
+
+  /* The IADD3 family has a printed form of its own: the predicate pair
+     right after the destination and the three sources after them.  */
+  if (cuda_print_iadd3 (info, table, insn, lw, hw))
+    return width;
 
   /* Constant-bank forms encode their source outside the encoder fields.  */
   if (cuda_print_const_form (info, insn, table->ops + insn->first_op, lw, hw))
