@@ -30,6 +30,7 @@
 #include "safe-ctype.h"
 
 #include "cuda-sass.h"
+#include "cuda-sass-printed.h"
 #include "elf/nvidia.h"
 #include "cuda-sass-gm10x.h"
 
@@ -70,6 +71,67 @@ cuda_table_for_mach (unsigned int mach)
   if (mach == 121)
     return &cuda_sass_blackwell_sm121a_table;
 
+  return NULL;
+}
+
+/* The printed name of an instruction, as NVIDIA's own disassembler spells
+   it.  The suffix of a name ("SHF.R.S32.HI", "IMAD.MOV.U32") belongs to
+   the instruction word, not to the row the decoder picked: two rows of one
+   instruction fix the same bits and differ only in the name.  The table
+   below holds the names the corpus confirms, with the bits that tell
+   them apart; a form the corpus does not confirm is never preferred over
+   one it does.  The table is generated; see
+   nvbinutils/tools/gen_printed_names.py.  */
+
+static const struct cuda_sass_printed *
+cuda_printed_table (unsigned int mach)
+{
+  switch (mach)
+    {
+    case 90:
+      return cuda_sass_printed_sm90a;
+    case 100:
+    case 101:
+      return cuda_sass_printed_sm100a;
+    case 103:
+    case 110:
+      return cuda_sass_printed_sm103a;
+    case 120:
+      return cuda_sass_printed_sm120;
+    case 121:
+      return cuda_sass_printed_sm121a;
+    default:
+      return NULL;
+    }
+}
+
+/* The confirmed name of an instruction, or NULL when the corpus says
+   nothing about it.  */
+
+static const char *
+cuda_printed_name (unsigned int mach, unsigned int opcode,
+		   unsigned int bit91, unsigned long long lw,
+		   unsigned long long hw)
+{
+  const struct cuda_sass_printed *tab = cuda_printed_table (mach);
+  unsigned int i;
+
+  if (tab == NULL)
+    return NULL;
+
+  for (i = 0; tab[i].name != NULL; i++)
+    {
+      const struct cuda_sass_printed *r = &tab[i];
+
+      if (r->opcode != opcode)
+	continue;
+      if (r->bit91 != CUDA_SASS_BIT91_ANY && r->bit91 != bit91)
+	continue;
+      if ((lw & r->match_lo) != r->value_lo
+	  || (hw & r->match_hi) != r->value_hi)
+	continue;
+      return r->name;
+    }
   return NULL;
 }
 
@@ -1543,6 +1605,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   unsigned int opcode;
   unsigned int bit91;
   bool low_confidence;
+  bool confirmed = false;
   const struct cuda_sass_table *table;
   const struct cuda_sass_insn *insn;
   unsigned int i;
@@ -1634,23 +1697,42 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       }
     }
 
-  /* The size of the instruction is a property of the encoding, not of
-     the row the scoring picked; the row that carries it names the
-     sized variant of this instruction.  */
+  /* The name of the instruction.  The corpus confirms the name for the
+     instructions it covers, and its name is the one NVIDIA prints; the
+     row the scoring picked may be another variant of the same
+     instruction, so the confirmed name wins.  A name the corpus does
+     not confirm is left to the row.  */
   {
-    const char *size = cuda_size_suffix (table, insn, opcode, bit91, lw, hw);
+    const char *name = cuda_printed_name (info->mach, opcode, bit91, lw, hw);
+    const char *size;
 
-    if (size != NULL)
-      (*info->fprintf_func) (info->stream, "%s.%s", insn->mnemonic, size);
+    confirmed = (name != NULL);
+    if (confirmed)
+      {
+	/* The confirmed name is the whole name: the size, the alias and
+	   the modifier suffixes are part of it.  */
+	(*info->fprintf_func) (info->stream, "%s", name);
+      }
     else
-      (*info->fprintf_func) (info->stream, "%s", insn->mnemonic);
+      {
+	/* The size of the instruction is a property of the encoding, not
+	   of the row the scoring picked; the row that carries it names
+	   the sized variant of this instruction.  */
+	size = cuda_size_suffix (table, insn, opcode, bit91, lw, hw);
+
+	if (size != NULL)
+	  (*info->fprintf_func) (info->stream, "%s.%s", insn->mnemonic,
+				 size);
+	else
+	  (*info->fprintf_func) (info->stream, "%s", insn->mnemonic);
+      }
   }
 
   /* IMAD aliases: with Ra == RZ it is a shift (Sb == RZ too: a move);
      multiplying by one is an add.  These are operand-value facts, not
      encoding variants, so they are derived from the printed operand
      positions rather than from generator-specific field names.  */
-  if (strcmp (insn->mnemonic, "IMAD") == 0)
+  if (!confirmed && strcmp (insn->mnemonic, "IMAD") == 0)
     {
       unsigned int kind[4], val[4];
       unsigned int n = 0;
@@ -1684,7 +1766,8 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	}
     }
 
-  cuda_print_mod_suffixes (info, insn, table->ops + insn->first_op, lw, hw);
+  if (!confirmed)
+    cuda_print_mod_suffixes (info, insn, table->ops + insn->first_op, lw, hw);
 
   /* Opt-in diagnostic for the 12-bit fallback: -M cuda=bit91.  The default
      output never changes, but a low-confidence match can be observed.  */
@@ -1699,7 +1782,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 
   /* BAR with barrier id and count zero is the warp-wide barrier that
      NVIDIA prints as BAR.SYNCALL, without operands.  */
-  if (strcmp (insn->mnemonic, "BAR") == 0)
+  if (!confirmed && strcmp (insn->mnemonic, "BAR") == 0)
     {
       unsigned int bar, count;
 

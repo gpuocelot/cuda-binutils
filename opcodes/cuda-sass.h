@@ -109,6 +109,25 @@ struct cuda_sass_table
   const struct cuda_sass_operand *ops;
 };
 
+/* The printed name of an instruction, as NVIDIA's own disassembler spells
+   it.  The suffix of a name ("SHF.R.S32.HI", "IMAD.MOV.U32") is a
+   property of the instruction word, not of the row a decoder happens to
+   pick, so the names the corpus confirms are kept in a table of their
+   own: an entry applies to every instruction whose word agrees with a
+   harvested one on the bits that spell the name.  The table is generated
+   from the harvested printed forms; see
+   nvbinutils/tools/gen_printed_names.py.  */
+
+struct cuda_sass_printed
+{
+  unsigned short opcode;
+  unsigned char bit91;
+  unsigned char pad;
+  unsigned long long match_lo, value_lo;
+  unsigned long long match_hi, value_hi;
+  const char *name;
+};
+
 extern const struct cuda_sass_table cuda_sass_gv10x_table;
 extern const struct cuda_sass_table cuda_sass_tu10x_table;
 extern const struct cuda_sass_table cuda_sass_ga10x_table;
