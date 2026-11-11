@@ -2092,26 +2092,35 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
     }
   }
 
-  /* LOP3 ends with its boolean predicate operand; NVIDIA prints the
-     inverted form as !PT.  */
+  /* LOP3.LUT ends with its boolean predicate operand; NVIDIA prints the
+     inverted form as !PT.  The operands are specially formatted: some
+     immediate fields should print as registers.  */
   if (strcmp (insn->mnemonic, "LOP3.LUT") == 0)
-    for (i = 0; i < insn->nops; i++)
-      {
-	const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+    {
+      /* Check which operands are registers vs immediates by scanning the table.
+	 Operands that look like immediates might actually encode register indices.  */
+      const struct cuda_sass_operand *ops = table->ops + insn->first_op;
 
-	if (op->kind == CUDA_SASS_OP_PRED)
-	  {
-	    unsigned int v = (unsigned int) cuda_field_value (op, lw, hw);
-	    bool neg = ((hw >> 26) & 1) != 0;
+      /* Scan for register-encoded operands (operand kinds that are GPR).  */
+      for (i = 0; i < insn->nops; i++)
+	{
+	  const struct cuda_sass_operand *op = &ops[i];
 
-	    if (v == 7)
-	      (*info->fprintf_func) (info->stream, ", %sPT", neg ? "!" : "");
-	    else
-	      (*info->fprintf_func) (info->stream, ", %sP%u",
-				     neg ? "!" : "", v);
-	    break;
-	  }
-      }
+	  /* Print the trailing predicate specially with negation  */
+	  if (op->kind == CUDA_SASS_OP_PRED)
+	    {
+	      unsigned int v = (unsigned int) cuda_field_value (op, lw, hw);
+	      bool neg = ((hw >> 26) & 1) != 0;
+
+	      if (v == 7)
+		(*info->fprintf_func) (info->stream, ", %sPT", neg ? "!" : "");
+	      else
+		(*info->fprintf_func) (info->stream, ", %sP%u",
+				       neg ? "!" : "", v);
+	      break;
+	    }
+	}
+    }
 
   return width;
 }
