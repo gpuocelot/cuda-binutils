@@ -712,7 +712,12 @@ cuda_print_descriptor_token (disassemble_info *info,
 	  reg = (unsigned int) cuda_field_value (op, lw, hw);
 	  have_reg = true;
 	}
-      else if (op->kind == CUDA_SASS_OP_IMM)
+      /* The offset is IMM when the JSON names it a component of the
+	 composite operand (sub_imm*), and MEM (an offset based on the
+	 address register) when it names it a plain imm sharing the token
+	 with the register; both are the same bits 40..63.  */
+      else if (op->kind == CUDA_SASS_OP_IMM
+	       || op->kind == CUDA_SASS_OP_MEM)
 	{
 	  off = (unsigned int) cuda_field_value (op, lw, hw);
 	  have_off = true;
