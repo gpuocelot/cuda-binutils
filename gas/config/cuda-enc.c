@@ -26,6 +26,7 @@
 #define K_IMM		5
 #define K_MEM		6
 #define K_BAR		7
+#define K_MODIFIER	8	/* bits the printed form does not spell out */
 #define K_NEGPRED	9	/* the negated predicate of LOP3.LUT */
 
 static char enc_err[192];
@@ -384,7 +385,7 @@ mnemonic_is_setp (const char *m)
 /* The maximum number of dotted parts of a mnemonic, and the maximum length
    of the printed form the tables are keyed by.  */
 #define CUDA_MAX_TOKEN 8
-#define CUDA_MAX_FORM 64
+#define CUDA_MAX_FORM 96
 
 /* Copy SRC to DST in upper case.  The printed form of an instruction is
    the mnemonic the disassembler prints, and the tables are keyed by it.  */
@@ -474,6 +475,57 @@ static bool
 cuda_form_known (const struct cuda_enc_insn *insn, const char *form)
 {
   return cuda_find_form (insn, form) != NULL;
+}
+
+/* The names of the modifier fields whose bits are in VAR: "name@bit,..."
+   for every modifier field of the row that the bits touch.  A refusal
+   has to name the bits it cannot model, and the row's modifier list
+   names more than the bits that actually differ between the instances
+   of a printed form.  Returns false when no field of the row covers the
+   bits (the bits are then not modifier bits at all).  */
+static bool
+cuda_varying_mods (const struct cuda_enc_insn *insn,
+		   const struct cuda_enc_field *fields,
+		   uint64_t var_lo, uint64_t var_hi,
+		   char *buf, size_t size)
+{
+  size_t used = 0;
+  unsigned int i;
+
+  buf[0] = '\0';
+  for (i = 0; i < insn->nfields; i++)
+    {
+      const struct cuda_enc_field *f = &fields[insn->first_field + i];
+      uint64_t m_lo = 0, m_hi = 0;
+      unsigned int w;
+
+      if (f->kind != K_MODIFIER || f->name == NULL)
+	continue;
+      if (f->lo < 64)
+	{
+	  w = f->width < 64 - f->lo ? f->width : 64 - f->lo;
+	  m_lo = (w >= 64 ? ~(uint64_t) 0 : (((uint64_t) 1 << w) - 1)) << f->lo;
+	  if (f->width > w)
+	    m_hi = (f->width - w >= 64 ? ~(uint64_t) 0
+				      : (((uint64_t) 1 << (f->width - w)) - 1));
+	}
+      else
+	{
+	  w = f->width >= 64 ? 64 : f->width;
+	  m_hi = (w >= 64 ? ~(uint64_t) 0
+			  : (((uint64_t) 1 << w) - 1) << (f->lo - 64));
+	}
+      if (((var_lo & m_lo) | (var_hi & m_hi)) == 0)
+	continue;
+      if (used != 0 && used + 1 < size)
+	buf[used++] = ',';
+      if (used < size)
+	used += (size_t) snprintf (buf + used, size - used, "%s@%d",
+				   f->name, f->lo);
+      if (used >= size)
+	used = size - 1;
+    }
+  return buf[0] != '\0';
 }
 
 /* Parse the modifier suffixes of a mnemonic.  PREFIX is the mnemonic of
@@ -1027,11 +1079,15 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	  if ((mv_lo | mv_hi) != 0
 	      && (((f->value_lo & mv_lo) | (f->value_hi & mv_hi)) != 0))
 	    {
+	      char mods[128];
+
+	      if (!cuda_varying_mods (insn, fields, mv_lo, mv_hi, mods,
+				      sizeof mods))
+		strcpy (mods, insn->mods != NULL ? insn->mods : "?");
 	      snprintf (enc_err, sizeof (enc_err),
 			"modifier '%s' is not modelled for `%s' on sm_%u; "
 			"refusing to emit a different instruction",
-			insn->mods != NULL ? insn->mods : "?",
-			req->mnemonic, req->mach);
+			mods, req->mnemonic, req->mach);
 	      enc_err_fatal = true;
 	      return false;
 	    }
@@ -1075,11 +1131,15 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		  }
 		else if (((d->mod_lo & mm_lo) | (d->mod_hi & mm_hi)) != 0)
 		  {
+		    char mods[128];
+
+		    if (!cuda_varying_mods (insn, fields, mv_lo, mv_hi, mods,
+					    sizeof mods))
+		      strcpy (mods, insn->mods != NULL ? insn->mods : "?");
 		    snprintf (enc_err, sizeof (enc_err),
 			      "modifier '%s' is not modelled for `%s' on sm_%u; "
 			      "refusing to emit a different instruction",
-			      insn->mods != NULL ? insn->mods : "?",
-			      req->mnemonic, req->mach);
+			      mods, req->mnemonic, req->mach);
 		    enc_err_fatal = true;
 		    return false;
 		  }
@@ -1155,7 +1215,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
   const struct cuda_enc_insn *chosen = NULL;
   bool found = false, ambiguous = false, best_confirmed = false;
   struct cuda_suffixes suf;
-  char mbuf[64], form[CUDA_MAX_FORM];
+  char mbuf[64], form[CUDA_MAX_FORM], formkey[CUDA_MAX_FORM];
   char *tokens[CUDA_MAX_TOKEN];
   unsigned int ntok;
   const char *suf_err = NULL;
@@ -1178,7 +1238,10 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 
   /* The printed form of an instruction is the contract between the
      disassembler and the assembler: it is the mnemonic the source spells,
-     and the corpus is grouped by it.  */
+     and the corpus is grouped by it.  The corpus is grouped by the
+     printed form AND the shape of the row's operand list, so the key
+     the encoder looks the facts up by has both: the printed form and the
+     row's structural discriminator.  */
   cuda_upper (form, sizeof form, req->mnemonic);
 
   ntok = cuda_split_mnemonic (req->mnemonic, mbuf, sizeof mbuf, tokens,
@@ -1205,6 +1268,12 @@ cuda_encode_insn (const struct cuda_insn_request *req,
       suf_tokens = cuda_suffix_tokens (insn->mnemonic, tokens, ntok);
       if (suf_tokens == NULL)
 	continue;
+      /* The key the corpus facts of this row are grouped by: the printed
+	 form of the instruction and the shape of the row's operand list.
+	 Two rows can print the same form, and the shape of their operand
+	 lists says which of them the facts belong to.  */
+      snprintf (formkey, sizeof formkey, "%s{%s}", form,
+		insn->disc != NULL ? insn->disc : "");
       /* A row may declare more operand groups than the source spells: the
 	 printer folds a trailing implicit PT predicate, and some rows carry
 	 both a guard group and a predicate group.  encode_one fills only a
@@ -1254,7 +1323,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	  continue;
 	}
       saw_suffix_parsed = true;
-      if (!encode_one (req, family, fields, groups, insn, &suf, form,
+      if (!encode_one (req, family, fields, groups, insn, &suf, formkey,
 		       &lo, &hi, &cost, &crel, &cnrel))
 	{
 	  if (enc_err_fatal)
@@ -1269,7 +1338,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
       /* The corpus knows this row in this printed form.  A row it does
 	 not know is never preferred over one it does: the printed form is
 	 what tells the two apart, not the individual suffixes.  */
-      confirmed = cuda_form_known (insn, form);
+      confirmed = cuda_form_known (insn, formkey);
       if (found)
 	{
 	  if (confirmed != best_confirmed)

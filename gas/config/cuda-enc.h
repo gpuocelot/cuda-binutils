@@ -41,6 +41,11 @@ struct cuda_enc_insn
   const char *mnemonic;
   const char *name;
   const char *mods;		/* "name@bit,..." for kind-8 modifier fields */
+  /* The structural discriminator of the row: the shape of its operand
+     list ("4:gpr,gpr,gpr,gpr").  The corpus facts are grouped by the
+     printed form and this discriminator, and the encoder looks them up
+     by the same key.  */
+  const char *disc;
 };
 
 /* What the corpus says about one printed form of one encoding row.
