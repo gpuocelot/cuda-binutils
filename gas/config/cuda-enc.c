@@ -32,6 +32,60 @@
 static char enc_err[192];
 static bool enc_err_fatal;
 
+/* Set by encode_one when a `.reuse' operand landed on a field that has no
+   reuse slot, so that the final diagnostic can say so.  */
+static bool enc_reuse_unfit;
+
+/* The operand-reuse flags of the Volta+ control word (bits 105..127; see
+   nvbinutils/docs/spec-control.md, field "reuse" at 17..20 of the word).
+   Bits 122, 123 and 124 mark the register whose 8-bit field starts at bit
+   24, 32 and 64.  Measured: 2660 of 2660 corpus instructions (sm_70 ..
+   sm_90a) that set a reuse bit or print `.reuse' agree with this table;
+   bit 125 is never set.  The disassembler prints `.reuse' from the same
+   table (opcodes/cuda-dis.c, cuda_volta_reuse).
+
+   How the assembler sets these bits:
+     - `.control 0x...' supplies all 23 control bits, the reuse field
+       included, exactly as given;
+     - a `.reuse' suffix on a register operand sets the one reuse bit of
+       that register's field, on top of whatever `.control' supplied.
+   Nothing else sets them: without `.control' and without `.reuse' the
+   field is zero, and a `.reuse' on a field that has no reuse slot is
+   refused.  So the suffix maps to one bit, deterministically, and the
+   control word is still never invented.  */
+
+static const struct
+{
+  uint8_t field_lo;
+  uint8_t reuse_bit;
+} cuda_volta_reuse[] =
+{
+  { 24, 122 },
+  { 32, 123 },
+  { 64, 124 },
+};
+
+/* The reuse bit of a register group, or -1 when it has none.  */
+
+static int
+cuda_reuse_bit (const struct cuda_enc_field *fields,
+		const struct cuda_enc_insn *insn,
+		const struct cuda_enc_group *grp)
+{
+  const struct cuda_enc_field *f;
+  unsigned int k;
+
+  if (grp->kind != K_GPR || grp->nf != 1)
+    return -1;
+  f = &fields[insn->first_field + grp->fidx[0]];
+  if (f->kind != K_GPR || f->width != 8)
+    return -1;
+  for (k = 0; k < sizeof cuda_volta_reuse / sizeof cuda_volta_reuse[0]; k++)
+    if (f->lo == cuda_volta_reuse[k].field_lo)
+      return cuda_volta_reuse[k].reuse_bit;
+  return -1;
+}
+
 /* True when the request carries an operand of KIND.  */
 
 static bool
@@ -727,6 +781,18 @@ encode_one (const struct cuda_insn_request *req, const char *family,
   int neg;
   const struct cuda_enc_default *d;
   bool wide = cuda_cbank_wide (insn);
+  /* The reuse bits the `.reuse' suffixes of the source set (bits 64..127
+     of the word, i.e. the high word).  */
+  uint64_t reuse_hi = 0;
+  /* The source leaves out the row's predicate pair, which the printer does
+     when both are PT (CUDA_ENC_F_OMIT_PT_PAIR): the source has exactly two
+     operands fewer than the row has groups.  A constant-bank source is
+     not taken this way: its printer (opcodes/cuda-dis.c,
+     cuda_print_const_form) leaves out the second predicate even when it
+     is not PT, so the text would not say what the pair is.  */
+  bool omit_pair = ((insn->flags & CUDA_ENC_F_OMIT_PT_PAIR) != 0
+		    && !cuda_has_operand_kind (req, CUDA_OP_CBANK)
+		    && req->nops + 2 == insn->nops);
 
   *nrelout = 0;
   lo = insn->opcode & 0xfff;
@@ -739,6 +805,16 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       const struct cuda_enc_group *grp = &groups[insn->first_group + g];
       const struct cuda_operand *op;
 
+      if (omit_pair && grp->kind == K_PRED)
+	{
+	  for (i = 0; i < grp->nf; i++)
+	    {
+	      const struct cuda_enc_field *f
+		= &fields[insn->first_field + grp->fidx[i]];
+	      put_bits (&lo, &hi, f->lo, f->width, 7);
+	    }
+	  continue;
+	}
       if (grp->kind == K_GUARD)
 	{
 	  for (i = 0; i < grp->nf; i++)
@@ -1005,7 +1081,19 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	}
       else
 	{
-	  /* Plain GPR/UGPR group.  */
+	  /* Plain GPR/UGPR group.  A `.reuse' on the register sets the
+	     reuse bit of its field; a field without one refuses it.  */
+	  if (op->flags & CUDA_OPF_REUSE)
+	    {
+	      int bit = cuda_reuse_bit (fields, insn, grp);
+
+	      if (bit < 0)
+		{
+		  enc_reuse_unfit = true;
+		  return false;
+		}
+	      reuse_hi |= (uint64_t) 1 << (bit - 64);
+	    }
 	  for (i = 0; i < grp->nf; i++)
 	    {
 	      const struct cuda_enc_field *f
@@ -1192,6 +1280,8 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       hi &= ~((((uint64_t) 1 << 23) - 1) << (105 - 64));
       hi |= (req->control & (((uint64_t) 1 << 23) - 1)) << (105 - 64);
     }
+  /* The `.reuse' suffixes add their bits to whatever `.control' gave.  */
+  hi |= reuse_hi;
 
   *out_lo = lo;
   *out_hi = hi;
@@ -1225,6 +1315,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
   res->len = 0;
   res->nrelocs = 0;
   enc_err_fatal = false;
+  enc_reuse_unfit = false;
   family = family_for_mach (req->mach, &fields, &groups, &insns, &count);
   if (family == NULL)
     {
@@ -1381,6 +1472,12 @@ cuda_encode_insn (const struct cuda_insn_request *req,
       }
       if (saw_suffix_error && !saw_suffix_parsed)
 	;			/* the diagnostic is already in enc_err */
+      else if (enc_reuse_unfit)
+	snprintf (enc_err, sizeof (enc_err),
+		  "`.reuse' in `%s' names a register whose field has no "
+		  "reuse slot on sm_%u (only the fields at bits 24, 32 and "
+		  "64 have one); refusing to drop it",
+		  req->mnemonic, req->mach);
       else if (saw_suffix_unfit)
 	snprintf (enc_err, sizeof (enc_err),
 		  "modifier suffix in `%s' cannot be expressed by any "

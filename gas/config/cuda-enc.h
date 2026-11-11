@@ -117,5 +117,10 @@ extern const unsigned int cuda_enc_forms_count;
 /* Row flags.  */
 #define CUDA_ENC_F_BRANCH     1	/* PC-relative branch immediate */
 #define CUDA_ENC_F_IMPLICIT_PT 2	/* printer omits the PT predicate */
+/* The printer leaves out the row's two predicate groups when both are PT
+   (an IADD3 prints as `IADD3 Rd, Ra, Sb, Rc'): a source with two operands
+   fewer than the row has groups means PT, PT.  The rule is
+   nvbinutils/enc/volta.py:_OMITTED_PT_PAIR.  */
+#define CUDA_ENC_F_OMIT_PT_PAIR 4
 
 #endif
