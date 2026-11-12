@@ -537,6 +537,9 @@ static const struct
 } cuda_suffix_map[] =
 {
   { "E", "e", 1 },
+  /* -M lossless writes TTUOPEN.NOE when e_HI is zero; bare
+     TTUOPEN remains ambiguous and is refused by the form facts.  */
+  { "NOE", "e", 0 },
   { "EX", "e", 1 },
   { "EF", "cop", 0 },
   { "EL", "cop", 2 },
