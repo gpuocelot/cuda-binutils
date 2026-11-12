@@ -1585,14 +1585,27 @@ md_assemble (char *str)
 	}
       /* A complemented predicate is the negated form LOP3.LUT prints as
 	 its last operand; the encoder has a field for it (bit 90) and
-	 refuses the instruction if the row cannot express it.  Every other
-	 unary modifier is still not modelled.  */
+	 refuses the instruction if the row cannot express it.  A negated
+	 source ("-Rn") is a bit of the source's field: the encoder fills
+	 it when the row has that bit, and refuses the instruction when it
+	 does not.  Every other unary modifier is still not modelled.  */
       if ((req.ops[i].flags & (CUDA_OPF_NEGATE | CUDA_OPF_COMPLEMENT
 			       | CUDA_OPF_ABSOLUTE)) != 0
 	  && !(req.ops[i].kind == CUDA_OP_PRED
 	       && (req.ops[i].flags & CUDA_OPF_COMPLEMENT) != 0
 	       && (req.ops[i].flags & (CUDA_OPF_NEGATE | CUDA_OPF_ABSOLUTE))
-		  == 0))
+		  == 0)
+	  && (req.ops[i].flags & (CUDA_OPF_COMPLEMENT | CUDA_OPF_ABSOLUTE))
+	     == 0)
+	{
+	  /* A negated source: the encoder decides.  */
+	}
+      else if ((req.ops[i].flags & (CUDA_OPF_NEGATE | CUDA_OPF_COMPLEMENT
+				    | CUDA_OPF_ABSOLUTE)) != 0
+	       && !(req.ops[i].kind == CUDA_OP_PRED
+		    && (req.ops[i].flags & CUDA_OPF_COMPLEMENT) != 0
+		    && (req.ops[i].flags & (CUDA_OPF_NEGATE | CUDA_OPF_ABSOLUTE))
+		       == 0))
 	{
 	  as_bad (_("unary modifier on operand %u is not supported by the "
 		    "SASS encoder yet"), i + 1);

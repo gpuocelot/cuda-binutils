@@ -17,6 +17,7 @@
 #include <strings.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <ctype.h>
 
 /* Field kinds in the generated tables (the decoder's numbering).  */
 #define K_GUARD		1
@@ -41,6 +42,11 @@ static bool enc_err_fatal;
 /* Set by encode_one when a `.reuse' operand landed on a field that has no
    reuse slot, so that the final diagnostic can say so.  */
 static bool enc_reuse_unfit;
+
+/* Set by encode_one when a negated source ("-Rn") landed on a row that
+   has no negation bit for that source, so that the final diagnostic can
+   name the modifier.  */
+static bool enc_neg_unfit;
 
 /* The operand-reuse flags of the Volta+ control word (bits 105..127; see
    nvbinutils/docs/spec-control.md, field "reuse" at 17..20 of the word).
@@ -92,8 +98,65 @@ cuda_reuse_bit (const struct cuda_enc_field *fields,
   return -1;
 }
 
-/* True when the request carries an operand of KIND.  */
+/* The negation bit of the source in group G, as the generator recorded
+   it: the modifier names of the row end with ";neg=<group>:<field>@<bit>
+   ,...".  The field index within the row, or -1 when the row has no
+   negation bit for that source.  */
 
+static int
+cuda_neg_field (const struct cuda_enc_insn *insn,
+		const struct cuda_enc_field *fields, unsigned int g)
+{
+  const char *p;
+  unsigned int i;
+
+  if (insn->mods == NULL)
+    return -1;
+  p = strstr (insn->mods, ";neg=");
+  if (p == NULL)
+    return -1;
+  p += 5;
+  while (*p != '\0' && *p != ',')
+    {
+      unsigned int grp = 0;
+      const char *name;
+      size_t len;
+
+      if (!isdigit ((unsigned char) *p))
+	return -1;
+      while (isdigit ((unsigned char) *p))
+	grp = grp * 10 + (unsigned int) (*p++ - '0');
+      if (*p != ':')
+	return -1;
+      p++;
+      name = p;
+      while (*p != '\0' && *p != '@' && *p != ',')
+	p++;
+      len = (size_t) (p - name);
+      if (*p != '@')
+	return -1;
+      if (grp == g)
+	{
+	  for (i = 0; i < insn->nfields; i++)
+	    {
+	      const struct cuda_enc_field *f
+		= &fields[insn->first_field + i];
+
+	      if (f->name != NULL && strlen (f->name) == len
+		  && strncmp (f->name, name, len) == 0)
+		return (int) i;
+	    }
+	  return -1;
+	}
+      while (*p != '\0' && *p != ',')
+	p++;
+      if (*p == ',')
+	p++;
+    }
+  return -1;
+}
+
+/* True when the request carries an operand of KIND.  */
 static bool
 cuda_has_operand_kind (const struct cuda_insn_request *req,
 		       enum cuda_operand_kind kind)
@@ -932,6 +995,9 @@ encode_one (const struct cuda_insn_request *req, const char *family,
   /* The reuse bits the `.reuse' suffixes of the source set (bits 64..127
      of the word, i.e. the high word).  */
   uint64_t reuse_hi = 0;
+  /* The negation bits the source states ("-Rn"): the corpus does not
+     fill them, the source does.  */
+  uint64_t neg_lo = 0, neg_hi = 0;
   /* The source leaves out the row's predicate pair, which the printer does
      when both are PT (CUDA_ENC_F_OMIT_PT_PAIR): the source has exactly two
      operands fewer than the row has groups.  A constant-bank source is
@@ -1267,6 +1333,40 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		}
 	      reuse_hi |= (uint64_t) 1 << (bit - 64);
 	    }
+	  /* A source the printer writes as "-Rn" has a negation bit in the
+	     encoding.  The source states it, so the bit is filled from the
+	     source and the corpus does not fill it.  A source with no
+	     negation bit in the row cannot express a negation: the row
+	     refuses the instruction.  */
+	  {
+	    int fi = cuda_neg_field (insn, fields, g);
+
+	    if (fi >= 0)
+	      {
+		const struct cuda_enc_field *f
+		  = &fields[insn->first_field + fi];
+		unsigned int b;
+
+		put_bits (&lo, &hi, f->lo, f->width,
+			  (op->flags & CUDA_OPF_NEGATE) ? 1 : 0);
+		for (b = 0; b < f->width; b++)
+		  {
+		    unsigned int pos = f->lo + b;
+
+		    if (pos < 64)
+		      neg_lo |= (uint64_t) 1 << pos;
+		    else
+		      neg_hi |= (uint64_t) 1 << (pos - 64);
+		  }
+	      }
+	    else if (op->flags & CUDA_OPF_NEGATE)
+	      {
+		/* The row has no negation bit for this source: it cannot
+		   express the modifier.  Another row may.  */
+		enc_neg_unfit = true;
+		return false;
+	      }
+	  }
 	  for (i = 0; i < grp->nf; i++)
 	    {
 	      const struct cuda_enc_field *f
@@ -1332,10 +1432,10 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	     modifier bits) have one value in this form; the modifier bits
 	     that still differ between its instances are named, and such a
 	     form is refused rather than guessed.  */
-	  uint64_t mm_lo = f->mask_lo & ~suf_lo & ~cbank_lo;
-	  uint64_t mm_hi = f->mask_hi & ~suf_hi & ~cbank_hi;
-	  uint64_t mv_lo = f->modvar_lo & ~suf_lo;
-	  uint64_t mv_hi = f->modvar_hi & ~suf_hi;
+	  uint64_t mm_lo = f->mask_lo & ~suf_lo & ~cbank_lo & ~neg_lo;
+	  uint64_t mm_hi = f->mask_hi & ~suf_hi & ~cbank_hi & ~neg_hi;
+	  uint64_t mv_lo = f->modvar_lo & ~suf_lo & ~neg_lo;
+	  uint64_t mv_hi = f->modvar_hi & ~suf_hi & ~neg_hi;
 
 	  if ((mv_lo | mv_hi) != 0
 	      && (((f->value_lo & mv_lo) | (f->value_hi & mv_hi)) != 0))
@@ -1357,8 +1457,8 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	}
       else if (d != NULL)
 	{
-	  uint64_t mask_lo = d->mask_lo & ~suf_lo & ~cbank_lo;
-	  uint64_t mask_hi = d->mask_hi & ~suf_hi & ~cbank_hi;
+	  uint64_t mask_lo = d->mask_lo & ~suf_lo & ~cbank_lo & ~neg_lo;
+	  uint64_t mask_hi = d->mask_hi & ~suf_hi & ~cbank_hi & ~neg_hi;
 
 	  lo = (lo & ~mask_lo) | (d->value_lo & mask_lo);
 	  hi = (hi & ~mask_hi) | (d->value_hi & mask_hi);
@@ -1377,13 +1477,13 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		 suffix for them), so refuse rather than emit a different
 		 instruction.  */
 	  {
-	    uint64_t mm_lo = d->modmask_lo & ~suf_lo & ~cbank_lo;
-	    uint64_t mm_hi = d->modmask_hi & ~suf_hi & ~cbank_hi;
+	    uint64_t mm_lo = d->modmask_lo & ~suf_lo & ~cbank_lo & ~neg_lo;
+	    uint64_t mm_hi = d->modmask_hi & ~suf_hi & ~cbank_hi & ~neg_hi;
 
 	    if ((mm_lo | mm_hi) != 0)
 	      {
-		uint64_t mv_lo = d->modvar_lo & ~suf_lo;
-		uint64_t mv_hi = d->modvar_hi & ~suf_hi;
+		uint64_t mv_lo = d->modvar_lo & ~suf_lo & ~neg_lo;
+		uint64_t mv_hi = d->modvar_hi & ~suf_hi & ~neg_hi;
 
 		if ((mv_lo | mv_hi) == 0)
 		  {
@@ -1489,6 +1589,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
   res->nrelocs = 0;
   enc_err_fatal = false;
   enc_reuse_unfit = false;
+  enc_neg_unfit = false;
   family = family_for_mach (req->mach, &fields, &groups, &insns, &count);
   if (family == NULL)
     {
@@ -1651,6 +1752,11 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 		  "reuse slot on sm_%u (only the fields at bits 24, 32 and "
 		  "64 have one); refusing to drop it",
 		  req->mnemonic, req->mach);
+      else if (enc_neg_unfit)
+	snprintf (enc_err, sizeof (enc_err),
+		  "the negation of an operand of `%s' is not modelled by any "
+		  "encoding row for its operand form on sm_%u; refusing to "
+		  "drop it", req->mnemonic, req->mach);
       else if (saw_suffix_unfit)
 	snprintf (enc_err, sizeof (enc_err),
 		  "modifier suffix in `%s' cannot be expressed by any "
