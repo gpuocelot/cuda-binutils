@@ -3240,11 +3240,14 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
      when it is not PT.  The placement is a fact of the corpus (481 of 481
      sm_80 LOP3.LUT with a predicate destination); the encoding header
      does not state the printed order.  */
-  /* ATOM and ATOMG print their predicate destination Pu first too, and
-     always (the header's short encoder takes it as a parameter): "ATOM.E.
-     CAS.STRONG.GPU PT, R5, [R8], R4, R5" (sm_80 corpus, 946 lines over
-     sm_75..sm_90).  */
-  bool atom_pu = (strncmp (insn->mnemonic, "ATOM", 4) == 0
+  /* ATOM, ATOMG and SHFL print their predicate destination Pu first too,
+     and always (the header's short encoder takes it as a parameter):
+     "ATOM.E.CAS.STRONG.GPU PT, R5, [R8], R4, R5" (946 lines over
+     sm_75..sm_90), "SHFL.IDX PT, R2, R3, 0x1, 0x1f" (540).  VOTE, whose
+     Pu is a parameter too, prints it after Rd ("VOTE.ANY R0, PT, P1"):
+     the placement is the corpus's, per instruction.  */
+  bool atom_pu = ((strncmp (insn->mnemonic, "ATOM", 4) == 0
+		   || strncmp (insn->mnemonic, "SHFL", 4) == 0)
 		  && cuda_table_marks_preds (table));
 
   if (atom_pu)
