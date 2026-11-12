@@ -811,6 +811,21 @@ cuda_form_known (const struct cuda_enc_insn *insn, const char *form)
   return cuda_find_form (insn, form) != NULL;
 }
 
+/* A suffix the suffix table does not know is still a printed form the
+   corpus may know for this row: the form's facts then pin every modifier
+   bit (and refuse one that varies between its instances), so the
+   spelling needs no table entry of its own.  SUF is reset to "no
+   suffixes"; the form facts do the work.  */
+static bool
+cuda_form_suffixes (const struct cuda_enc_insn *insn, const char *formkey,
+		    struct cuda_suffixes *suf)
+{
+  if (!cuda_form_known (insn, formkey))
+    return false;
+  memset (suf, 0, sizeof *suf);
+  return true;
+}
+
 /* The names of the modifier fields whose bits are in VAR: "name@bit,..."
    for every modifier field of the row that the bits touch.  A refusal
    has to name the bits it cannot model, and the row's modifier list
@@ -1088,13 +1103,19 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       const struct cuda_enc_group *grp = &groups[insn->first_group + g];
       const struct cuda_operand *op;
 
-      if (omit_pair && grp->kind == K_PRED)
+      if (grp->kind == K_PRED
+	  && (omit_pair
+	      || ((insn->flags & CUDA_ENC_F_OPTIONAL_PT) != 0
+		  && (opidx >= req->nops
+		      || req->ops[opidx].kind != CUDA_OP_PRED))))
 	{
+	  /* PT, and a negation bit in the group is clear.  */
 	  for (i = 0; i < grp->nf; i++)
 	    {
 	      const struct cuda_enc_field *f
 		= &fields[insn->first_field + grp->fidx[i]];
-	      put_bits (&lo, &hi, f->lo, f->width, 7);
+	      put_bits (&lo, &hi, f->lo, f->width,
+			f->kind == K_NEGPRED ? 0 : 7);
 	    }
 	  continue;
 	}
@@ -1797,7 +1818,8 @@ cuda_encode_insn (const struct cuda_insn_request *req,
       memset (&suf, 0, sizeof suf);
       if (!parse_suffixes (insn->mnemonic, suf_tokens,
 			   (unsigned int) (tokens + ntok - suf_tokens), &suf,
-			   &suf_err))
+			   &suf_err)
+	  && !cuda_form_suffixes (insn, formkey, &suf))
 	{
 	  /* A suffix the encoder cannot model: fail closed instead of
 	     dropping it.  */

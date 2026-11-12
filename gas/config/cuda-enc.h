@@ -122,5 +122,10 @@ extern const unsigned int cuda_enc_forms_count;
    fewer than the row has groups means PT, PT.  The rule is
    nvbinutils/enc/volta.py:_OMITTED_PT_PAIR.  */
 #define CUDA_ENC_F_OMIT_PT_PAIR 4
+/* The printer leaves out a predicate of the row that is PT (ga10x IADD3
+   carry-outs, LOP3.LUT Pu, R2UR, BREAK): a predicate group the source
+   does not spell is PT.  The rule is
+   nvbinutils/enc/volta.py:_OPTIONAL_PT_FAMILY.  */
+#define CUDA_ENC_F_OPTIONAL_PT 8
 
 #endif
