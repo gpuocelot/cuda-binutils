@@ -36,6 +36,18 @@
 #define K_F32		10
 #define K_F16		11
 
+/* The barrier mode of a BAR.SYNCALL: the value NVIDIA's headers give the
+   SYNCALL keyword (GA10X_KEYWORD_BARSYNCALL_SYNCALL, and the same in the
+   gv10x and tu10x headers).  It is the Pq field of the row, at bits
+   77..79.  */
+#define CUDA_BAR_SYNCALL_MODE 4
+
+/* The cond field of a branch, at bits 33:32 (NVIDIA's Volta+ headers:
+   GA10X_SET_FIELD_BITS_2_33_32_cond_LO, and the same in the gv10x and
+   tu10x headers).  */
+#define CUDA_BRANCH_COND_LO 32
+#define CUDA_BRANCH_COND_WIDTH 2
+
 static char enc_err[512];
 static bool enc_err_fatal;
 
@@ -1123,6 +1135,17 @@ parse_suffixes (const char *prefix, char *tokens[], unsigned int ntok,
 	  continue;
 	}
 
+      /* The kind of a branch (the cond field of the encoding, bits
+	 33:32) is read from the mnemonic itself, in cuda_encode_insn: the
+	 ".U", ".DIV" and ".CONV" of a BRA are not modifier suffixes of a
+	 field but the value of that field.  They are not suffixes of this
+	 row, so they are not looked up in the suffix table.  */
+      if (strcasecmp (prefix, "bra") == 0
+	  && (strcasecmp (token, "U") == 0
+	      || strcasecmp (token, "DIV") == 0
+	      || strcasecmp (token, "CONV") == 0))
+	continue;
+
       /* IMAD.MOV/.SHL/.IADD are operand-value aliases: the operands
 	 already carry RZ / the constant, so nothing is written here.  */
       if (imad
@@ -1265,7 +1288,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	    const struct cuda_enc_field *fields,
 	    const struct cuda_enc_group *groups,
 	    const struct cuda_enc_insn *insn,
-	    const struct cuda_suffixes *suf, const char *form,
+	    const struct cuda_suffixes *suf, const char *form, int cond,
 	    uint64_t *out_lo,
 	    uint64_t *out_hi, unsigned int *cost,
 	    struct cuda_reloc_request *relout, unsigned int *nrelout)
@@ -1366,14 +1389,19 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       if (opidx >= req->nops)
 	{
 	  /* BAR.SYNCALL has no operands: the barrier id and the count are
-	     both zero.  */
+	     both zero.  Its barrier mode is the SYNCALL keyword, which
+	     NVIDIA's headers give the value 4
+	     (GA10X_KEYWORD_BARSYNCALL_SYNCALL, and the same in the gv10x
+	     and tu10x headers); it is the Pq field of the row at bits
+	     77..79, so the word of the barrier carries bit 79.  */
 	  if (suf->syncall)
 	    {
 	      for (i = 0; i < grp->nf; i++)
 		{
 		  const struct cuda_enc_field *f
 		    = &fields[insn->first_field + grp->fidx[i]];
-		  put_bits (&lo, &hi, f->lo, f->width, 0);
+		  put_bits (&lo, &hi, f->lo, f->width,
+			    f->kind == K_PRED ? CUDA_BAR_SYNCALL_MODE : 0);
 		}
 	      continue;
 	    }
@@ -1997,6 +2025,35 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       hi = (hi & ~d->implmask_hi) | (d->implval_hi & d->implmask_hi);
     }
 
+  /* The cond field of a branch (bits 33:32).  The printed form of a BRA
+     names it: "BRA" is NOCOND (0), "BRA.U" is U (1), "BRA.DIV" is DIV
+     (2) and "BRA.CONV" is CONV (3), and the disassembler prints those
+     suffixes from that very field.  The source therefore fills it, and
+     the value is applied after the corpus facts: they describe the same
+     printed form and agree with it.
+
+     COND is the value the source names (-1 when it names none).  Only a
+     BRA row may take it: every other row holds an operand or an
+     immediate at bits 32..33, and writing a cond there would be a
+     different instruction.  A row that is a plain BRA covers all four
+     kinds of branch (they share the opcode and the fixed bits), so a
+     source that names no kind is a NOCOND branch.  */
+  if (cond >= 0)
+    {
+      if (strncmp (insn->name, "BRA", 3) != 0)
+	{
+	  snprintf (enc_err, sizeof (enc_err),
+		    "the kind of a branch is only modelled for BRA; `%s' is "
+		    "not a BRA row", req->mnemonic);
+	  enc_err_fatal = true;
+	  return false;
+	}
+      put_bits (&lo, &hi, CUDA_BRANCH_COND_LO, CUDA_BRANCH_COND_WIDTH,
+		(uint64_t) cond);
+    }
+  else if (strcmp (insn->name, "BRA") == 0)
+    put_bits (&lo, &hi, CUDA_BRANCH_COND_LO, CUDA_BRANCH_COND_WIDTH, 0);
+
   /* Control/scheduling word.  Gas has no scheduler: encode only what the
      caller supplied, zero otherwise.  */
   if (req->has_control)
@@ -2028,12 +2085,16 @@ cuda_encode_insn (const struct cuda_insn_request *req,
   unsigned int best_cost = 0;
   const struct cuda_enc_insn *chosen = NULL;
   bool found = false, ambiguous = false, best_confirmed = false;
+  /* A candidate whose source slot did not hold: a row that may leave a
+     predicate out shifts the operands of the operand list.  */
+  bool best_weak = false;
   const struct cuda_enc_insn *tied = NULL;
   char tied_key[CUDA_MAX_FORM], best_key[CUDA_MAX_FORM];
   struct cuda_suffixes suf;
   char mbuf[64], form[CUDA_MAX_FORM], formkey[CUDA_MAX_FORM];
   char *tokens[CUDA_MAX_TOKEN];
   unsigned int ntok;
+  int cond;
   const char *suf_err = NULL;
   bool saw_suffix_unfit = false, saw_suffix_error = false;
   bool saw_suffix_parsed = false;
@@ -2073,12 +2134,29 @@ cuda_encode_insn (const struct cuda_insn_request *req,
       return false;
     }
 
+  /* The kind of a branch: the cond field of the encoding (bits 33:32)
+     says whether the branch is a uniform, a divergent or a convergent
+     one.  The disassembler prints it as the ".U", ".DIV" and ".CONV"
+     of a BRA, so the printed form names the value and the source fills
+     the field.  No other instruction has such a suffix.  */
+  cond = -1;
+  if (ntok >= 2 && strcasecmp (tokens[0], "bra") == 0)
+    {
+      if (strcasecmp (tokens[1], "u") == 0)
+	cond = 1;
+      else if (strcasecmp (tokens[1], "div") == 0)
+	cond = 2;
+      else if (strcasecmp (tokens[1], "conv") == 0)
+	cond = 3;
+    }
+
   for (i = 0; i < count; i++)
     {
       const struct cuda_enc_insn *insn = &insns[i];
       char **suf_tokens;
       unsigned int cost;
       bool confirmed;
+      bool weak = false;
 
       /* The row's mnemonic may name the instruction outright ("LOP3.LUT",
 	 "ATOM.CAS"); what is left of the source mnemonic are the modifier
@@ -2111,9 +2189,17 @@ cuda_encode_insn (const struct cuda_insn_request *req,
       }
       /* A row with a source that has no field group, at a fixed printed
 	 slot: "|c2" (IMAD_RCR prints c[] third), "|c3" (IMAD_RRC prints it
-	 last), "|u2"/"|u3" (the uniform register of IMAD_RUR/IMAD_RRU).
-	 The shape of the operand list alone cannot tell these rows apart;
-	 the slot and its kind can (nvbinutils/enc/volta.py:cbank_slot).  */
+	 last), "|u2"/"|u3" (the uniform register of IMAD_RUR/IMAD_RRU),
+	 "|c1"/"|u1" (the source of a MOV), "|c2"/"|u2" (the source of an
+	 IADD3, a LEA or an ISETP).  The shape of the operand list alone
+	 cannot tell these rows apart; the kind of the source and its slot
+	 can (nvbinutils/enc/volta.py:cbank_slot, hidden_source_slot).
+
+	 The kind of the source is what the printed form says: a
+	 "c[bank][offset]" or a "URn".  The slot says where the source sits
+	 in the operand list, which is fixed only when the row prints all
+	 its operands: a row that may leave a predicate out shifts the
+	 operands, and then the kind alone decides.  */
       if (insn->disc != NULL)
 	{
 	  const char *cb = strchr (insn->disc, '|');
@@ -2123,9 +2209,22 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	      unsigned int slot = (unsigned int) (cb[2] - '0');
 	      enum cuda_operand_kind want
 		= cb[1] == 'c' ? CUDA_OP_CBANK : CUDA_OP_UGPR;
+	      unsigned int oi, n = 0;
 
+	      /* The source the row takes is not spelled out in the encoding: the
+	         printed form says which it is (a "c[bank][offset]" or a "URn"),
+	         and a row that takes another kind of source is not a candidate.  */
+	      for (oi = 0; oi < req->nops; oi++)
+	      	if (req->ops[oi].kind == want)
+	      	  n++;
+	      if (n == 0)
+	        continue;
+	      /* The slot of the source in the operand list is fixed only when the
+	         row prints all its operands: a row that may leave a predicate out
+	         shifts them.  Such a row is a candidate, but a weaker one than a
+	         row whose slot holds.  */
 	      if (slot >= req->nops || req->ops[slot].kind != want)
-		continue;
+	        weak = true;
 	    }
 	}
       /* A MEMDESC form needs descriptor operands; without them the
@@ -2165,7 +2264,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	  continue;
 	}
       saw_suffix_parsed = true;
-      if (!encode_one (req, family, fields, groups, insn, &suf, formkey,
+      if (!encode_one (req, family, fields, groups, insn, &suf, formkey, cond,
 		       &lo, &hi, &cost, &crel, &cnrel))
 	{
 	  if (enc_err_fatal)
@@ -2187,6 +2286,11 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	    {
 	      if (!confirmed)
 		continue;
+	    }
+	  else if (weak != best_weak)
+	    {
+	      if (weak)
+	        continue;
 	    }
 	  else if (cost <= best_cost)
 	    {
@@ -2211,6 +2315,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
       found = true;
       ambiguous = false;
       best_confirmed = confirmed;
+	      best_weak = weak;
       snprintf (best_key, sizeof best_key, "%s", formkey);
     }
 
@@ -2295,14 +2400,18 @@ cuda_encode_insn (const struct cuda_insn_request *req,
       if (!req->has_bra32)
 	{
 	  snprintf (enc_err, sizeof (enc_err),
-		    "branch base bit is not modelled; add .bra32 0 or .bra32 1");
+		    "the branch base bit is not modelled; add .bra32 0 or "
+		    ".bra32 1");
 	  *err = enc_err;
 	  return false;
 	}
-      if (req->bra32)
-	best_lo |= (uint64_t) 1 << 32;
-      else
-	best_lo &= ~((uint64_t) 1 << 32);
+      /* The value of .bra32 sets no bit: the Volta+ branch encoding has
+	 no base bit.  Bit 32 of a branch is the low bit of its cond field
+	 (bits 33:32, NOCOND 0, U 1, DIV 2, CONV 3), which the printed form
+	 of the branch names ("BRA", "BRA.U", "BRA.DIV", "BRA.CONV") and
+	 which encode_one fills from the source.  Writing the base bit
+	 there would turn a plain BRA into a uniform one, which is a
+	 different instruction.  */
     }
 
   if (ambiguous)
