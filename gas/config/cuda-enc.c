@@ -811,6 +811,22 @@ cuda_put_ur_address (const struct cuda_insn_request *req,
   return true;
 }
 
+/* True when the dotted mnemonic M has the suffix token TOK.  */
+static bool
+cuda_has_token (const char *m, const char *tok)
+{
+  size_t n = strlen (tok);
+  const char *p = m;
+
+  while ((p = strchr (p, '.')) != NULL)
+    {
+      p++;
+      if (strncasecmp (p, tok, n) == 0 && (p[n] == '.' || p[n] == '\0'))
+	return true;
+    }
+  return false;
+}
+
 static bool
 mnemonic_is_setp (const char *m)
 {
@@ -1591,8 +1607,22 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		  = &fields[insn->first_field + fi];
 		unsigned int b;
 
+		/* In an extended-precision add (a ".X" in the printed
+		   form) the same bit inverts the source, and NVIDIA prints
+		   it "~Rn" (IMAD.X ... ~R3 and IADD3.X ... ~R11 are bit 75 in
+		   the corpus, as "-R0" is in IMAD.MOV); elsewhere it
+		   negates, "-Rn".  */
+		bool ext = cuda_has_token (req->mnemonic, "X");
+		unsigned int want = ext ? CUDA_OPF_COMPLEMENT : CUDA_OPF_NEGATE;
+		unsigned int other = ext ? CUDA_OPF_NEGATE : CUDA_OPF_COMPLEMENT;
+
+		if (op->flags & other)
+		  {
+		    enc_neg_unfit = true;
+		    return false;
+		  }
 		put_bits (&lo, &hi, f->lo, f->width,
-			  (op->flags & CUDA_OPF_NEGATE) ? 1 : 0);
+			  (op->flags & want) ? 1 : 0);
 		for (b = 0; b < f->width; b++)
 		  {
 		    unsigned int pos = f->lo + b;
@@ -1603,7 +1633,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		      neg_hi |= (uint64_t) 1 << (pos - 64);
 		  }
 	      }
-	    else if (op->flags & CUDA_OPF_NEGATE)
+	    else if (op->flags & (CUDA_OPF_NEGATE | CUDA_OPF_COMPLEMENT))
 	      {
 		/* The row has no negation bit for this source: it cannot
 		   express the modifier.  Another row may.  */

@@ -1636,6 +1636,14 @@ md_assemble (char *str)
 	{
 	  /* A negated source: the encoder decides.  */
 	}
+      else if (req.ops[i].kind == CUDA_OP_GPR
+	       && (req.ops[i].flags & (CUDA_OPF_NEGATE | CUDA_OPF_COMPLEMENT
+				       | CUDA_OPF_ABSOLUTE))
+		  == CUDA_OPF_COMPLEMENT)
+	{
+	  /* "~Rn": the inverted source of an extended-precision add
+	     (IADD3.X, IMAD.X); the encoder decides.  */
+	}
       else if ((req.ops[i].flags & (CUDA_OPF_NEGATE | CUDA_OPF_COMPLEMENT
 				    | CUDA_OPF_ABSOLUTE)) != 0
 	       && !(req.ops[i].kind == CUDA_OP_PRED
