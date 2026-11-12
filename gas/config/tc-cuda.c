@@ -1655,6 +1655,17 @@ md_assemble (char *str)
 	  req.nops = 2;
 	}
     }
+  /* "P2R Rd, PR, Ra, mask": PR, the predicate register file, is the
+     implicit source (nvdisasm prints it); the rows take Rd, Ra, mask.  */
+  if (req.mach >= 70 && strcasecmp (req.mnemonic, "p2r") == 0
+      && req.nops == 4
+      && req.ops[1].kind == CUDA_OP_SYMBOL
+      && strcmp (req.ops[1].name, "PR") == 0
+      && req.ops[1].flags == 0)
+    {
+      memmove (&req.ops[1], &req.ops[2], 2 * sizeof (req.ops[0]));
+      req.nops = 3;
+    }
   for (i = 0; i < req.nops; i++)
     {
       /* A symbolic branch target is encoded as a CUDA relocation.  On the
