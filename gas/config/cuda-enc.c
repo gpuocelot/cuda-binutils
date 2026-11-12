@@ -2227,6 +2227,12 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	        weak = true;
 	    }
 	}
+      /* A row that moves from an indexed register file takes a source
+	 that is a register file access: never the constant bank.  A source
+	 that names a constant bank is the MOV_RC row, not this one.  */
+      if (strstr (insn->name, "INDEXEDRF") != NULL
+	  && cuda_has_operand_kind (req, CUDA_OP_CBANK))
+	continue;
       /* A MEMDESC form needs descriptor operands; without them the
 	 plain SIMMOFFSET variant is the only meaningful choice.  */
       if (cuda_ur_global_row (insn))
