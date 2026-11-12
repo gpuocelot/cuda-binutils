@@ -1689,7 +1689,8 @@ md_assemble (char *str)
 	 does not.  Every other unary modifier is still not modelled.  */
       if ((req.ops[i].flags & (CUDA_OPF_NEGATE | CUDA_OPF_COMPLEMENT
 			       | CUDA_OPF_ABSOLUTE)) != 0
-	  && !(req.ops[i].kind == CUDA_OP_PRED
+	  && !((req.ops[i].kind == CUDA_OP_PRED
+		 || req.ops[i].kind == CUDA_OP_UPRED)
 	       && (req.ops[i].flags & CUDA_OPF_COMPLEMENT) != 0
 	       && (req.ops[i].flags & (CUDA_OPF_NEGATE | CUDA_OPF_ABSOLUTE))
 		  == 0)
@@ -1699,6 +1700,7 @@ md_assemble (char *str)
 	  /* A negated source: the encoder decides.  */
 	}
       else if ((req.ops[i].kind == CUDA_OP_GPR
+		|| req.ops[i].kind == CUDA_OP_UGPR
 		|| req.ops[i].kind == CUDA_OP_CBANK)
 	       && ((req.ops[i].flags & (CUDA_OPF_NEGATE | CUDA_OPF_COMPLEMENT
 					| CUDA_OPF_ABSOLUTE))
@@ -1714,7 +1716,8 @@ md_assemble (char *str)
 	}
       else if ((req.ops[i].flags & (CUDA_OPF_NEGATE | CUDA_OPF_COMPLEMENT
 				    | CUDA_OPF_ABSOLUTE)) != 0
-	       && !(req.ops[i].kind == CUDA_OP_PRED
+	       && !((req.ops[i].kind == CUDA_OP_PRED
+		 || req.ops[i].kind == CUDA_OP_UPRED)
 		    && (req.ops[i].flags & CUDA_OPF_COMPLEMENT) != 0
 		    && (req.ops[i].flags & (CUDA_OPF_NEGATE | CUDA_OPF_ABSOLUTE))
 		       == 0))

@@ -857,6 +857,11 @@ cuda_hidden_desc (const struct cuda_insn_request *req,
 	|| strncasecmp (m, "LD.", 3) == 0 || strncasecmp (m, "ST.", 3) == 0
 	|| strcasecmp (m, "LD") == 0 || strcasecmp (m, "ST") == 0))
     return false;
+  /* "LDG" is a prefix of LDGSTS, whose UR is the Ra_URc index at 64..69
+     (ga10x_sass.h LDGSTS_RR32U), printed by nvdisasm when it is not URZ;
+     "[R2.64]" is 0x0b900c7f_02006fae with URZ there.  */
+  if (strncasecmp (m, "LDGSTS", 6) == 0)
+    return false;
   snprintf (enc_err, sizeof (enc_err),
 	    "`[R%u.64]' in `%s' on sm_%u is the descriptor form whose uniform "
 	    "register is not printed; write desc[URn][R%u.64...] to say "
@@ -1369,7 +1374,9 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	while (nx < req->nops && req->ops[nx].kind == CUDA_OP_CBANK
 	       && !cuda_group_takes_cbank (insn, grp))
 	  nx++;
-	next_is_pred = nx < req->nops && req->ops[nx].kind == CUDA_OP_PRED;
+	next_is_pred = nx < req->nops
+		       && (req->ops[nx].kind == CUDA_OP_PRED
+			   || req->ops[nx].kind == CUDA_OP_UPRED);
       }
       if (grp->kind == K_PRED
 	  && (omit_pair
@@ -1574,7 +1581,8 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	      put_bits (&lo, &hi, f->lo, f->width, v);
 	    }
 	}
-      else if (grp->kind == K_PRED && op->kind == CUDA_OP_PRED)
+      else if (grp->kind == K_PRED
+	       && (op->kind == CUDA_OP_PRED || op->kind == CUDA_OP_UPRED))
 	{
 	  for (i = 0; i < grp->nf; i++)
 	    {
@@ -1947,6 +1955,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
     neg = cuda_neg_value (insn, fields, lo, hi);
     d = find_default (family, insn->opcode, insn->name, neg);
 
+
     /* What the corpus says about the bits the macros do not describe.  */
     {
       const struct cuda_enc_form *f = cuda_find_form (insn, form);
@@ -2102,8 +2111,33 @@ encode_one (const struct cuda_insn_request *req, const char *family,
      worth.  A corpus whose instances disagree about it cannot be
      encoded, and a form the corpus has never seen cannot be encoded
      either: refuse rather than guess a value.  */
+  /* A row where every predicate is a printed operand has no hidden
+     predicate value for the corpus default to supply.  Its "!" bit is
+     fully determined by the source (UIADD3.X/IADD3.X carry-in Pp/Pq).  */
   if (neg >= 0 && d == NULL)
     {
+      unsigned int fi;
+      bool hidden_pred = false;
+
+      for (fi = 0; fi < insn->nfields; fi++)
+	if (fields[insn->first_field + fi].kind == K_PRED)
+	  {
+	    unsigned int gg;
+	    bool grouped = false;
+	    for (gg = 0; gg < insn->nops; gg++)
+	      {
+		const struct cuda_enc_group *gr
+		  = &groups[insn->first_group + gg];
+		unsigned int gj;
+		for (gj = 0; gj < gr->nf; gj++)
+		  if (gr->fidx[gj] == fi)
+		    grouped = true;
+	      }
+	    if (!grouped)
+	      hidden_pred = true;
+	  }
+      if (!hidden_pred)
+	goto no_hidden_pred;
       snprintf (enc_err, sizeof (enc_err),
 		"the corpus does not know the printed form of `%s' with a "
 		"%s predicate on sm_%u; refusing to guess the value of the "
@@ -2112,6 +2146,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       enc_err_fatal = true;
       return false;
     }
+no_hidden_pred:
   if (d != NULL && (d->implmask_lo | d->implmask_hi) != 0)
     {
       if ((d->implvar_lo | d->implvar_hi) != 0)
@@ -2287,8 +2322,19 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	for (oi = 0; oi < req->nops; oi++)
 	  if (req->ops[oi].kind == CUDA_OP_CBANK)
 	    ncbank++;
-	if (insn->nops < req->nops - ncbank)
-	  continue;
+	/* Optional predicate groups are real row groups but the source may
+	   omit them; conversely they must not make a row appear able to take
+	   more non-predicate operands than it has.  encode_one validates kinds,
+	   while this precheck only rejects an impossible total.  */
+	{
+	  unsigned int gp, npred = 0;
+	  for (gp = 0; gp < insn->nops; gp++)
+	    if (groups[insn->first_group + gp].kind == K_PRED)
+	      npred++;
+	  if (insn->nops < req->nops - ncbank
+	      || insn->nops - npred > req->nops - ncbank)
+	    continue;
+	}
       }
       /* A row with a source that has no field group, at a fixed printed
 	 slot: "|c2" (IMAD_RCR prints c[] third), "|c3" (IMAD_RRC prints it
