@@ -122,6 +122,10 @@ enum cuda_operand_kind
 /* [Rn.U32+URm+off]: the uniform-window layout of a global address, the
    base register 32 bits wide (bit 90 clear).  */
 #define CUDA_OPF_U32        0x400
+/* [Rn.X8] / [Rn.X16]: the other LDS strides (field 79..78: X4 = 1,
+   X8 = 2, X16 = 3).  */
+#define CUDA_OPF_SCALE_X8   0x800
+#define CUDA_OPF_SCALE_X16  0x1000
 
 /* One parsed operand.  Only the fields relevant to KIND are meaningful;
    REG is ~0U when a memory-like operand has no base register.  */
