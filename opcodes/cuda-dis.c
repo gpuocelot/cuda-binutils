@@ -899,6 +899,26 @@ cuda_offset_magnitude (unsigned int width, unsigned int off)
   return (1ULL << width) - off;
 }
 
+/* The stride of a shared-memory address, printed after the base register
+   ("LDS.U R0, [R11.X4]"): the stride field (79..78) of LDS, STS and
+   ATOMS, keywords STRIDE_X1 0, X4 1, X8 2, X16 3 of NVIDIA's header.
+   X1 is not printed.  */
+
+static const char *
+cuda_mem_stride_suffix (const struct cuda_sass_insn *insn,
+			const struct cuda_sass_operand *ops,
+			unsigned long long lw, unsigned long long hw)
+{
+  static const char *const names[] = { "", ".X4", ".X8", ".X16" };
+  unsigned int j;
+
+  for (j = 0; j < insn->nops; j++)
+    if (ops[j].kind == CUDA_SASS_OP_MODIFIER
+	&& cuda_name_is (&ops[j], "stride"))
+      return names[cuda_field_value (&ops[j], lw, hw) & 3];
+  return "";
+}
+
 /* A composite memory operand is a single token holding the descriptor
    register selector, the base register and the offset: NVIDIA prints it as
    desc[URn][Rk.64+off].  */
@@ -970,7 +990,8 @@ cuda_print_descriptor_token (disassemble_info *info,
 	}
       (*info->fprintf_func) (info->stream, "[");
       if (reg != 0xff)
-	(*info->fprintf_func) (info->stream, "R%u", reg);
+	(*info->fprintf_func) (info->stream, "R%u%s", reg,
+			       cuda_mem_stride_suffix (insn, ops, lw, hw));
       else if (!have_ur)
 	/* Without a uniform register the zero base register is part of
 	   the address ("LDS R2, [RZ]"); with one the address is the
@@ -979,8 +1000,20 @@ cuda_print_descriptor_token (disassemble_info *info,
       if (have_ur)
 	(*info->fprintf_func) (info->stream, "%sUR%u",
 			       reg != 0xff ? "+" : "", ur);
+      /* The offset from a base register is signed ("LDL.128 R4,
+	 [R3+-0x10]", "STS.128 [R4+-0x800], R16": 168 words over the
+	 corpus, and no offset with the sign bit set is printed unsigned
+	 next to a base register); an absolute address is not
+	 ("LDL.128 R4, [0xffffc0]", 14860 LDL/STL words).  */
       if (have_off && off != 0)
-	(*info->fprintf_func) (info->stream, "+0x%x", off);
+	{
+	  if ((reg != 0xff || have_ur)
+	      && (off & cuda_offset_sign_bit (off_width)) != 0)
+	    (*info->fprintf_func) (info->stream, "+-0x%llx",
+				   cuda_offset_magnitude (off_width, off));
+	  else
+	    (*info->fprintf_func) (info->stream, "+0x%x", off);
+	}
       (*info->fprintf_func) (info->stream, "]");
       return;
     }
@@ -989,39 +1022,66 @@ cuda_print_descriptor_token (disassemble_info *info,
      puts the uniform register into the address and makes the base
      register 32 bits wide ("[R2.U32+UR4+0x1]"); the other one has a
      64-bit base register and the uniform register is a descriptor
-     ("desc[UR4][R2.64+0x1]").  The bit that tells them apart is bit 90,
-     the size of the input register (NVIDIA's header calls it
-     input_reg_sz_32_dist): bit 90 clear prints the uniform-window
-     layout, bit 90 set the descriptor layout.  Measured over the
-     corpus: 705 of 705 words of the uniform-window layout have bit 90
-     clear and 705 of 705 of the other layout have it set, and the .U32
-     of the base register follows the same bit.  The decode table does
-     not carry the field yet (the generator drops it), so the printer
-     reads the bit of the word.  */
-  if (have_ur && !cuda_bit_value (lw, hw, 90))
+     ("desc[UR4][R2.64+0x1]").  What tells them apart is the size of the
+     input register, the field NVIDIA's header calls
+     input_reg_sz_32_dist (bit 90 of LD/LDG/ST/STG/RED, bit 70 of
+     ATOM/ATOMG/LDGSTS); the decode table carries it as a modifier of
+     that name.  Clear prints the uniform-window layout, set the 64-bit
+     one.  Measured over the corpus: 705 of 705 LDG/STG words and 44 of
+     44 ATOM/ATOMG/LDGSTS words agree.
+
+     The zero base register: below sm_90 NVIDIA drops it and prints the
+     uniform register alone ("[UR7+-0x1]", both widths: 12 words per
+     arch of sm_80..sm_88, 144 of sm_75); sm_90 keeps it
+     ("[RZ.U32+UR0+0x4]", 276 words).
+
+     The uniform register of a 64-bit address is printed inside the
+     brackets on sm_75 ("[R4.64+UR4+0x400]", 71 words), not at all on
+     sm_80..sm_88 ("[R4.64+0x400]") and as a descriptor from sm_90 on
+     (below).  */
+  if (have_ur)
     {
-      (*info->fprintf_func) (info->stream, "[");
-      if (have_reg)
+      unsigned int wide = 1;
+      bool have_wide = false;
+
+      for (j = 0; j < insn->nops; j++)
+	if (ops[j].kind == CUDA_SASS_OP_MODIFIER
+	    && ops[j].base == 0xff
+	    && cuda_name_is (&ops[j], "input_reg_sz_32_dist"))
+	  {
+	    wide = (unsigned int) cuda_field_value (&ops[j], lw, hw);
+	    have_wide = true;
+	    break;
+	  }
+
+      if (have_wide
+	  && (!wide || info->mach == 75
+	      || (info->mach < 90 && have_reg && reg == 0xff)))
 	{
-	  if (reg == 0xff)
-	    (*info->fprintf_func) (info->stream, "RZ");
-	  else
-	    (*info->fprintf_func) (info->stream, "R%u", reg);
-	  (*info->fprintf_func) (info->stream, ".U32");
+	  bool drop_rz = (info->mach < 90 && have_reg && reg == 0xff);
+
+	  (*info->fprintf_func) (info->stream, "[");
+	  if (have_reg && !drop_rz)
+	    {
+	      if (reg == 0xff)
+		(*info->fprintf_func) (info->stream, "RZ");
+	      else
+		(*info->fprintf_func) (info->stream, "R%u", reg);
+	      (*info->fprintf_func) (info->stream, wide ? ".64" : ".U32");
+	    }
+	  (*info->fprintf_func) (info->stream, "%sUR%u",
+				 have_reg && !drop_rz ? "+" : "", ur);
+	  if (have_off && off != 0)
+	    {
+	      if ((off & cuda_offset_sign_bit (off_width)) != 0)
+		(*info->fprintf_func) (info->stream, "+-0x%llx",
+				       cuda_offset_magnitude (off_width, off));
+	      else
+		(*info->fprintf_func) (info->stream, "+0x%x", off);
+	    }
+	  (*info->fprintf_func) (info->stream, "]");
+	  return;
 	}
-      if (have_ur)
-	(*info->fprintf_func) (info->stream, "%sUR%u",
-			       have_reg ? "+" : "", ur);
-      if (have_off && off != 0)
-	{
-	  if ((off & cuda_offset_sign_bit (off_width)) != 0)
-	    (*info->fprintf_func) (info->stream, "+-0x%llx",
-				   cuda_offset_magnitude (off_width, off));
-	  else
-	    (*info->fprintf_func) (info->stream, "+0x%x", off);
-	}
-      (*info->fprintf_func) (info->stream, "]");
-      return;
     }
 
   /* A global memory address uses a descriptor: desc[UR4][R5.64+off].
@@ -1192,21 +1252,6 @@ cuda_half_to_float (unsigned int h)
 static void
 cuda_print_gpr (disassemble_info *info, unsigned int v);
 
-/* Whether NVIDIA prints the offset of this memory operand signed.  The
-   global address families print a negative offset ("[R2+-0x2]"), the
-   local and shared ones print it unsigned ("[0xfffff0]").  Measured over
-   the corpus: every negative offset of an LD, ST, LDG, STG, RED or ATOM
-   is printed with a minus sign and no offset of an LDL, STL, LDS or STS
-   ever is.  */
-static bool
-cuda_memory_offset_is_signed (const struct cuda_sass_insn *insn)
-{
-  const char *m = insn->mnemonic;
-
-  return !(strncmp (m, "LDL", 3) == 0 || strncmp (m, "STL", 3) == 0
-	   || strncmp (m, "LDS", 3) == 0 || strncmp (m, "STS", 3) == 0);
-}
-
 /* The sign of a source operand: a one-bit modifier based on it whose
    part says negation ("-R0", the header's <R>_NEG) or inversion ("~R3",
    <R>_INV); see gen_sass_tables.py.  */
@@ -1280,16 +1325,24 @@ cuda_print_operand (disassemble_info *info,
 		(*info->fprintf_func) (info->stream, "[0x%x]", off);
 	    }
 	  else if (off == 0)
-	    (*info->fprintf_func) (info->stream, "[%s%u]", prefix, v);
-	  else if (cuda_memory_offset_is_signed (insn)
-		   && (off & cuda_offset_sign_bit (ops[i + 1].width)) != 0)
-	    (*info->fprintf_func) (info->stream, "[%s%u+-0x%llx]",
+	    (*info->fprintf_func) (info->stream, "[%s%u%s]", prefix, v,
+				   cuda_mem_stride_suffix (insn, ops, lw, hw));
+	  /* The offset from a base register is signed in every family:
+	     "[R2+-0x2]" (LD, ST, LDG, STG, RED, ATOM) and "[R3+-0x10]",
+	     "[R4+-0x800]" (LDL, STS: 168 words over the corpus, none with
+	     the sign bit set printed unsigned next to a base register).
+	     Only an absolute address is unsigned ("LDL.128 R4,
+	     [0xffffc0]", above).  */
+	  else if ((off & cuda_offset_sign_bit (ops[i + 1].width)) != 0)
+	    (*info->fprintf_func) (info->stream, "[%s%u%s+-0x%llx]",
 				   prefix, v,
+				   cuda_mem_stride_suffix (insn, ops, lw, hw),
 				   cuda_offset_magnitude (ops[i + 1].width,
 							 off));
 	  else
-	    (*info->fprintf_func) (info->stream, "[%s%u+0x%x]",
-				   prefix, v, off);
+	    (*info->fprintf_func) (info->stream, "[%s%u%s+0x%x]",
+				   prefix, v,
+				   cuda_mem_stride_suffix (insn, ops, lw, hw), off);
 	  return;
 	}
 
