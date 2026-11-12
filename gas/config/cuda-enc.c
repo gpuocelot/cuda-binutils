@@ -36,7 +36,7 @@
 #define K_F32		10
 #define K_F16		11
 
-static char enc_err[192];
+static char enc_err[512];
 static bool enc_err_fatal;
 
 /* Set by encode_one when a `.reuse' operand landed on a field that has no
@@ -1598,6 +1598,8 @@ cuda_encode_insn (const struct cuda_insn_request *req,
   unsigned int best_cost = 0;
   const struct cuda_enc_insn *chosen = NULL;
   bool found = false, ambiguous = false, best_confirmed = false;
+  const struct cuda_enc_insn *tied = NULL;
+  char tied_key[CUDA_MAX_FORM], best_key[CUDA_MAX_FORM];
   struct cuda_suffixes suf;
   char mbuf[64], form[CUDA_MAX_FORM], formkey[CUDA_MAX_FORM];
   char *tokens[CUDA_MAX_TOKEN];
@@ -1677,6 +1679,25 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	if (insn->nops < req->nops - ncbank)
 	  continue;
       }
+      /* A row with a source that has no field group, at a fixed printed
+	 slot: "|c2" (IMAD_RCR prints c[] third), "|c3" (IMAD_RRC prints it
+	 last), "|u2"/"|u3" (the uniform register of IMAD_RUR/IMAD_RRU).
+	 The shape of the operand list alone cannot tell these rows apart;
+	 the slot and its kind can (nvbinutils/enc/volta.py:cbank_slot).  */
+      if (insn->disc != NULL)
+	{
+	  const char *cb = strchr (insn->disc, '|');
+
+	  if (cb != NULL && (cb[1] == 'c' || cb[1] == 'u'))
+	    {
+	      unsigned int slot = (unsigned int) (cb[2] - '0');
+	      enum cuda_operand_kind want
+		= cb[1] == 'c' ? CUDA_OP_CBANK : CUDA_OP_UGPR;
+
+	      if (slot >= req->nops || req->ops[slot].kind != want)
+		continue;
+	    }
+	}
       /* A MEMDESC form needs descriptor operands; without them the
 	 plain SIMMOFFSET variant is the only meaningful choice.  */
       if (strstr (insn->name, "MEMDESC") != NULL)
@@ -1735,7 +1756,14 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	  else if (cost <= best_cost)
 	    {
 	      if (cost == best_cost && (lo != best_lo || hi != best_hi))
-		ambiguous = true;
+		{
+		  if (!ambiguous)
+		    {
+		      tied = insn;
+		      snprintf (tied_key, sizeof tied_key, "%s", formkey);
+		    }
+		  ambiguous = true;
+		}
 	      continue;
 	    }
 	}
@@ -1748,6 +1776,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
       found = true;
       ambiguous = false;
       best_confirmed = confirmed;
+      snprintf (best_key, sizeof best_key, "%s", formkey);
     }
 
   if (!found)
@@ -1844,8 +1873,11 @@ cuda_encode_insn (const struct cuda_insn_request *req,
   if (ambiguous)
     {
       snprintf (enc_err, sizeof (enc_err),
-		"ambiguous encoding for `%s' on sm_%u; supply a variant",
-		req->mnemonic, req->mach);
+		"ambiguous encoding for `%s' on sm_%u: rows %s %s and %s %s "
+		"tie (%s by the corpus); supply a variant",
+		req->mnemonic, req->mach, chosen->name, best_key,
+		tied != NULL ? tied->name : "?", tied != NULL ? tied_key : "",
+		best_confirmed ? "both confirmed" : "neither confirmed");
       *err = enc_err;
       return false;
     }
