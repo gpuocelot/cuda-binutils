@@ -641,8 +641,9 @@ cuda_group_takes_cbank (const struct cuda_enc_insn *insn,
 }
 
 /* The address of a sm_80 load whose printed form names a uniform
-   register: desc[URn][Rk.64+off] (LD with bit 72 clear, LDL) or
-   [Rk+URn+off] (LDS).  The decoder's ga10x table
+   register: desc[URn][R1.64+off] or [R1+URn+off] (LDL), [Rk+URn+off]
+   (LDS), the layout bit 91 selects.  Without a UR the source is [Rk+off] and the row's
+   own fields encode it with bit 91 clear.  The decoder's ga10x table
    (nvbinutils/tools/gen_sass_tables.py, UNIFORM_FIELD_NAMES) reads the
    three of them from Ra (24..31), Ra_URb (32..37) and Ra_offset (40..63,
    signed); the encoder table of the row has no Ra_URb field and, for LD,
@@ -656,7 +657,8 @@ cuda_put_ur_address (const struct cuda_insn_request *req,
 		     const struct cuda_enc_field *fields,
 		     const struct cuda_enc_group *grp,
 		     const struct cuda_operand *op,
-		     uint64_t *lo, uint64_t *hi, uint64_t *mask_lo)
+		     uint64_t *lo, uint64_t *hi, uint64_t *mask_lo,
+		     uint64_t *mask_hi)
 {
   unsigned int i;
   bool ra = false;
@@ -665,22 +667,14 @@ cuda_put_ur_address (const struct cuda_insn_request *req,
 
   if (req->mach < 80 || req->mach > 89)
     return false;
+  /* LDL is printed desc[URn][R1.64+off] by objdump and [R1+URn+off] by
+     nvdisasm; LDS is [Rk+URn+off] in both.  LD with bit 91 set is
+     [Rk.U32+URn+off] in nvdisasm and our decoder does not print its UR
+     yet, so it is not accepted (verified with nvdisasm -b SM80).  */
   if (is_desc
-      ? !(strcasecmp (m, "LD") == 0 || strcasecmp (m, "LDL") == 0)
-      : strcasecmp (m, "LDS") != 0)
+      ? strcasecmp (m, "LDL") != 0
+      : !(strcasecmp (m, "LDS") == 0 || strcasecmp (m, "LDL") == 0))
     return false;
-  /* LD.E is the [Rk+off] layout (bit 72 set); the descriptor form is the
-     one without .E.  */
-  if (is_desc && strcasecmp (m, "LD") == 0)
-    {
-      const char *e = req->mnemonic;
-      while ((e = strchr (e, '.')) != NULL)
-	{
-	  e++;
-	  if ((e[0] == 'E' || e[0] == 'e') && (e[1] == '.' || e[1] == '\0'))
-	    return false;
-	}
-    }
   if (op->reg == ~0U || op->ureg > 63)
     return false;
   if (op->width != 0 && op->width != 64)
@@ -706,7 +700,12 @@ cuda_put_ur_address (const struct cuda_insn_request *req,
   put_bits (lo, hi, 24, 8, op->reg);
   put_bits (lo, hi, 32, 8, op->ureg);
   put_bits (lo, hi, 40, 24, (uint64_t) op->imm);
+  /* Bit 91 selects the uniform-address layout: NVIDIA's disassembler
+     prints the UR exactly when it is set (LD 16088, LDL 10708, LDS 2168
+     words, no exception; binutils b183beebf).  */
+  put_bits (lo, hi, 91, 1, 1);
   *mask_lo = ~(uint64_t) 0 << 32;
+  *mask_hi = (uint64_t) 1 << 27;
   return true;
 }
 
@@ -1181,12 +1180,13 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	      || (op->kind == CUDA_OP_MEM
 		  && (op->flags & CUDA_OPF_UREG_INDEX))))
 	{
-	  uint64_t m_lo;
+	  uint64_t m_lo, m_hi;
 
 	  if (!cuda_put_ur_address (req, insn, fields, grp, op, &lo, &hi,
-				    &m_lo))
+				    &m_lo, &m_hi))
 	    return false;
 	  cbank_lo |= m_lo;
+	  cbank_hi |= m_hi;
 	  continue;
 	}
       if (!operand_matches (grp->kind, op)
