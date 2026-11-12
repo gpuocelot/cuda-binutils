@@ -1275,6 +1275,27 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		      return false;
 		    }
 		}
+	      /* BSSY/SSY: the target is printed absolute, and the 30-bit
+		 field at bit 34 holds (target - (pc + 16)) / 4 on every
+		 generation (opcodes/cuda-dis.c, 319/319 barrier branches).
+		 The row has no base bit, so .bra32 does not apply.  */
+	      else if (strcasecmp (insn->mnemonic, "BSSY") == 0
+		       || strcasecmp (insn->mnemonic, "SSY") == 0)
+		{
+		  int64_t delta = vv - (int64_t) (req->pc + 0x10);
+		  if (delta % 4 != 0
+		      || delta / 4 < -(1LL << 29) || delta / 4 > (1LL << 29) - 1)
+		    {
+		      snprintf (enc_err, sizeof (enc_err),
+				"barrier target 0x%llx is not a 4-byte aligned "
+				"signed 30-bit displacement from pc 0x%llx",
+				(unsigned long long) vv,
+				(unsigned long long) req->pc);
+		      enc_err_fatal = true;
+		      return false;
+		    }
+		  vv = delta / 4;
+		}
 	      v = (uint64_t) vv;
 	    }
 	  {
