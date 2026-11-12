@@ -1264,7 +1264,7 @@ cuda_print_cbank (disassemble_info *info, unsigned int bank,
   else if (offset == 0)
     {
       /* The address is the index register alone.  */
-      (*info->fprintf_func) (info->stream, "c[0x%x][");
+      (*info->fprintf_func) (info->stream, "c[0x%x][", bank);
       cuda_print_gpr (info, (unsigned int) reg);
       (*info->fprintf_func) (info->stream, "]");
     }
