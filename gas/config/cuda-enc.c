@@ -2331,8 +2331,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	  for (gp = 0; gp < insn->nops; gp++)
 	    if (groups[insn->first_group + gp].kind == K_PRED)
 	      npred++;
-	  if (insn->nops < req->nops - ncbank
-	      || insn->nops - npred > req->nops - ncbank)
+	  if (insn->nops < req->nops - ncbank)
 	    continue;
 	}
       }
