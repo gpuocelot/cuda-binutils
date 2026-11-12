@@ -2004,6 +2004,38 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		  }
 		else
 		  {
+		    /* Zero in the majority.  Clearing it is right only when
+		       the printer spells the field: then every printed form
+		       of the row the corpus has pins it (no form of the row
+		       has it varying), and a text that names none of its
+		       values means zero.  A row with no corpus form, or one
+		       of whose forms leaves the field varying, does not
+		       spell it (gv10x ISETP's icmp/bop): refuse.  */
+		    uint64_t rv_lo = 0, rv_hi = 0;
+		    unsigned int fi;
+
+		    for (fi = 0; fi < insn->nforms; fi++)
+		      {
+			rv_lo |= cuda_enc_forms[insn->first_form + fi].modvar_lo;
+			rv_hi |= cuda_enc_forms[insn->first_form + fi].modvar_hi;
+		      }
+		    if (insn->nforms == 0
+			|| ((rv_lo & mv_lo) | (rv_hi & mv_hi)) != 0)
+		      {
+			char mods[128];
+
+			if (!cuda_varying_mods (insn, fields, mv_lo, mv_hi,
+						mods, sizeof mods))
+			  strcpy (mods,
+				  insn->mods != NULL ? insn->mods : "?");
+			snprintf (enc_err, sizeof (enc_err),
+				  "modifier '%s' of `%s' varies in the corpus "
+				  "and the printer does not spell it on sm_%u; "
+				  "refusing to guess", mods, req->mnemonic,
+				  req->mach);
+			enc_err_fatal = true;
+			return false;
+		      }
 		    lo &= ~mm_lo;
 		    hi &= ~mm_hi;
 		  }
