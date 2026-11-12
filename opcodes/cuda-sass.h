@@ -50,7 +50,10 @@ enum cuda_sass_operand_kind
   /* Tensor-memory address component.  */
   CUDA_SASS_OP_TMEM,
   /* Vector operand: several register fields printed as one token.  */
-  CUDA_SASS_OP_VECTOR
+  CUDA_SASS_OP_VECTOR,
+  /* Constant-bank source c[bank][addr]: the bank field (part 0) and the
+     word address field (part 1) of one token.  */
+  CUDA_SASS_OP_CBANK
 };
 
 /* Operand position within the printed token.  Token 0 is reserved for the

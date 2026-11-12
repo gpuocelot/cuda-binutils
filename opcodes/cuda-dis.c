@@ -1184,6 +1184,9 @@ cuda_memory_offset_is_signed (const struct cuda_sass_insn *insn)
    part says negation ("-R0", the header's <R>_NEG) or inversion ("~R3",
    <R>_INV); see gen_sass_tables.py.  */
 
+static void cuda_print_cbank (disassemble_info *, unsigned int,
+			      unsigned int, int);
+
 static void
 cuda_print_src_sign (disassemble_info *info,
 		     const struct cuda_sass_insn *insn,
@@ -1291,6 +1294,19 @@ cuda_print_operand (disassemble_info *info,
 	  (*info->fprintf_func) (info->stream, "|");
       }
       cuda_print_reuse (info, insn, ops, i, lw, hw);
+    }
+  else if (op->kind == CUDA_SASS_OP_CBANK)
+    {
+      /* c[bank][addr]: the bank field is part 0 of the token, the word
+	 address part 1; NVIDIA prints the byte address.  */
+      unsigned int j, bank = cuda_field_value (op, lw, hw), addr = 0;
+
+      for (j = 0; j < insn->nops; j++)
+	if (ops[j].kind == CUDA_SASS_OP_CBANK && ops[j].token == op->token
+	    && ops[j].part == 1)
+	  addr = (unsigned int) cuda_field_value (&ops[j], lw, hw);
+      cuda_print_src_sign (info, insn, ops, i, lw, hw);
+      cuda_print_cbank (info, bank, addr * 4, -1);
     }
   else if (op->kind == CUDA_SASS_OP_PRED)
     {
@@ -1514,6 +1530,11 @@ cuda_is_const_form (const struct cuda_sass_insn *insn,
      construction.  */
   if (strcmp (m, "LDC") == 0 || strcmp (m, "LDCU") == 0)
     return true;
+  /* A row that carries its constant-bank source as an operand (ga10x)
+     is printed from the table like any other row.  */
+  for (i = 0; i < insn->nops; i++)
+    if (ops[i].kind == CUDA_SASS_OP_CBANK)
+      return false;
   if (!(strcmp (m, "MOV") == 0
 	|| strcmp (m, "MOV32I") == 0
 	|| strcmp (m, "IMAD") == 0
@@ -2165,7 +2186,8 @@ cuda_print_iadd3_volta (disassemble_info *info,
 	    if (op->kind == CUDA_SASS_OP_GUARD
 		|| op->kind == CUDA_SASS_OP_IMPLICIT
 		|| op->kind == CUDA_SASS_OP_MODIFIER
-		|| op->kind == CUDA_SASS_OP_PRED)
+		|| op->kind == CUDA_SASS_OP_PRED
+		|| (op->kind == CUDA_SASS_OP_CBANK && op->part != 0))
 	      continue;
 	    (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
 	    cuda_print_operand (info, insn, ops, i, lw, hw);
@@ -3088,7 +3110,8 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	    if (pass == 2
 		&& (op->kind != CUDA_SASS_OP_GPR
 		    && op->kind != CUDA_SASS_OP_UGPR
-		    && op->kind != CUDA_SASS_OP_IMM))
+		    && op->kind != CUDA_SASS_OP_IMM
+		    && !(op->kind == CUDA_SASS_OP_CBANK && op->part == 0)))
 	      continue;
 	    if (pass == 3 && !cuda_name_is (op, "Pp"))
 	      continue;
