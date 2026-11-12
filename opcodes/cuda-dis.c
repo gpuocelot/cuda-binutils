@@ -88,8 +88,10 @@ cuda_printed_table (unsigned int mach)
 {
   switch (mach)
     {
-    /* The Volta+ corpus rules are per decode-table generation: sm_75 is
-       tu10x, sm_80..89 share the ga10x encodings.  */
+    /* The Volta+ corpus rules are per decode-table generation: sm_70/72
+       are gv10x, sm_75 is tu10x, sm_80..89 share ga10x.  */
+    case 70: case 71: case 72: case 73: case 74:
+      return cuda_sass_printed_gv10x;
     case 75:
       return cuda_sass_printed_tu10x;
     case 80: case 81: case 82: case 83: case 84:
@@ -660,7 +662,7 @@ cuda_print_mod_suffixes (disassemble_info *info,
      every CAS with the e bit prints "ATOM.E.CAS", never "ATOM.CAS.E"); the
      row's name is ATOM.CAS, so the name printer leaves the .CAS to here.  */
   bool cas_order = (atom_cas && strcmp (m, "ATOM.CAS") == 0
-		    && info->mach >= 75 && info->mach <= 89);
+		    && info->mach >= 70 && info->mach <= 89);
 
   if (cas_order)
     {
@@ -713,7 +715,7 @@ cuda_print_mod_suffixes (disassemble_info *info,
 		 S64 5; the float sizes are left unprinted (their spelling
 		 is not in the corpus).  */
 	      if ((atom || strncmp (m, "RED", 3) == 0) && op->width == 3
-		  && info->mach >= 75 && info->mach <= 89)
+		  && info->mach >= 70 && info->mach <= 89)
 		s = (v == 1 ? "S32" : v == 2 ? "64" : v == 5 ? "S64" : NULL);
 
 	      if (s != NULL)
@@ -751,9 +753,9 @@ cuda_print_mod_suffixes (disassemble_info *info,
 	    (*info->fprintf_func) (info->stream, ".%s", cop_names[v]);
 	}
       else if (op->name != NULL && strncmp (op->name, "sem", 3) == 0
-	       && mem && info->mach == 75)
+	       && mem && info->mach >= 70 && info->mach <= 75)
 	{
-	  /* The tu10x header (sm_75) encodes the memory ordering of a load
+	  /* The gv10x and tu10x headers (sm_70..75) encode the memory ordering of a load
 	     or store in three fields: sem (80:79; CONSTANT 0, WEAK 1,
 	     STRONG 2, MMIO 3), sco (78:77; CTA 0, SM 1, GPU 2, SYS 3) and
 	     private (76).  NVIDIA prints a weak access by its scope alone
@@ -2928,7 +2930,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	else
 	  (*info->fprintf_func) (info->stream, "%s",
 				 (strcmp (insn->mnemonic, "ATOM.CAS") == 0
-				  && info->mach >= 75 && info->mach <= 89)
+				  && info->mach >= 70 && info->mach <= 89)
 				 ? "ATOM" : insn->mnemonic);
       }
   }
@@ -2980,7 +2982,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 		   && kind[3] != CUDA_SASS_OP_IMM && val[3] == 0xff
 		   && (val[2] == 0x2 || val[2] == 0x4 || val[2] == 0x8
 		       || val[2] == 0x10 || val[2] == 0x20)
-		   && info->mach >= 75 && info->mach <= 89)
+		   && info->mach >= 70 && info->mach <= 89)
 	    (*info->fprintf_func) (info->stream, ".SHL");
 	}
     }
