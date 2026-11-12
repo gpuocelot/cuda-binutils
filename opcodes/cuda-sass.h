@@ -79,6 +79,11 @@ enum cuda_sass_operand_kind
 #define CUDA_SASS_PART_NEGATE 0x40
 #define CUDA_SASS_PART_INVERT 0x20
 
+/* PART of an immediate operand that the header's short encoder fixes to
+   0: it is optional, and NVIDIA leaves it out when it is 0.  */
+
+#define CUDA_SASS_PART_OPTIONAL_ZERO 0x10
+
 /* One operand: a bit range in the 128-bit instruction.  Bits 0..63 are in
    the LO word, 64..127 in the HI word.  TOKEN/PART group fields that form
    one printed operand; BASE is the operand index of the register a memory

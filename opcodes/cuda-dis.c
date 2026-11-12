@@ -3045,6 +3045,13 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	 modelled immediate field still prints its target.  Barrier
 	 instructions get no fallback, which is what keeps BSYNC clean.  */
       has_target = (disp != NULL) || cuda_is_branch (insn->mnemonic);
+      /* An optional displacement that is 0 is not a target: the header's
+	 short BRX/BRXU encoders fix sImm to 0, and NVIDIA prints "BRX R2"
+	 (sm_80 corpus, 25 lines).  */
+      if (disp != NULL && (disp->part & CUDA_SASS_PART_OPTIONAL_ZERO) != 0
+	  && cuda_table_marks_preds (table)
+	  && cuda_field_value (disp, lw, hw) == 0)
+	has_target = false;
 
       /* The table says how wide the immediate really is (sImm_LO is 48
 	 bits in BRA, Sa_LO is 30 in BSSY/SSY), but the assembler's
@@ -3299,6 +3306,12 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	continue;
       /* An optional predicate that holds PT is not printed.  */
       if (cuda_pred_omitted (op, lw, hw))
+	continue;
+      /* Nor an optional immediate that holds 0.  */
+      if (op->kind == CUDA_SASS_OP_IMM
+	  && (op->part & CUDA_SASS_PART_OPTIONAL_ZERO) != 0
+	  && cuda_table_marks_preds (table)
+	  && cuda_field_value (op, lw, hw) == 0)
 	continue;
       if (atom_pu && op->kind == CUDA_SASS_OP_PRED && cuda_name_is (op, "Pu"))
 	continue;
