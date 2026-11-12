@@ -112,6 +112,35 @@ cuda_printed_table (unsigned int mach)
     }
 }
 
+/* The memory-ordering suffix of a load, store or atomic ("STRONG.GPU")
+   on a generation whose header defines no ordering field (ga10x), or
+   NULL.  Learned from the corpus by nvbinutils/tools/gen_printed_names.py
+   (suffix_rules); used only when no whole-name rule fired.  */
+
+static const char *
+cuda_printed_suffix (unsigned int mach, unsigned int opcode,
+		     unsigned int bit91, unsigned long long lw,
+		     unsigned long long hw)
+{
+  const struct cuda_sass_printed *tab;
+  unsigned int i;
+
+  if (mach < 80 || mach > 89)
+    return NULL;
+  tab = cuda_sass_printed_suffix_ga10x;
+  for (i = 0; tab[i].name != NULL; i++)
+    {
+      const struct cuda_sass_printed *r = &tab[i];
+
+      if (r->opcode == opcode
+	  && (r->bit91 == CUDA_SASS_BIT91_ANY || r->bit91 == bit91)
+	  && (lw & r->match_lo) == r->value_lo
+	  && (hw & r->match_hi) == r->value_hi)
+	return r->name;
+    }
+  return NULL;
+}
+
 /* The confirmed name of an instruction, or NULL when the corpus says
    nothing about it.  */
 
@@ -636,10 +665,26 @@ cuda_print_mod_suffixes (disassemble_info *info,
   const char *m = insn->mnemonic;
   bool mem = cuda_mnemonic_is_mem (m);
   bool setp = cuda_mnemonic_is_setp (m);
-  bool imad = (strcmp (m, "IMAD") == 0);
+  /* IMAD.WIDE has the same sz field (U32 0): "IMAD.WIDE.U32".  */
+  bool imad = (strcmp (m, "IMAD") == 0 || strcmp (m, "IMAD.WIDE") == 0);
   bool atom = (strncmp (m, "ATOM", 4) == 0);
   unsigned int i;
   bool atom_cas = (strstr (m, ".CAS") != NULL);
+  /* NVIDIA spells the compare-and-swap ATOM.E.CAS (sm_75..sm_88 corpus:
+     every CAS with the e bit prints "ATOM.E.CAS", never "ATOM.CAS.E"); the
+     row's name is ATOM.CAS, so the name printer leaves the .CAS to here.  */
+  bool cas_order = (atom_cas && strcmp (m, "ATOM.CAS") == 0
+		    && info->mach >= 75 && info->mach <= 89);
+
+  if (cas_order)
+    {
+      for (i = 0; i < insn->nops; i++)
+	if (ops[i].kind == CUDA_SASS_OP_MODIFIER && ops[i].name != NULL
+	    && strncmp (ops[i].name, "e", 1) == 0
+	    && cuda_field_value (&ops[i], lw, hw) != 0)
+	  (*info->fprintf_func) (info->stream, ".E");
+      (*info->fprintf_func) (info->stream, ".CAS");
+    }
 
   for (i = 0; i < insn->nops; i++)
     {
@@ -671,6 +716,14 @@ cuda_print_mod_suffixes (disassemble_info *info,
 	    {
 	      const char *s = cuda_mem_size_suffix (v, op->width);
 
+	      /* The sz of an atomic or reduction (3 bits on tu10x/ga10x) is
+		 the header's REDATOMSIZE: U32 0 (not printed), S32 1, 64 2,
+		 S64 5; the float sizes are left unprinted (their spelling
+		 is not in the corpus).  */
+	      if ((atom || strncmp (m, "RED", 3) == 0) && op->width == 3
+		  && info->mach >= 75 && info->mach <= 89)
+		s = (v == 1 ? "S32" : v == 2 ? "64" : v == 5 ? "S64" : NULL);
+
 	      if (s != NULL)
 		(*info->fprintf_func) (info->stream, ".%s", s);
 	    }
@@ -679,7 +732,7 @@ cuda_print_mod_suffixes (disassemble_info *info,
 	}
       else if (op->name != NULL && strncmp (op->name, "e", 1) == 0)
 	{
-	  if (v != 0 && (setp || mem))
+	  if (v != 0 && (setp || mem) && !cas_order)
 	    (*info->fprintf_func) (info->stream, "%s",
 				   setp ? ".EX" : ".E");
 	}
@@ -693,7 +746,7 @@ cuda_print_mod_suffixes (disassemble_info *info,
 	}
       else if (op->name != NULL && strncmp (op->name, "cas", 3) == 0)
 	{
-	  if (v != 0)
+	  if (v != 0 && !cas_order)
 	    (*info->fprintf_func) (info->stream, ".CAS");
 	}
       else if (op->name != NULL && strncmp (op->name, "cop", 3) == 0 && mem)
@@ -2801,7 +2854,10 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  (*info->fprintf_func) (info->stream, "%s.%s", insn->mnemonic,
 				 size);
 	else
-	  (*info->fprintf_func) (info->stream, "%s", insn->mnemonic);
+	  (*info->fprintf_func) (info->stream, "%s",
+				 (strcmp (insn->mnemonic, "ATOM.CAS") == 0
+				  && info->mach >= 75 && info->mach <= 89)
+				 ? "ATOM" : insn->mnemonic);
       }
   }
 
@@ -2858,7 +2914,15 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
     }
 
   if (!confirmed)
-    cuda_print_mod_suffixes (info, insn, table->ops + insn->first_op, lw, hw);
+    {
+      const char *order;
+
+      cuda_print_mod_suffixes (info, insn, table->ops + insn->first_op,
+			       lw, hw);
+      order = cuda_printed_suffix (info->mach, opcode, bit91, lw, hw);
+      if (order != NULL)
+	(*info->fprintf_func) (info->stream, ".%s", order);
+    }
 
   /* Opt-in diagnostic for the 12-bit fallback: -M cuda=bit91.  The default
      output never changes, but a low-confidence match can be observed.  */
