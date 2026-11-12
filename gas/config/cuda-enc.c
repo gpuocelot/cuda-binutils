@@ -1227,13 +1227,15 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		  && (opidx >= req->nops
 		      || req->ops[opidx].kind != CUDA_OP_PRED))))
 	{
-	  /* PT, and a negation bit in the group is clear.  */
+	  /* PT; a negation bit in the group is set: the predicate the
+	     printer leaves out is "!PT" (the IADD3 carry-ins of a form that
+	     is not .X: bits 80 and 90 set in every such corpus word).  */
 	  for (i = 0; i < grp->nf; i++)
 	    {
 	      const struct cuda_enc_field *f
 		= &fields[insn->first_field + grp->fidx[i]];
 	      put_bits (&lo, &hi, f->lo, f->width,
-			f->kind == K_NEGPRED ? 0 : 7);
+			f->kind == K_NEGPRED ? 1 : 7);
 	    }
 	  continue;
 	}
