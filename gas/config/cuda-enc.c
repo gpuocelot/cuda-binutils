@@ -791,6 +791,31 @@ cuda_put_memdesc (const struct cuda_insn_request *req,
       urpos = 64;
   if (!ra)
     return false;
+  /* A row whose own fields hold bit 90 (the op field of ATOMG, 87..90)
+     has the header's other layout: Ra_URc at 64..69 and the
+     input_reg_sz_32_dist selector at bit 70 (ga10x_sass.h
+     ATOMG_UNIFORM__RA32; sm_80 corpus bytes a8 79 0c 06 0f 10 00 00
+     c8 e1 1e 08 ..., "ATOMG.E.ADD.STRONG.GPU PT, R12,
+     desc[UR8][R6.64+0x10], R15").
+     Bit 71 is not a field of the row and stays the corpus's.  */
+  for (i = 0; i < insn->nfields; i++)
+    {
+      const struct cuda_enc_field *f = &fields[insn->first_field + i];
+
+      if (f->kind != K_MEM && f->lo <= 90 && 90 < f->lo + f->width)
+	{
+	  if (urpos != 64)
+	    return false;
+	  put_bits (lo, hi, 24, 8, base);
+	  put_bits (lo, hi, 64, 6, ureg);
+	  put_bits (lo, hi, 70, 1, (uint64_t) wide);
+	  put_bits (lo, hi, 40, 24, (uint64_t) op->imm);
+	  put_bits (lo, hi, 91, 1, 1);
+	  *mask_lo = (uint64_t) 0xffffff << 40;
+	  *mask_hi = ((uint64_t) 1 << 27) | 0x7f;
+	  return true;
+	}
+    }
   put_bits (lo, hi, 24, 8, base);
   put_bits (lo, hi, urpos, 8, ureg);
   put_bits (lo, hi, 40, 24, (uint64_t) op->imm);
