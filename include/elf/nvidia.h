@@ -224,6 +224,11 @@ struct cuda_sr_name
   const char *name;
 };
 
+/* Numbers 40..68 other than the long-standing ones were read off pairs of
+   (our number, nvdisasm name) over the sm_75..sm_88 corpus; each number met
+   one name on every arch.  0x18 is not listed: nvdisasm calls it
+   SR_MACHINE_ID_0 on sm_75 and SR_SW_SCRATCH on sm_80..sm_88.  */
+
 static const struct cuda_sr_name cuda_sr_names[] =
 {
   { 0, "SR_LANEID" },
@@ -235,10 +240,23 @@ static const struct cuda_sr_name cuda_sr_names[] =
   { 37, "SR_CTAID.X" },
   { 38, "SR_CTAID.Y" },
   { 39, "SR_CTAID.Z" },
+  { 40, "SR_NTID" },
+  { 41, "SR_CirQueueIncrMinusOne" },
   { 42, "SR_NLATC" },
+  { 44, "SR_SM_SPA_VERSION" },
+  { 47, "SR_SWINHI" },
+  { 48, "SR_SWINLO" },
   { 50, "SR_SMEMSZ" },
+  { 53, "SR_LWINSZ" },
+  { 54, "SR_LMEMLOSZ" },
+  { 55, "SR_LMEMHIOFF" },
+  { 56, "SR_EQMASK" },
+  { 57, "SR_LTMASK" },
   { 61, "SR_REGALLOC" },
+  { 64, "SR_GLOBALERRORSTATUS" },
+  { 66, "SR_WARPERRORSTATUS" },
   { 67, "SR_VIRTUALSMID" },
+  { 68, "SR_VIRTUALENGINEID" },
   { 133, "SR_TTU_TICKET_INFO" },
   { 136, "SR_CgaCtaId" },
 };
