@@ -2341,8 +2341,18 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	}
       saw_suffix_parsed = true;
       if (!encode_one (req, family, fields, groups, insn, &suf, formkey, cond,
-		       &lo, &hi, &cost, &crel, &cnrel))
+		       &lo, &hi, &cost, &crel, &cnrel)
+	  && !(!enc_err_fatal && (suf.n != 0 || suf.strong_gpu)
+	       && cuda_form_known (insn, formkey)
+	       && (suf.n = 0, suf.strong_gpu = false,
+		   encode_one (req, family, fields, groups, insn, &suf,
+			       formkey, cond, &lo, &hi, &cost, &crel,
+			       &cnrel))))
 	{
+	  /* (A suffix the row has no field for -- the gv10x compare is
+	     icmp_HI, not dstfmt_HI -- is still the printed form the corpus
+	     knows for the row: its facts pin the modifier bits, so the
+	     row is retried without the suffix table.)  */
 	  if (enc_err_fatal)
 	    {
 	      *err = enc_err;
