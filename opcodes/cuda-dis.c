@@ -2503,9 +2503,13 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  else if (kind[2] == CUDA_SASS_OP_IMM && val[2] == 1)
 	    (*info->fprintf_func) (info->stream, ".IADD");
 	  /* A multiplication by a power of two with Rc == RZ is printed as
-	     a shift.  Only the multipliers NVIDIA's nvdisasm prints as .SHL
-	     in the sm_75..sm_88 corpus (0x2..0x20); it prints 0x10000 as a
-	     plain IMAD, so the rule is not extended past what it shows.  */
+	     a shift.  This rule is CORPUS-FITTED, not NVIDIA's criterion:
+	     the header has no encoding bit for it (KEYWORD_PSEUDO_OPCODE_SHL
+	     is defined but no encoder uses it), so .SHL is an assembler
+	     pseudo-opcode spelled from operand values.  Only the multipliers
+	     nvdisasm prints as .SHL in the sm_75..sm_88 corpus are renamed
+	     (0x2, 0x4, 0x8, 0x10, 0x20); 0x10000 is printed as a plain IMAD
+	     there and 0x40..0x8000 never occur, so they are left alone.  */
 	  else if (n >= 4 && kind[2] == CUDA_SASS_OP_IMM
 		   && kind[3] != CUDA_SASS_OP_IMM && val[3] == 0xff
 		   && (val[2] == 0x2 || val[2] == 0x4 || val[2] == 0x8
