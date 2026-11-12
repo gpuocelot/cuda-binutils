@@ -769,6 +769,7 @@ cuda_print_descriptor_token (disassemble_info *info,
   unsigned int token = ops[i].token;
   unsigned int ur = 0, reg = 0xff, off = 0;
   bool have_ur = false, have_reg = false, have_off = false;
+  bool ur_is_z = false;
   unsigned int j;
 
   for (j = 0; j < insn->nops; j++)
@@ -781,6 +782,8 @@ cuda_print_descriptor_token (disassemble_info *info,
 	{
 	  ur = (unsigned int) cuda_field_value (op, lw, hw);
 	  have_ur = true;
+	  /* The zero uniform register is the all-ones value of the field.  */
+	  ur_is_z = (op->width < 32 && ur == (1U << op->width) - 1);
 	}
       else if (op->kind == CUDA_SASS_OP_GPR
 	       || op->kind == CUDA_SASS_OP_UGPR)
@@ -806,12 +809,22 @@ cuda_print_descriptor_token (disassemble_info *info,
   if (strncmp (insn->mnemonic, "STS", 3) == 0
       || strncmp (insn->mnemonic, "LDS", 3) == 0)
     {
-      if (have_reg && have_ur)
-	(*info->fprintf_func) (info->stream, "[R%u+UR%u]", reg, ur);
-      else if (have_reg)
-	(*info->fprintf_func) (info->stream, "[R%u]", reg);
-      else if (have_ur)
-	(*info->fprintf_func) (info->stream, "[UR%u]", ur);
+      /* A URZ part is not printed, nor is a zero offset.  */
+      if (have_ur && ur_is_z)
+	have_ur = false;
+      (*info->fprintf_func) (info->stream, "[");
+      if (have_reg)
+	{
+	  if (reg == 0xff)
+	    (*info->fprintf_func) (info->stream, "RZ");
+	  else
+	    (*info->fprintf_func) (info->stream, "R%u", reg);
+	}
+      if (have_ur)
+	(*info->fprintf_func) (info->stream, "%sUR%u", have_reg ? "+" : "", ur);
+      if (have_off && off != 0)
+	(*info->fprintf_func) (info->stream, "+0x%x", off);
+      (*info->fprintf_func) (info->stream, "]");
       return;
     }
 
@@ -861,6 +874,26 @@ cuda_token_mod_value (const struct cuda_sass_insn *insn,
   return false;
 }
 
+static int cuda_volta_reuse_bit (const struct cuda_sass_operand *op);
+static int cuda_bit_value (unsigned long long lw, unsigned long long hw,
+			   int bit);
+
+/* Whether INSN is a row of one of the Volta+ tables (sm_70..sm_90a).  */
+
+static bool
+cuda_insn_is_volta (const struct cuda_sass_insn *insn)
+{
+  static const struct cuda_sass_table *const t[] =
+    { &cuda_sass_gv10x_table, &cuda_sass_tu10x_table,
+      &cuda_sass_ga10x_table };
+  unsigned int k;
+
+  for (k = 0; k < sizeof t / sizeof t[0]; k++)
+    if (insn >= t[k]->insns && insn < t[k]->insns + t[k]->count)
+      return true;
+  return false;
+}
+
 /* Print a ".reuse" suffix when the instruction sets the reuse bit that
    belongs to the operand's token.  */
 
@@ -870,8 +903,15 @@ cuda_print_reuse (disassemble_info *info, const struct cuda_sass_insn *insn,
 		  unsigned long long lw, unsigned long long hw)
 {
   unsigned int v;
+  int bit;
 
   if (cuda_token_mod_value (insn, ops, i, "reuse", lw, hw, &v) && v != 0)
+    (*info->fprintf_func) (info->stream, ".reuse");
+  else if (cuda_insn_is_volta (insn)
+	   && (bit = cuda_volta_reuse_bit (&ops[i])) >= 0
+	   && cuda_bit_value (lw, hw, bit) != 0)
+    /* The Volta+ tables leave the control word out; the reuse slot of a
+       register source is a fact of the format (see cuda_volta_reuse).  */
     (*info->fprintf_func) (info->stream, ".reuse");
 }
 
@@ -1795,7 +1835,6 @@ cuda_print_iadd3_volta (disassemble_info *info,
   for (i = 0; i < insn->nops; i++)
     {
       const struct cuda_sass_operand *op = &ops[i];
-      int bit;
 
       if (op->kind == CUDA_SASS_OP_GUARD
 	  || op->kind == CUDA_SASS_OP_IMPLICIT
@@ -1804,12 +1843,8 @@ cuda_print_iadd3_volta (disassemble_info *info,
       if (op->kind == CUDA_SASS_OP_PRED && omit_pair)
 	continue;
       (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
+      /* The reuse suffix is printed by cuda_print_operand.  */
       cuda_print_operand (info, insn, ops, i, lw, hw);
-      /* The destination is never marked reused; its field starts at bit
-	 16, which has no reuse slot.  */
-      bit = cuda_volta_reuse_bit (op);
-      if (bit >= 0 && cuda_bit_value (lw, hw, bit) != 0)
-	(*info->fprintf_func) (info->stream, ".reuse");
       printed = true;
     }
   return true;
