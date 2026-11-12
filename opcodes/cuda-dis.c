@@ -1469,29 +1469,22 @@ cuda_print_operand (disassemble_info *info,
        barReg field of BMOV/BREAK/BSSY/BSYNC is a slot, printed "B0".  */
     (*info->fprintf_func) (info->stream, "0x%x",
 			   (unsigned int) cuda_field_value (op, lw, hw));
+  else if (op->kind == CUDA_SASS_OP_BAR && cuda_name_is (op, "RpcN"))
+    /* KEYWORD_PC_REG_RPC_LO 0, KEYWORD_PC_REG_RPC_HI 1.  */
+    (*info->fprintf_func) (info->stream, "Rpc.%s",
+			   cuda_field_value (op, lw, hw) ? "HI" : "LO");
   else if (op->kind == CUDA_SASS_OP_BAR && cuda_name_is (op, "cbu_state"))
     {
-      /* The convergence-barrier unit state of a BMOV.  The values are the
-	 header's KEYWORD_CBU_STATE_DIST_* (ga10x_sass.h, tu10x_sass.h):
-	 0..15 are the barriers B0..B15, 16..31 the named states.  NVIDIA
-	 spells a trailing _LO/_HI/_<digit> of a keyword with a dot
-	 ("ATEXIT_PC.HI", "THREAD_STATE_ENUM.4", "TRAP_RETURN_PC.LO") and
-	 keeps the others ("MEXITED", "OPT_STACK"), as the sm_80 corpus
-	 prints them.  */
-      static const char *const cbu_names[16] =
-	{
-	  "THREAD_STATE_ENUM.0", "THREAD_STATE_ENUM.1",
-	  "THREAD_STATE_ENUM.2", "THREAD_STATE_ENUM.3",
-	  "THREAD_STATE_ENUM.4", "TRAP_RETURN_PC.LO", "TRAP_RETURN_PC.HI",
-	  "TRAP_RETURN_MASK", "MEXITED", "MKILL", "MACTIVE", "MATEXIT",
-	  "OPT_STACK", "API_CALL_DEPTH", "ATEXIT_PC.LO", "ATEXIT_PC.HI"
-	};
+      /* The convergence-barrier unit state of a BMOV: B0..B15, then the
+	 named states of cuda_cbu_state_names (include/elf/nvidia.h, shared
+	 with the assembler).  */
       unsigned int v = (unsigned int) cuda_field_value (op, lw, hw);
 
-      if (v < 16)
+      if (v < CUDA_CBU_STATE_NAMED)
 	(*info->fprintf_func) (info->stream, "B%u", v);
-      else if (v < 32)
-	(*info->fprintf_func) (info->stream, "%s", cbu_names[v - 16]);
+      else if (v < CUDA_CBU_STATE_NAMED + 16)
+	(*info->fprintf_func) (info->stream, "%s",
+			       cuda_cbu_state_names[v - CUDA_CBU_STATE_NAMED]);
       else
 	(*info->fprintf_func) (info->stream, "0x%x", v);
     }
@@ -2964,6 +2957,20 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       && strncmp (confirmed_name, "BAR.SYNCALL", 11) == 0)
     return width;
 
+  /* The 64-bit moves to the convergence unit and to the return PC have a
+     fixed destination that no field encodes (the header's BMOV_DST64_*
+     and RPCMOV_DSTPC64_* variants carry only the source): NVIDIA prints
+     it on every such word ("BMOV.64 ATEXIT_PC, R20", "RPCMOV.64 Rpc,
+     URZ"; sm_80 corpus 9 of 9 BMOV.64 and 5 of 5 RPCMOV.64).  */
+  if (confirmed_name != NULL
+      && (strcmp (confirmed_name, "BMOV.64") == 0
+	  || strcmp (confirmed_name, "RPCMOV.64") == 0))
+    {
+      (*info->fprintf_func) (info->stream, " %s",
+			     confirmed_name[0] == 'B' ? "ATEXIT_PC" : "Rpc");
+      printed = 1;
+    }
+
   /* P2R <reg>, PR, <source>: the PR operand is implicit in the encoding.  */
   if (strcmp (insn->mnemonic, "P2R") == 0)
     {
@@ -3229,7 +3236,13 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	      || op->kind == CUDA_SASS_OP_MODIFIER
 	      || op->kind == CUDA_SASS_OP_TMEM
 	      || op->kind == CUDA_SASS_OP_VECTOR
-	      || (i > 0 && op->kind == CUDA_SASS_OP_PRED))
+	      || (i > 0 && op->kind == CUDA_SASS_OP_PRED
+		  /* An optional branch predicate that is not PT is printed
+		     before the target: the header's short BRA encoder fixes
+		     Pp (87..89) to PT, and NVIDIA prints "@!P0 BRA P1,
+		     0x530" when it is not (sm_80 corpus).  */
+		  && !(cuda_pred_optional (op) && cuda_table_marks_preds (table)
+		       && !cuda_pred_omitted (op, lw, hw))))
 	    continue;
 	  (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
 	  cuda_print_operand (info, insn, table->ops + insn->first_op, i, lw, hw);
