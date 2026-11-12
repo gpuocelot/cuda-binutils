@@ -60,6 +60,14 @@ enum cuda_sass_operand_kind
 
 #define CUDA_SASS_TOKEN_NONE 0xff
 
+/* PART of a predicate operand (kind CUDA_SASS_OP_PRED): the operand is
+   optional.  The encoding header's short encoder fixes it to PT, so the
+   assembler supplies PT when the source leaves it out, and NVIDIA's
+   disassembler leaves it out when it holds PT.  Set by
+   nvbinutils/tools/gen_sass_tables.py; no other predicate uses PART.  */
+
+#define CUDA_SASS_PART_OPTIONAL_PT 1
+
 /* One operand: a bit range in the 128-bit instruction.  Bits 0..63 are in
    the LO word, 64..127 in the HI word.  TOKEN/PART group fields that form
    one printed operand; BASE is the operand index of the register a memory
