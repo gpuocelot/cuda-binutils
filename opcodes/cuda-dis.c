@@ -967,7 +967,12 @@ enum cuda_hidden_field
      "[RZ.U32+UR7+-0x1]" (the sm_90 spelling) or, 64-bit,
      "desc[UR7][RZ.64+-0x1]" (sm_80..sm_88) / "[RZ.64+UR7+-0x1]"
      (sm_75).  */
-  CUDA_HIDDEN_RZ_WIDTH
+  CUDA_HIDDEN_RZ_WIDTH,
+  /* TTUOPEN's e_HI at bit 72.  NVIDIA prints neither value (both words
+     are blank instruction slots), while the decoder names both TTUOPEN:
+     16 words / one exact text on each of sm_75 and sm_86, values 0 and
+     1.  Lossless: TTUOPEN.NOE / TTUOPEN.E.  */
+  CUDA_HIDDEN_TTUOPEN_E
 };
 
 static bool
@@ -1478,31 +1483,6 @@ cuda_print_operand (disassemble_info *info,
 				   prefix, v,
 				   cuda_mem_stride_suffix (insn, ops, lw, hw), off);
 	  return;
-	}
-
-      /* The coordinate register of a surface access is printed as an
-	 address: "SULD.D.BA.2D.STRONG.SM.TRAP R6, [R6], 0x0, 0x5f",
-	 "SUST.D.BA.2D.STRONG.SM.TRAP [R2], R13, 0x0, 0x60" (sm_70..sm_88
-	 corpus).  Only a table carrying bank5/tsPtrIdx has this spelling.  */
-      if (op->kind == CUDA_SASS_OP_GPR && cuda_name_is (op, "Ra")
-	  && (strncmp (insn->mnemonic, "SULD", 4) == 0
-	      || strncmp (insn->mnemonic, "SUST", 4) == 0))
-	{
-	  unsigned int k;
-	  bool surface_imm = false;
-
-	  for (k = 0; k < insn->nops; k++)
-	    if (ops[k].kind == CUDA_SASS_OP_IMM
-		&& (cuda_name_is (&ops[k], "Sb_bank")
-		    || cuda_name_is (&ops[k], "Sb_addr")))
-	      surface_imm = true;
-	  if (surface_imm)
-	    {
-	      (*info->fprintf_func) (info->stream, "[");
-	      cuda_print_gpr (info, v);
-	      (*info->fprintf_func) (info->stream, "]");
-	      return;
-	    }
 	}
 
       {
@@ -3021,6 +3001,25 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       order = cuda_printed_suffix (info->mach, opcode, bit91, lw, hw);
       if (order != NULL)
 	(*info->fprintf_func) (info->stream, ".%s", order);
+    }
+
+  /* NVIDIA prints neither value of TTUOPEN's e_HI field (bit 72), so the
+     default text drops a real bit.  Lossless uses the explicit suffixes
+     gas accepts; bare TTUOPEN stays ambiguous and gas refuses it.  */
+  if (strcmp (insn->mnemonic, "TTUOPEN") == 0
+      && cuda_print_hidden (info, CUDA_HIDDEN_TTUOPEN_E))
+    {
+      unsigned int e = 0;
+
+      for (i = 0; i < insn->nops; i++)
+	if (table->ops[insn->first_op + i].kind == CUDA_SASS_OP_MODIFIER
+	    && cuda_name_is (&table->ops[insn->first_op + i], "e"))
+	  {
+	    e = (unsigned int) cuda_field_value (
+	      &table->ops[insn->first_op + i], lw, hw);
+	    break;
+	  }
+      (*info->fprintf_func) (info->stream, e ? ".E" : ".NOE");
     }
 
   /* Opt-in diagnostic for the 12-bit fallback: -M cuda=bit91.  The default
