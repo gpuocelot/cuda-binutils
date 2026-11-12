@@ -88,6 +88,13 @@ cuda_printed_table (unsigned int mach)
 {
   switch (mach)
     {
+    /* The Volta+ corpus rules are per decode-table generation: sm_75 is
+       tu10x, sm_80..89 share the ga10x encodings.  */
+    case 75:
+      return cuda_sass_printed_tu10x;
+    case 80: case 81: case 82: case 83: case 84:
+    case 85: case 86: case 87: case 88: case 89:
+      return cuda_sass_printed_ga10x;
     case 90:
       return cuda_sass_printed_sm90a;
     case 100:
