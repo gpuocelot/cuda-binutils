@@ -678,6 +678,51 @@ cuda_print_mod_suffixes (disassemble_info *info,
 	      && cop_names[v] != NULL)
 	    (*info->fprintf_func) (info->stream, ".%s", cop_names[v]);
 	}
+      else if (op->name != NULL && strncmp (op->name, "sem", 3) == 0
+	       && mem && info->mach == 75)
+	{
+	  /* The tu10x header (sm_75) encodes the memory ordering of a load
+	     or store in three fields: sem (80:79; CONSTANT 0, WEAK 1,
+	     STRONG 2, MMIO 3), sco (78:77; CTA 0, SM 1, GPU 2, SYS 3) and
+	     private (76).  NVIDIA prints a weak access by its scope alone
+	     ("LD.E.SYS", "ST.E.CTA") and a strong one as STRONG.<scope>.  */
+	  static const char *const sco_names[] = { "CTA", "SM", "GPU", "SYS" };
+	  unsigned int j, sco = 4, priv = 0;
+
+	  for (j = 0; j < insn->nops; j++)
+	    if (ops[j].kind == CUDA_SASS_OP_MODIFIER && ops[j].name != NULL)
+	      {
+		if (strncmp (ops[j].name, "sco", 3) == 0)
+		  sco = (unsigned int) cuda_field_value (&ops[j], lw, hw);
+		else if (strncmp (ops[j].name, "private", 7) == 0)
+		  priv = (unsigned int) cuda_field_value (&ops[j], lw, hw);
+	      }
+	  if (v == 0)
+	    (*info->fprintf_func) (info->stream, ".CONSTANT");
+	  else if (sco < 4)
+	    (*info->fprintf_func) (info->stream, "%s.%s",
+				   v == 2 ? ".STRONG" : v == 3 ? ".MMIO" : "",
+				   sco_names[sco]);
+	  if (priv)
+	    (*info->fprintf_func) (info->stream, ".PRIVATE");
+	}
+      else if (op->name != NULL && strncmp (op->name, "cond", 4) == 0
+	       && strcmp (m, "BRA") == 0)
+	{
+	  /* BRA's cond field (33:32): NOCOND 0, U 1, DIV 2, CONV 3.  */
+	  static const char *const cond_names[] = { NULL, "U", "DIV", "CONV" };
+
+	  if (v < 4 && cond_names[v] != NULL)
+	    (*info->fprintf_func) (info->stream, ".%s", cond_names[v]);
+	}
+      else if (op->name != NULL && strncmp (op->name, "depth", 5) == 0
+	       && strcmp (m, "EXIT") == 0)
+	{
+	  /* EXIT's no_atexit parameter sits in the depth field (bit 86):
+	     NONO_ATEXIT 0, NO_ATEXIT 1.  */
+	  if (v == 1)
+	    (*info->fprintf_func) (info->stream, ".NO_ATEXIT");
+	}
       else if (op->name != NULL && strncmp (op->name, "sem", 3) == 0)
 	{
 	  if (v == 1)
@@ -1241,6 +1286,32 @@ cuda_print_operand (disassemble_info *info,
       unsigned int off = cuda_field_value (op, lw, hw);
 
       (*info->fprintf_func) (info->stream, "[0x%x]", off);
+    }
+  else if (op->kind == CUDA_SASS_OP_BAR && cuda_name_is (op, "cbu_state"))
+    {
+      /* The convergence-barrier unit state of a BMOV.  The values are the
+	 header's KEYWORD_CBU_STATE_DIST_* (ga10x_sass.h, tu10x_sass.h):
+	 0..15 are the barriers B0..B15, 16..31 the named states.  NVIDIA
+	 spells a trailing _LO/_HI/_<digit> of a keyword with a dot
+	 ("ATEXIT_PC.HI", "THREAD_STATE_ENUM.4", "TRAP_RETURN_PC.LO") and
+	 keeps the others ("MEXITED", "OPT_STACK"), as the sm_80 corpus
+	 prints them.  */
+      static const char *const cbu_names[16] =
+	{
+	  "THREAD_STATE_ENUM.0", "THREAD_STATE_ENUM.1",
+	  "THREAD_STATE_ENUM.2", "THREAD_STATE_ENUM.3",
+	  "THREAD_STATE_ENUM.4", "TRAP_RETURN_PC.LO", "TRAP_RETURN_PC.HI",
+	  "TRAP_RETURN_MASK", "MEXITED", "MKILL", "MACTIVE", "MATEXIT",
+	  "OPT_STACK", "API_CALL_DEPTH", "ATEXIT_PC.LO", "ATEXIT_PC.HI"
+	};
+      unsigned int v = (unsigned int) cuda_field_value (op, lw, hw);
+
+      if (v < 16)
+	(*info->fprintf_func) (info->stream, "B%u", v);
+      else if (v < 32)
+	(*info->fprintf_func) (info->stream, "%s", cbu_names[v - 16]);
+      else
+	(*info->fprintf_func) (info->stream, "0x%x", v);
     }
   else if (op->kind == CUDA_SASS_OP_BAR)
     (*info->fprintf_func) (info->stream, "B%u",
