@@ -1200,6 +1200,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
   /* The negation bits the source states ("-Rn"): the corpus does not
      fill them, the source does.  */
   uint64_t neg_lo = 0, neg_hi = 0;
+  bool next_is_pred;
   /* The source leaves out the row's predicate pair, which the printer does
      when both are PT (CUDA_ENC_F_OMIT_PT_PAIR): the source has exactly two
      operands fewer than the row has groups.  A constant-bank source is
@@ -1221,11 +1222,20 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       const struct cuda_enc_group *grp = &groups[insn->first_group + g];
       const struct cuda_operand *op;
 
+      /* The next source operand a group would take: a constant-bank
+	 source that no group holds is skipped, as the loop below does.  */
+      {
+	unsigned int nx = opidx;
+
+	while (nx < req->nops && req->ops[nx].kind == CUDA_OP_CBANK
+	       && !cuda_group_takes_cbank (insn, grp))
+	  nx++;
+	next_is_pred = nx < req->nops && req->ops[nx].kind == CUDA_OP_PRED;
+      }
       if (grp->kind == K_PRED
 	  && (omit_pair
 	      || ((insn->flags & CUDA_ENC_F_OPTIONAL_PT) != 0
-		  && (opidx >= req->nops
-		      || req->ops[opidx].kind != CUDA_OP_PRED))))
+		  && !next_is_pred)))
 	{
 	  /* PT; a negation bit in the group is set: the predicate the
 	     printer leaves out is "!PT" (the IADD3 carry-ins of a form that
@@ -1270,6 +1280,22 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	  /* BAR.SYNCALL has no operands: the barrier id and the count are
 	     both zero.  */
 	  if (suf->syncall)
+	    {
+	      for (i = 0; i < grp->nf; i++)
+		{
+		  const struct cuda_enc_field *f
+		    = &fields[insn->first_field + grp->fidx[i]];
+		  put_bits (&lo, &hi, f->lo, f->width, 0);
+		}
+	      continue;
+	    }
+	  /* An immediate the header's short encoder fixes to zero is left
+	     out when it is zero (binutils bcad2a8ad): "BPT.DRAIN",
+	     "BRX R2", the count of "BAR.SYNC R2".  */
+	  if (grp->kind == K_IMM
+	      && (strncasecmp (req->mnemonic, "bpt", 3) == 0
+		  || strncasecmp (req->mnemonic, "brx", 3) == 0
+		  || strncasecmp (req->mnemonic, "bar", 3) == 0))
 	    {
 	      for (i = 0; i < grp->nf; i++)
 		{
@@ -1363,9 +1389,17 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	      uint64_t v;
 	      if (f->kind == K_GPR || f->kind == K_UGPR)
 		{
-		  if (op->reg == ~0U)
+		  /* An absolute address `[0x10]' is how the printer writes
+		     a zero-register base (nvdisasm prints `STL [0xfffdc4], R1'
+		     for Ra = RZ): fill the base field with RZ.  Only the
+		     vector-register base; a uniform base field is not
+		     printed this way.  */
+		  if (op->reg == ~0U && f->kind == K_GPR)
+		    v = 0xff;
+		  else if (op->reg == ~0U)
 		    return false;
-		  v = op->reg;
+		  else
+		    v = op->reg;
 		}
 	      else if (f->kind == K_IMM || f->kind == K_MEM)
 		{
@@ -1666,6 +1700,47 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	cbank_lo |= m_lo;
 	cbank_hi |= m_hi;
       }
+
+  /* The sign of a constant-bank source ("-c[0x0][0x160]", and "~c[...]"
+     in a .X form): bit 63 of the row's S?_negate field (binutils
+     253ac89a5, bcad2a8ad).  A sign the row has no bit for is refused.  */
+  {
+    unsigned int oi;
+
+    for (oi = 0; oi < req->nops; oi++)
+      {
+	const struct cuda_operand *cop = &req->ops[oi];
+	unsigned int sign = cop->flags & (CUDA_OPF_NEGATE | CUDA_OPF_COMPLEMENT);
+	bool ext = cuda_has_token (req->mnemonic, "X");
+	const struct cuda_enc_field *nf = NULL;
+
+	if (cop->kind != CUDA_OP_CBANK)
+	  continue;
+	for (i = 0; i < insn->nfields; i++)
+	  {
+	    const struct cuda_enc_field *f = &fields[insn->first_field + i];
+	    if (f->lo == 63 && f->width == 1 && f->name != NULL
+		&& strstr (f->name, "negate") != NULL)
+	      nf = f;
+	  }
+	if (nf == NULL)
+	  {
+	    if (sign != 0)
+	      {
+		enc_neg_unfit = true;
+		return false;
+	      }
+	    continue;
+	  }
+	if (sign == (ext ? CUDA_OPF_NEGATE : CUDA_OPF_COMPLEMENT))
+	  {
+	    enc_neg_unfit = true;
+	    return false;
+	  }
+	put_bits (&lo, &hi, 63, 1, sign != 0);
+	neg_lo |= (uint64_t) 1 << 63;
+      }
+  }
 
   /* Guard.  */
   for (i = 0; i < insn->nfields; i++)
