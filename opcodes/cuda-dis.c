@@ -1180,31 +1180,6 @@ cuda_memory_offset_is_signed (const struct cuda_sass_insn *insn)
 	   || strncmp (m, "LDS", 3) == 0 || strncmp (m, "STS", 3) == 0);
 }
 
-/* The sign of a source operand: a one-bit modifier based on it whose
-   part says negation ("-R0", the header's <R>_NEG) or inversion ("~R3",
-   <R>_INV); see gen_sass_tables.py.  */
-
-static void
-cuda_print_src_sign (disassemble_info *info,
-		     const struct cuda_sass_insn *insn,
-		     const struct cuda_sass_operand *ops, unsigned int i,
-		     unsigned long long lw, unsigned long long hw)
-{
-  unsigned int j;
-
-  for (j = 0; j < insn->nops; j++)
-    if (ops[j].kind == CUDA_SASS_OP_MODIFIER && ops[j].base == i
-	&& ops[j].width == 1
-	&& (ops[j].part & (CUDA_SASS_PART_NEGATE | CUDA_SASS_PART_INVERT))
-	&& cuda_field_value (&ops[j], lw, hw) != 0)
-      {
-	(*info->fprintf_func) (info->stream, "%s",
-			       (ops[j].part & CUDA_SASS_PART_NEGATE)
-			       ? "-" : "~");
-	return;
-      }
-}
-
 static void
 cuda_print_operand (disassemble_info *info,
 		    const struct cuda_sass_insn *insn,
@@ -1269,7 +1244,6 @@ cuda_print_operand (disassemble_info *info,
 	if (cuda_token_mod_value (insn, ops, i, "neg", lw, hw, &neg)
 	    && neg != 0)
 	  (*info->fprintf_func) (info->stream, "-");
-	cuda_print_src_sign (info, insn, ops, i, lw, hw);
 	if (cuda_token_mod_value (insn, ops, i, "abs", lw, hw, &absv)
 	    && absv != 0)
 	  (*info->fprintf_func) (info->stream, "|");
@@ -2567,7 +2541,6 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   unsigned int bit91;
   bool low_confidence;
   bool confirmed = false;
-  const char *confirmed_name = NULL;
   const struct cuda_sass_table *table;
   const struct cuda_sass_insn *insn;
   unsigned int i;
@@ -2672,7 +2645,6 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
     const char *size;
 
     confirmed = (name != NULL);
-    confirmed_name = name;
     if (confirmed)
       {
 	/* The confirmed name is the whole name: the size, the alias and
@@ -2781,13 +2753,6 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  return width;
 	}
     }
-
-  /* BAR.SYNCALL has no operand at all (BAR_SYNCALL_NOSRC_II in the
-     header; 209 sm_80 corpus lines print "BAR.SYNCALL").  The mode is in
-     the name the corpus confirms, not in a bit the table tells apart.  */
-  if (confirmed_name != NULL
-      && strncmp (confirmed_name, "BAR.SYNCALL", 11) == 0)
-    return width;
 
   /* P2R <reg>, PR, <source>: the PR operand is implicit in the encoding.  */
   if (strcmp (insn->mnemonic, "P2R") == 0)
@@ -3062,24 +3027,11 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       /* Pu is the destination predicate, Pv the boolean operand and Pp the
 	 comparison predicate (the header's parameter names do not match
 	 NVIDIA's output order).  */
-      /* The extended compare (bit 72, printed ".EX"; the header's
-	 ISETP_*_EX variants take it as the parameter ex) ends with the
-	 predicate Pr (bits 70..68, negated by bit 71): "ISETP.NE.AND.EX P0,
-	 PT, R0, R9, PT, P0".  The other variants have no Pr.  */
-      bool ex = false;
-
-      for (i = 0; i < insn->nops; i++)
-	if (ops[i].kind == CUDA_SASS_OP_MODIFIER && cuda_name_is (&ops[i], "e")
-	    && cuda_field_value (&ops[i], lw, hw) != 0)
-	  ex = true;
-
-      for (int pass = 0; pass < 5; pass++)
+      for (int pass = 0; pass < 4; pass++)
 	for (i = 0; i < insn->nops; i++)
 	  {
 	    const struct cuda_sass_operand *op = &ops[i];
 
-	    if (pass == 4 && (!ex || !cuda_name_is (op, "Pr")))
-	      continue;
 	    if (pass == 0 && !cuda_name_is (op, "Pu"))
 	      continue;
 	    if (pass == 1
@@ -3155,28 +3107,6 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
      when it is not PT.  The placement is a fact of the corpus (481 of 481
      sm_80 LOP3.LUT with a predicate destination); the encoding header
      does not state the printed order.  */
-  /* ATOM and ATOMG print their predicate destination Pu first too, and
-     always (the header's short encoder takes it as a parameter): "ATOM.E.
-     CAS.STRONG.GPU PT, R5, [R8], R4, R5" (sm_80 corpus, 946 lines over
-     sm_75..sm_90).  */
-  bool atom_pu = (strncmp (insn->mnemonic, "ATOM", 4) == 0
-		  && cuda_table_marks_preds (table));
-
-  if (atom_pu)
-    for (i = 0; i < insn->nops; i++)
-      {
-	const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
-
-	if (op->kind == CUDA_SASS_OP_PRED && cuda_name_is (op, "Pu"))
-	  {
-	    (*info->fprintf_func) (info->stream, " ");
-	    cuda_print_operand (info, insn, table->ops + insn->first_op, i,
-				lw, hw);
-	    printed = 1;
-	    break;
-	  }
-      }
-
   if (strcmp (insn->mnemonic, "LOP3.LUT") == 0)
     for (i = 0; i < insn->nops; i++)
       {
@@ -3212,8 +3142,6 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       /* An optional predicate that holds PT is not printed.  */
       if (cuda_pred_omitted (op, lw, hw))
 	continue;
-      if (atom_pu && op->kind == CUDA_SASS_OP_PRED && cuda_name_is (op, "Pu"))
-	continue;
       /* LOP3.LUT prints its optional predicate destination before the
 	 register destination; see above.  */
       if (cuda_pred_optional (op) && strcmp (insn->mnemonic, "LOP3.LUT") == 0)
@@ -3240,15 +3168,6 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	continue;
       /* BAR has a barrier id and an arrival count; NVIDIA prints only the
 	 id.  */
-      /* The count of BAR.SYNC and BAR.RED is optional, default 0: the
-	 header's *_OPTIONALCOUNT_* short encoders fix Sc to 0, and NVIDIA
-	 prints "BAR.SYNC R2" for a count of 0.  */
-      if (op->kind == CUDA_SASS_OP_IMM && cuda_name_is (op, "Sc")
-	  && confirmed_name != NULL
-	  && (strncmp (confirmed_name, "BAR.SYNC", 8) == 0
-	      || strncmp (confirmed_name, "BAR.RED", 7) == 0)
-	  && cuda_field_value (op, lw, hw) == 0)
-	continue;
       if (op->kind == CUDA_SASS_OP_IMM
 	  && strncmp (insn->mnemonic, "BAR", 3) == 0)
 	{
