@@ -639,6 +639,9 @@ cuda_mnemonic_is_setp (const char *m)
    precision for SETP; cache, size, atomic operation and scope for memory
    operations.  */
 
+static bool cuda_name_is (const struct cuda_sass_operand *op,
+			  const char *name);
+
 static void
 cuda_print_mod_suffixes (disassemble_info *info,
 			 const struct cuda_sass_insn *insn,
@@ -678,15 +681,21 @@ cuda_print_mod_suffixes (disassemble_info *info,
 	continue;
       v = (unsigned int) cuda_field_value (op, lw, hw);
 
-      if (op->name != NULL && strncmp (op->name, "dstfmt", 6) == 0 && setp)
+      /* The compare and the boolean operation of a compare instruction:
+	 the headers name the fields after the bits they hold and name them
+	 differently - tu10x and ga10x call them dstfmt_HI (78:76) and
+	 iswzA_HI (75:74), gv10x calls them icmp_HI (78:76) and bop_HI
+	 (75:74).  The bits are the same, so the suffix is the same.  */
+      if (op->name != NULL && setp
+	  && (cuda_name_is (op, "dstfmt") || cuda_name_is (op, "icmp")))
 	{
 	  const char *s = cuda_cmp_suffix (v);
 
 	  if (s != NULL)
 	    (*info->fprintf_func) (info->stream, ".%s", s);
 	}
-      else if (op->name != NULL && strncmp (op->name, "iswzA", 5) == 0
-	       && setp)
+      else if (op->name != NULL && setp
+	       && (cuda_name_is (op, "iswzA") || cuda_name_is (op, "bop")))
 	{
 	  const char *s = cuda_bool_suffix (v);
 
