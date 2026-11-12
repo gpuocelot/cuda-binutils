@@ -116,6 +116,12 @@ enum cuda_operand_kind
    [Rn+URm+off] (LDS), or the UR of desc[URm][Rn.64+off]: the uniform
    register is in UREG.  */
 #define CUDA_OPF_UREG_INDEX 0x100
+/* [Rn.X4]: the shared-memory address register is scaled by four (LDS,
+   bit 78 of the word, as nvdisasm prints it).  */
+#define CUDA_OPF_SCALE_X4   0x200
+/* [Rn.U32+URm+off]: the uniform-window layout of a global address, the
+   base register 32 bits wide (bit 90 clear).  */
+#define CUDA_OPF_U32        0x400
 
 /* One parsed operand.  Only the fields relevant to KIND are meaningful;
    REG is ~0U when a memory-like operand has no base register.  */

@@ -426,7 +426,19 @@ cuda_parse_mem (char *s, struct cuda_operand *op, const char *tok)
       return true;
     }
 
-  if (*s == '.')
+  if (*s == '.' && (s[1] == 'X' || s[1] == 'x') && s[2] == '4'
+      && (s[3] == '\0' || s[3] == '+' || s[3] == '-'))
+    {
+      op->flags |= CUDA_OPF_SCALE_X4;
+      s += 3;
+    }
+  else if (*s == '.' && strncasecmp (s + 1, "U32", 3) == 0
+	   && (s[4] == '\0' || s[4] == '+' || s[4] == '-'))
+    {
+      op->flags |= CUDA_OPF_U32;
+      s += 4;
+    }
+  else if (*s == '.')
     {
       char *end;
       s++;

@@ -651,6 +651,103 @@ cuda_group_takes_cbank (const struct cuda_enc_insn *insn,
    printed LD.E) uses.  So the layout is written here, as for the
    constant-bank descriptor, and MASK_LO keeps the corpus facts off it.
    Any other row refuses the operand.  */
+/* desc[URn][Rk.64+off] of a global-memory MEMDESC row (LDG 0x981, ST
+   0x985, STG 0x986, ...) on sm_80..sm_90: Ra 24..31, the offset at
+   40..63, the UR at 32..37, or at 64..69 when the row's data register
+   holds 32..39 (the stores), and bit 91 set.  Measured on the corpus
+   words (LDG.E.U8 R9 ... 0x0c at bit 32, STG.E.U8 ... 0x0a at bit 64) and
+   read back by nvdisasm -b SM80.  objdump prints these words without the
+   descriptor on sm_80..sm_89 ("[Rk.64+off]", as nvdisasm does): that
+   text does not say which UR, so it is refused (cuda_hidden_desc), and
+   the full spelling is accepted here.  */
+static bool
+cuda_put_memdesc (const struct cuda_insn_request *req,
+		  const struct cuda_enc_insn *insn,
+		  const struct cuda_enc_field *fields,
+		  const struct cuda_enc_group *grp,
+		  const struct cuda_operand *op,
+		  uint64_t *lo, uint64_t *hi, uint64_t *mask_lo,
+		  uint64_t *mask_hi)
+{
+  unsigned int i, urpos = 32;
+  bool ra = false;
+
+  bool desc = op->kind == CUDA_OP_DESC;
+
+  if (op->reg == ~0U || op->ureg > 63)
+    return false;
+  if (op->width != 0 && op->width != 64)
+    return false;
+  /* The uniform window ([Rk.U32+URn+off]) needs both the .U32 and the
+     UR; the descriptor takes neither.  */
+  if (!desc && !((op->flags & CUDA_OPF_U32)
+		 && (op->flags & CUDA_OPF_UREG_INDEX)))
+    return false;
+  if (desc && (op->flags & CUDA_OPF_U32))
+    return false;
+  if (op->imm < -(1LL << 23) || op->imm > (1LL << 23) - 1)
+    {
+      snprintf (enc_err, sizeof (enc_err),
+		"memory offset 0x%llx for `%s' does not fit the signed 24-bit "
+		"field", (unsigned long long) op->imm, req->mnemonic);
+      enc_err_fatal = true;
+      return false;
+    }
+  for (i = 0; i < grp->nf; i++)
+    {
+      const struct cuda_enc_field *f = &fields[insn->first_field + grp->fidx[i]];
+      if (f->kind == K_GPR && f->lo == 24)
+	ra = true;
+    }
+  for (i = 0; i < insn->nfields; i++)
+    if (fields[insn->first_field + i].lo == 32
+	&& fields[insn->first_field + i].kind == K_GPR)
+      urpos = 64;
+  if (!ra)
+    return false;
+  put_bits (lo, hi, 24, 8, op->reg);
+  put_bits (lo, hi, urpos, 8, op->ureg);
+  put_bits (lo, hi, 40, 24, (uint64_t) op->imm);
+  put_bits (lo, hi, 91, 1, 1);
+  /* Bit 90 (input_reg_sz_32_dist) selects the layout: set for the
+     descriptor, clear for the uniform window (705 of 705 corpus words,
+     binutils c3a043dd2).  */
+  put_bits (lo, hi, 90, 1, desc ? 1 : 0);
+  *mask_lo = (uint64_t) 0xffffff << 40;
+  *mask_hi = (uint64_t) 3 << 26;
+  if (urpos == 32)
+    *mask_lo |= (uint64_t) 0xff << 32;
+  else
+    *mask_hi |= 0xff;
+  return true;
+}
+
+/* "[Rk.64+off]" on a global-memory row of sm_80..sm_89: the word is the
+   MEMDESC layout, whose uniform register neither objdump nor nvdisasm
+   prints.  The text does not determine the word, so it is refused
+   instead of silently encoding the 32-bit-address row.  */
+static bool
+cuda_hidden_desc (const struct cuda_insn_request *req,
+		  const struct cuda_operand *op)
+{
+  const char *m = req->mnemonic;
+
+  if (op->kind != CUDA_OP_MEM || op->width != 64
+      || req->mach < 80 || req->mach > 89)
+    return false;
+  if (!(strncasecmp (m, "LDG", 3) == 0 || strncasecmp (m, "STG", 3) == 0
+	|| strncasecmp (m, "RED", 3) == 0 || strncasecmp (m, "ATOMG", 5) == 0
+	|| strncasecmp (m, "LD.", 3) == 0 || strncasecmp (m, "ST.", 3) == 0
+	|| strcasecmp (m, "LD") == 0 || strcasecmp (m, "ST") == 0))
+    return false;
+  snprintf (enc_err, sizeof (enc_err),
+	    "`[R%u.64]' in `%s' on sm_%u is the descriptor form whose uniform "
+	    "register is not printed; write desc[URn][R%u.64...] to say "
+	    "which, refusing to guess", op->reg, m, req->mach, op->reg);
+  enc_err_fatal = true;
+  return true;
+}
+
 static bool
 cuda_put_ur_address (const struct cuda_insn_request *req,
 		     const struct cuda_enc_insn *insn,
@@ -665,7 +762,12 @@ cuda_put_ur_address (const struct cuda_insn_request *req,
   bool is_desc = op->kind == CUDA_OP_DESC;
   const char *m = insn->mnemonic;
 
-  if (req->mach < 80 || req->mach > 89)
+  if (strstr (insn->name, "MEMDESC") != NULL
+      && (is_desc || (op->flags & CUDA_OPF_U32))
+      && req->mach >= 80 && req->mach <= 90)
+    return cuda_put_memdesc (req, insn, fields, grp, op, lo, hi, mask_lo,
+			     mask_hi);
+  if (req->mach < 80 || req->mach > 90)
     return false;
   /* LDL is printed desc[URn][R1.64+off] by objdump and [R1+URn+off] by
      nvdisasm; LDS is [Rk+URn+off] in both.  LD with bit 91 set is
@@ -1196,6 +1298,19 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       /* A branch target may be written as a symbol: the immediate field
 	 then receives zero and the front end emits a CUDA relocation, the
 	 same shape nvcc produces for a cross-function branch.  */
+      if (grp->kind == K_MEM && cuda_hidden_desc (req, op))
+	return false;
+      /* [Rn.X4] is LDS only (bit 78; nvdisasm -b SM80 prints it for the
+	 words that have it set).  A scaled address anywhere else is
+	 refused.  */
+      if (op->kind == CUDA_OP_MEM && (op->flags & CUDA_OPF_SCALE_X4))
+	{
+	  if (strcasecmp (insn->mnemonic, "LDS") != 0
+	      || req->mach < 75 || req->mach > 90)
+	    return false;
+	  put_bits (&lo, &hi, 78, 1, 1);
+	  cbank_hi |= (uint64_t) 1 << 14;
+	}
       if (grp->kind == K_MEM
 	  && (op->kind == CUDA_OP_DESC
 	      || (op->kind == CUDA_OP_MEM
@@ -1218,6 +1333,10 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       if (grp->kind == K_MEM)
 	{
 	  if (op->kind != CUDA_OP_MEM)
+	    return false;
+	  /* A ".U32" base names the uniform-window layout, which only
+	     cuda_put_ur_address encodes.  */
+	  if (op->flags & CUDA_OPF_U32)
 	    return false;
 	  for (i = 0; i < grp->nf; i++)
 	    {
@@ -1810,7 +1929,9 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	  bool has_desc = false;
 	  for (oi = 0; oi < req->nops; oi++)
 	    if (req->ops[oi].kind == CUDA_OP_DESC
-		|| req->ops[oi].kind == CUDA_OP_TMEM)
+		|| req->ops[oi].kind == CUDA_OP_TMEM
+		|| (req->ops[oi].kind == CUDA_OP_MEM
+		    && (req->ops[oi].flags & CUDA_OPF_U32)))
 	      has_desc = true;
 	  if (!has_desc)
 	    continue;
