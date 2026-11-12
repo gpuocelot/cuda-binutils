@@ -88,6 +88,13 @@ cuda_printed_table (unsigned int mach)
 {
   switch (mach)
     {
+    /* The Volta+ corpus rules are per decode-table generation: sm_75 is
+       tu10x, sm_80..89 share the ga10x encodings.  */
+    case 75:
+      return cuda_sass_printed_tu10x;
+    case 80: case 81: case 82: case 83: case 84:
+    case 85: case 86: case 87: case 88: case 89:
+      return cuda_sass_printed_ga10x;
     case 90:
       return cuda_sass_printed_sm90a;
     case 100:
@@ -739,6 +746,24 @@ cuda_name_is (const struct cuda_sass_operand *op, const char *name)
 	      || strncmp (op->name + len, "_HI", 3) == 0));
 }
 
+/* An optional predicate operand (see CUDA_SASS_PART_OPTIONAL_PT).  */
+
+static bool
+cuda_pred_optional (const struct cuda_sass_operand *op)
+{
+  return (op->kind == CUDA_SASS_OP_PRED
+	  && (op->part & CUDA_SASS_PART_OPTIONAL_PT) != 0);
+}
+
+/* An optional predicate operand that holds PT: NVIDIA does not print it.  */
+
+static bool
+cuda_pred_omitted (const struct cuda_sass_operand *op,
+		   unsigned long long lw, unsigned long long hw)
+{
+  return cuda_pred_optional (op) && cuda_field_value (op, lw, hw) == 7;
+}
+
 static void
 cuda_print_predicate (disassemble_info *info,
 		      const struct cuda_sass_insn *insn,
@@ -755,6 +780,24 @@ cuda_print_predicate (disassemble_info *info,
     (*info->fprintf_func) (info->stream, "%s%u", uniform ? "UP" : "P", v);
 }
 
+/* The sign bit of a memory offset field of the given width.  */
+static unsigned long long
+cuda_offset_sign_bit (unsigned int width)
+{
+  if (width == 0 || width >= 32)
+    return 0x80000000ULL;
+  return 1ULL << (width - 1);
+}
+
+/* The magnitude of a negative memory offset.  */
+static unsigned long long
+cuda_offset_magnitude (unsigned int width, unsigned int off)
+{
+  if (width == 0 || width >= 32)
+    return 0x100000000ULL - off;
+  return (1ULL << width) - off;
+}
+
 /* A composite memory operand is a single token holding the descriptor
    register selector, the base register and the offset: NVIDIA prints it as
    desc[URn][Rk.64+off].  */
@@ -768,6 +811,7 @@ cuda_print_descriptor_token (disassemble_info *info,
 {
   unsigned int token = ops[i].token;
   unsigned int ur = 0, reg = 0xff, off = 0;
+  unsigned int off_width = 32;
   bool have_ur = false, have_reg = false, have_off = false;
   bool ur_is_z = false;
   unsigned int j;
@@ -799,36 +843,55 @@ cuda_print_descriptor_token (disassemble_info *info,
 	       || op->kind == CUDA_SASS_OP_MEM)
 	{
 	  off = (unsigned int) cuda_field_value (op, lw, hw);
+	  off_width = op->width;
 	  have_off = true;
 	}
     }
 
-  /* Shared/local memory forms address through a register plus a uniform
-     register: [R5+UR4].  Global memory uses a descriptor:
-     desc[UR4][R5.64+off].  */
+  /* The shared and local memory families (LDS, STS, LDL, STL) address
+     through a register plus a uniform register: [R5+UR4].  NVIDIA never
+     prints a descriptor for them; the corpus has no desc[ in an LDS, STS,
+     LDL or STL.  */
   if (strncmp (insn->mnemonic, "STS", 3) == 0
-      || strncmp (insn->mnemonic, "LDS", 3) == 0)
+      || strncmp (insn->mnemonic, "LDS", 3) == 0
+      || strncmp (insn->mnemonic, "LDL", 3) == 0
+      || strncmp (insn->mnemonic, "STL", 3) == 0)
     {
       /* A URZ part is not printed, nor is a zero offset.  */
       if (have_ur && ur_is_z)
 	have_ur = false;
-      (*info->fprintf_func) (info->stream, "[");
-      if (have_reg)
+      if (!have_reg)
 	{
-	  if (reg == 0xff)
-	    (*info->fprintf_func) (info->stream, "RZ");
-	  else
-	    (*info->fprintf_func) (info->stream, "R%u", reg);
+	  /* An address without a base register is the offset alone.  */
+	  if (have_off && off != 0)
+	    (*info->fprintf_func) (info->stream, "[0x%x]", off);
+	  return;
 	}
+      (*info->fprintf_func) (info->stream, "[");
+      if (reg != 0xff)
+	(*info->fprintf_func) (info->stream, "R%u", reg);
+      else if (!have_ur)
+	/* Without a uniform register the zero base register is part of
+	   the address ("LDS R2, [RZ]"); with one the address is the
+	   uniform register alone ("LDS R13, [UR4]").  */
+	(*info->fprintf_func) (info->stream, "RZ");
       if (have_ur)
-	(*info->fprintf_func) (info->stream, "%sUR%u", have_reg ? "+" : "", ur);
+	(*info->fprintf_func) (info->stream, "%sUR%u",
+			       reg != 0xff ? "+" : "", ur);
       if (have_off && off != 0)
 	(*info->fprintf_func) (info->stream, "+0x%x", off);
       (*info->fprintf_func) (info->stream, "]");
       return;
     }
 
-  if (have_ur)
+  /* A global memory address uses a descriptor: desc[UR4][R5.64+off].
+     The descriptor is a Hopper-and-later thing: NVIDIA prints the very
+     same 128-bit word as "STG.E [R2.64], R7" on sm_80 and as
+     "STG.E desc[UR4][R2.64], R7" on sm_90 (280 such words in the
+     corpus, sm_75..sm_88 never print a descriptor and sm_90 and later
+     always do), so the printed form depends on the machine and not on
+     the encoding.  */
+  if (have_ur && info->mach >= 90)
     (*info->fprintf_func) (info->stream, "desc[UR%u]", ur);
   if (have_reg)
     {
@@ -837,7 +900,15 @@ cuda_print_descriptor_token (disassemble_info *info,
       else
 	(*info->fprintf_func) (info->stream, "[R%u.64", reg);
       if (have_off && off != 0)
-	(*info->fprintf_func) (info->stream, "+0x%x", off);
+	{
+	  /* The offset of a global address is a signed one: NVIDIA prints
+	     "[R2+-0x2]" and not "[R2+0xfffffe]".  */
+	  if ((off & cuda_offset_sign_bit (off_width)) != 0)
+	    (*info->fprintf_func) (info->stream, "+-0x%llx",
+				   cuda_offset_magnitude (off_width, off));
+	  else
+	    (*info->fprintf_func) (info->stream, "+0x%x", off);
+	}
       if (reg != 0xff)
 	(*info->fprintf_func) (info->stream, "]");
     }
@@ -981,6 +1052,21 @@ cuda_half_to_float (unsigned int h)
 static void
 cuda_print_gpr (disassemble_info *info, unsigned int v);
 
+/* Whether NVIDIA prints the offset of this memory operand signed.  The
+   global address families print a negative offset ("[R2+-0x2]"), the
+   local and shared ones print it unsigned ("[0xfffff0]").  Measured over
+   the corpus: every negative offset of an LD, ST, LDG, STG, RED or ATOM
+   is printed with a minus sign and no offset of an LDL, STL, LDS or STS
+   ever is.  */
+static bool
+cuda_memory_offset_is_signed (const struct cuda_sass_insn *insn)
+{
+  const char *m = insn->mnemonic;
+
+  return !(strncmp (m, "LDL", 3) == 0 || strncmp (m, "STL", 3) == 0
+	   || strncmp (m, "LDS", 3) == 0 || strncmp (m, "STS", 3) == 0);
+}
+
 static void
 cuda_print_operand (disassemble_info *info,
 		    const struct cuda_sass_insn *insn,
@@ -1027,9 +1113,12 @@ cuda_print_operand (disassemble_info *info,
 	    }
 	  else if (off == 0)
 	    (*info->fprintf_func) (info->stream, "[%s%u]", prefix, v);
-	  else if (ops[i + 1].width == 32 && (off & 0x80000000U) != 0)
-	    (*info->fprintf_func) (info->stream, "[%s%u+-0x%x]",
-				   prefix, v, 0x100000000ULL - off);
+	  else if (cuda_memory_offset_is_signed (insn)
+		   && (off & cuda_offset_sign_bit (ops[i + 1].width)) != 0)
+	    (*info->fprintf_func) (info->stream, "[%s%u+-0x%llx]",
+				   prefix, v,
+				   cuda_offset_magnitude (ops[i + 1].width,
+							 off));
 	  else
 	    (*info->fprintf_func) (info->stream, "[%s%u+0x%x]",
 				   prefix, v, off);
@@ -1830,6 +1919,42 @@ cuda_print_iadd3_volta (disassemble_info *info,
       }
   if (pu < 0 || cop < 0)
     return false;
+
+  /* A table that marks the pair optional (see CUDA_SASS_PART_OPTIONAL_PT)
+     gets NVIDIA's spelling: the carry-out predicates follow the
+     destination, and the trailing ones that hold PT are left out
+     ("IADD3 R0, P0, R0, 0x6600, RZ").  Measured on the sm_80 corpus: 716
+     of 716 IADD3 with a predicate print it right after Rd.  A pair with
+     pu=PT and cop not PT prints "PT, Pn": no such instruction is in the
+     corpus, so that spelling is the one the assembler syntax allows, not
+     one NVIDIA was seen to print.  */
+  for (i = 0; i < insn->nops; i++)
+    if (cuda_pred_optional (&ops[i]))
+      {
+	unsigned int npred = (cop != 7 ? 2 : pu != 7 ? 1 : 0);
+
+	for (i = 0; i < insn->nops; i++)
+	  {
+	    const struct cuda_sass_operand *op = &ops[i];
+
+	    if (op->kind == CUDA_SASS_OP_GUARD
+		|| op->kind == CUDA_SASS_OP_IMPLICIT
+		|| op->kind == CUDA_SASS_OP_MODIFIER
+		|| op->kind == CUDA_SASS_OP_PRED)
+	      continue;
+	    (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
+	    cuda_print_operand (info, insn, ops, i, lw, hw);
+	    if (!printed && npred > 0)
+	      (*info->fprintf_func) (info->stream, ", %s", pu == 7 ? "PT" : "");
+	    if (!printed && npred > 0 && pu != 7)
+	      (*info->fprintf_func) (info->stream, "P%d", pu);
+	    if (!printed && npred > 1)
+	      (*info->fprintf_func) (info->stream, ", P%d", cop);
+	    printed = true;
+	  }
+	return true;
+      }
+
   omit_pair = (pu == 7 && cop == 7);
 
   for (i = 0; i < insn->nops; i++)
@@ -2377,6 +2502,16 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	    (*info->fprintf_func) (info->stream, ".SHL");
 	  else if (kind[2] == CUDA_SASS_OP_IMM && val[2] == 1)
 	    (*info->fprintf_func) (info->stream, ".IADD");
+	  /* A multiplication by a power of two with Rc == RZ is printed as
+	     a shift.  Only the multipliers NVIDIA's nvdisasm prints as .SHL
+	     in the sm_75..sm_88 corpus (0x2..0x20); it prints 0x10000 as a
+	     plain IMAD, so the rule is not extended past what it shows.  */
+	  else if (n >= 4 && kind[2] == CUDA_SASS_OP_IMM
+		   && kind[3] != CUDA_SASS_OP_IMM && val[3] == 0xff
+		   && (val[2] == 0x2 || val[2] == 0x4 || val[2] == 0x8
+		       || val[2] == 0x10 || val[2] == 0x20)
+		   && info->mach >= 75 && info->mach <= 89)
+	    (*info->fprintf_func) (info->stream, ".SHL");
 	}
     }
 
@@ -2762,6 +2897,25 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   {
     bool bar_imm = false;
 
+  /* LOP3.LUT prints its optional predicate destination first, before the
+     register destination ("LOP3.LUT P2, RZ, R0, 0x100, RZ, 0xc0, !PT"),
+     when it is not PT.  The placement is a fact of the corpus (481 of 481
+     sm_80 LOP3.LUT with a predicate destination); the encoding header
+     does not state the printed order.  */
+  if (strcmp (insn->mnemonic, "LOP3.LUT") == 0)
+    for (i = 0; i < insn->nops; i++)
+      {
+	const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+
+	if (cuda_pred_optional (op) && !cuda_pred_omitted (op, lw, hw))
+	  {
+	    (*info->fprintf_func) (info->stream, " ");
+	    cuda_print_operand (info, insn, table->ops + insn->first_op, i,
+				lw, hw);
+	    printed = 1;
+	  }
+      }
+
   for (i = 0; i < insn->nops; i++)
     {
       const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
@@ -2773,6 +2927,13 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  || op->kind == CUDA_SASS_OP_VECTOR)
 	continue;
       if (op->kind == CUDA_SASS_OP_MEM && op->base != 0xff)
+	continue;
+      /* An optional predicate that holds PT is not printed.  */
+      if (cuda_pred_omitted (op, lw, hw))
+	continue;
+      /* LOP3.LUT prints its optional predicate destination before the
+	 register destination; see below.  */
+      if (cuda_pred_optional (op) && strcmp (insn->mnemonic, "LOP3.LUT") == 0)
 	continue;
       /* IMAD/UIMAD have an implicit predicate field that NVIDIA never
 	 prints; IADD3 and friends do print their PT operands.  LOP3.LUT
@@ -2823,7 +2984,8 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	{
 	  const struct cuda_sass_operand *op = &ops[i];
 
-	  if (op->kind == CUDA_SASS_OP_PRED)
+	  /* The optional predicate destination was printed first.  */
+	  if (op->kind == CUDA_SASS_OP_PRED && !cuda_pred_optional (op))
 	    {
 	      unsigned int v = (unsigned int) cuda_field_value (op, lw, hw);
 	      bool neg = ((hw >> 26) & 1) != 0;
