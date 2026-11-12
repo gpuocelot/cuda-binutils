@@ -3254,9 +3254,50 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       return width;
     }
 
+  /* PLOP3_LUT_2OUT (ga10x): the two predicate results, the three
+     predicate inputs, then the two truth tables, uimm8 (split: 76..72 high,
+     66..64 low) before vimm8 (23..16): "PLOP3.LUT P1, PT, P4, P5, PT,
+     0xf8, 0x8f" (sm_80 corpus).  */
   if (strcmp (insn->mnemonic, "PLOP3") == 0)
     {
       const struct cuda_sass_operand *ops = table->ops + insn->first_op;
+      static const char *const order[] = { "Pu", "cop", "Pp", "Pq", "Pr" };
+      int hi_part = -1, lo_part = -1, vimm = -1;
+      unsigned int k;
+
+      for (i = 0; i < insn->nops; i++)
+	if (ops[i].kind == CUDA_SASS_OP_IMM && cuda_name_is (&ops[i], "uimm8"))
+	  {
+	    if (ops[i].part == 0)
+	      hi_part = i;
+	    else
+	      lo_part = i;
+	  }
+	else if (ops[i].kind == CUDA_SASS_OP_IMM && cuda_name_is (&ops[i], "Rd"))
+	  vimm = i;
+      if (hi_part >= 0 && lo_part >= 0 && vimm >= 0)
+	{
+	  for (k = 0; k < 5; k++)
+	    for (i = 0; i < insn->nops; i++)
+	      if (ops[i].kind == CUDA_SASS_OP_PRED
+		  && cuda_name_is (&ops[i], order[k]))
+		{
+		  (*info->fprintf_func) (info->stream, "%s",
+					 printed ? ", " : " ");
+		  cuda_print_operand (info, insn, ops, i, lw, hw);
+		  printed = 1;
+		}
+	  (*info->fprintf_func) (info->stream, "%s0x%x, 0x%x",
+				 printed ? ", " : " ",
+				 (unsigned int) ((cuda_field_value (&ops[hi_part],
+								   lw, hw)
+						  << ops[lo_part].width)
+						 | cuda_field_value (&ops[lo_part],
+								     lw, hw)),
+				 (unsigned int) cuda_field_value (&ops[vimm],
+								  lw, hw));
+	  return width;
+	}
 
       for (int pass = 0; pass < 4; pass++)
 	for (i = 0; i < insn->nops; i++)
