@@ -3461,6 +3461,16 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       /* An optional predicate that holds PT is not printed.  */
       if (cuda_pred_omitted (op, lw, hw))
 	continue;
+      /* B2R_BAR, B2R_WARP and B2R_RESULT share opcode 0x31c and only
+	 B2R_BAR has the barrier name (57..54): its short encoder pins
+	 stride (79..78) to KEYWORD_BARMDBAR_BAR = 0, while WARP and RESULT
+	 keep their mode there.  NVIDIA prints "B2R.WARP R4" and
+	 "B2R.RESULT R4" without it (sm_80 corpus: 23 + 16 lines).  */
+      if (op->kind == CUDA_SASS_OP_BAR && cuda_name_is (op, "barname")
+	  && strcmp (insn->mnemonic, "B2R") == 0
+	  && cuda_table_marks_preds (table)
+	  && ((hw >> 14) & 3) != 0)
+	continue;
       /* Nor an optional immediate that holds 0.  */
       if (op->kind == CUDA_SASS_OP_IMM
 	  && (op->part & CUDA_SASS_PART_OPTIONAL_ZERO) != 0
