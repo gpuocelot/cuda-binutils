@@ -1,0 +1,16 @@
+#!/bin/sh
+# Reject a commit message that carries a Co-Authored-By trailer naming Claude
+# (or any other Anthropic agent).  Commits in this tree are authored by their
+# committer alone.
+#
+# This is a commit-msg hook rather than pre-commit: pre-commit runs before the
+# message exists, so only commit-msg can see it.
+#
+# Enabled by:  git config core.hooksPath .githooks
+
+if grep -inE '^[[:space:]]*co-authored-by:.*(claude|anthropic)' "$1" >&2; then
+    echo >&2
+    echo "commit-msg: the message above carries a Co-Authored-By trailer for" >&2
+    echo "an AI agent; remove it and commit again." >&2
+    exit 1
+fi
