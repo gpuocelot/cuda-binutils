@@ -755,6 +755,31 @@ cuda_pred_optional (const struct cuda_sass_operand *op)
 	  && (op->part & CUDA_SASS_PART_OPTIONAL_PT) != 0);
 }
 
+/* True when TABLE carries the optional-predicate marks at all (the
+   generator writes them for ga10x).  The per-mnemonic predicate skips of
+   the printer are for the tables without them.  */
+
+static bool
+cuda_table_marks_preds (const struct cuda_sass_table *table)
+{
+  static const struct cuda_sass_table *cached;
+  static bool cached_value;
+  unsigned int k, j;
+
+  if (table == cached)
+    return cached_value;
+  cached = table;
+  cached_value = false;
+  for (k = 0; k < table->count && !cached_value; k++)
+    for (j = 0; j < table->insns[k].nops; j++)
+      if (cuda_pred_optional (&table->ops[table->insns[k].first_op + j]))
+	{
+	  cached_value = true;
+	  break;
+	}
+  return cached_value;
+}
+
 /* An optional predicate operand that holds PT: NVIDIA does not print it.  */
 
 static bool
@@ -1154,7 +1179,20 @@ cuda_print_operand (disassemble_info *info,
       cuda_print_reuse (info, insn, ops, i, lw, hw);
     }
   else if (op->kind == CUDA_SASS_OP_PRED)
-    cuda_print_predicate (info, insn, op, lw, hw);
+    {
+      unsigned int j;
+
+      /* The negation of a predicate is a one-bit modifier based on it
+	 (the header's <P>_NOT parameter; see gen_sass_tables.py).  */
+      for (j = 0; j < insn->nops; j++)
+	if (ops[j].kind == CUDA_SASS_OP_MODIFIER && ops[j].base == i
+	    && ops[j].width == 1 && cuda_field_value (&ops[j], lw, hw) != 0)
+	  {
+	    (*info->fprintf_func) (info->stream, "!");
+	    break;
+	  }
+      cuda_print_predicate (info, insn, op, lw, hw);
+    }
   else if (op->kind == CUDA_SASS_OP_MEM)
     {
       unsigned int off = cuda_field_value (op, lw, hw);
@@ -1323,6 +1361,7 @@ cuda_is_const_form (const struct cuda_sass_insn *insn,
 	|| strcmp (m, "IMAD") == 0
 	|| strcmp (m, "IMAD.WIDE") == 0
 	|| strcmp (m, "IADD3") == 0
+	|| strcmp (m, "IADD3.X") == 0
 	|| strcmp (m, "LEA") == 0
 	|| strcmp (m, "ULDC") == 0
 	|| strcmp (m, "LDCU") == 0
@@ -1521,14 +1560,33 @@ cuda_print_const_form (disassemble_info *info,
 
   /* IADD3 and LEA: [predicate], Ra, c[bank][offset], Rc.  The predicate
      destination is printed when the encoding has one and it is not PT.  */
-  if (strcmp (m, "IADD3") == 0 || strcmp (m, "LEA") == 0)
+  if (strcmp (m, "IADD3") == 0 || strcmp (m, "IADD3.X") == 0
+      || strcmp (m, "LEA") == 0)
     {
+      bool marked = false;
+      unsigned int k;
+
+      for (k = 0; k < insn->nops; k++)
+	if (cuda_pred_optional (&ops[k]))
+	  marked = true;
       if (has_rd)
 	{
 	  (*info->fprintf_func) (info->stream, " ");
 	  cuda_print_gpr (info, rd);
 	}
-      if (cuda_operand_value (insn, ops, "Pu", lw, hw, &pu) && pu != 7)
+      if (marked)
+	{
+	  /* The optional carry-out predicates that are not PT, in the order
+	     of the row, right after the destination.  */
+	  for (k = 0; k < insn->nops; k++)
+	    if (cuda_pred_optional (&ops[k])
+		&& !cuda_pred_omitted (&ops[k], lw, hw))
+	      {
+		(*info->fprintf_func) (info->stream, ", ");
+		cuda_print_operand (info, insn, ops, k, lw, hw);
+	      }
+	}
+      else if (cuda_operand_value (insn, ops, "Pu", lw, hw, &pu) && pu != 7)
 	(*info->fprintf_func) (info->stream, ", P%u", pu);
       if (has_ra)
 	{
@@ -1547,6 +1605,15 @@ cuda_print_const_form (disassemble_info *info,
 	      cuda_print_gpr (info, rc);
 	    }
 	}
+      /* The carry-in predicates of IADD3.X (Pp, Pq) are printed whatever
+	 they hold, last: "IADD3.X R5, R5, c[0x0][0x164], RZ, P0, !PT".  */
+      if (marked)
+	for (k = 0; k < insn->nops; k++)
+	  if (ops[k].kind == CUDA_SASS_OP_PRED && !cuda_pred_optional (&ops[k]))
+	    {
+	      (*info->fprintf_func) (info->stream, ", ");
+	      cuda_print_operand (info, insn, ops, k, lw, hw);
+	    }
       return true;
     }
 
@@ -2920,9 +2987,15 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  }
       }
 
+  /* A table whose predicates carry the optional mark (ga10x) is printed
+     by the rule; the IMAD/UIMAD predicate skip below is for the tables
+     without the mark.  */
+  bool marked = cuda_table_marks_preds (table);
+
   for (i = 0; i < insn->nops; i++)
     {
       const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+      bool first = !printed;
 
       if (op->kind == CUDA_SASS_OP_GUARD
 	  || op->kind == CUDA_SASS_OP_IMPLICIT
@@ -2936,8 +3009,13 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       if (cuda_pred_omitted (op, lw, hw))
 	continue;
       /* LOP3.LUT prints its optional predicate destination before the
-	 register destination; see below.  */
+	 register destination; see above.  */
       if (cuda_pred_optional (op) && strcmp (insn->mnemonic, "LOP3.LUT") == 0)
+	continue;
+      /* An optional predicate destination (Pu, Pv) follows the register
+	 destination; it is printed right after it, below.  */
+      if (cuda_pred_optional (op)
+	  && (cuda_name_is (op, "Pu") || cuda_name_is (op, "Pv")))
 	continue;
       /* IMAD/UIMAD have an implicit predicate field that NVIDIA never
 	 prints; IADD3 and friends do print their PT operands.  LOP3.LUT
@@ -2947,8 +3025,8 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	 shows "MATCH.ANY R5, R0" for an instruction whose table row
 	 carries the predicate field of the MATCH.ALL variant.  */
       if (op->kind == CUDA_SASS_OP_PRED
-	  && (strncmp (insn->mnemonic, "IMAD", 4) == 0
-	      || strncmp (insn->mnemonic, "UIMAD", 5) == 0
+	  && ((!marked && (strncmp (insn->mnemonic, "IMAD", 4) == 0
+			   || strncmp (insn->mnemonic, "UIMAD", 5) == 0))
 	      || strcmp (insn->mnemonic, "LOP3.LUT") == 0
 	      || strncmp (insn->mnemonic, "LDG", 3) == 0
 	      || strncmp (insn->mnemonic, "MATCH", 5) == 0
@@ -2973,6 +3051,32 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       else
 	cuda_print_operand (info, insn, table->ops + insn->first_op, i, lw, hw);
       printed = 1;
+
+      /* The optional predicate destinations that are not PT follow the
+	 register destination: "IMAD.WIDE.U32 R2, P0, R3, R4, RZ", "LEA R4,
+	 P0, R2, R6, 0x2", "VOTE.ANY R0, PT, P1" (sm_80 corpus: 4 IMAD.WIDE,
+	 39 LEA, 42 VOTE, every one after the destination).  */
+      if (first && (op->kind == CUDA_SASS_OP_GPR
+		    || op->kind == CUDA_SASS_OP_UGPR)
+	  && strcmp (insn->mnemonic, "LOP3.LUT") != 0)
+	{
+	  unsigned int k;
+
+	  for (k = 0; k < insn->nops; k++)
+	    {
+	      const struct cuda_sass_operand *pk
+		= &table->ops[insn->first_op + k];
+
+	      if (cuda_pred_optional (pk)
+		  && (cuda_name_is (pk, "Pu") || cuda_name_is (pk, "Pv"))
+		  && !cuda_pred_omitted (pk, lw, hw))
+		{
+		  (*info->fprintf_func) (info->stream, ", ");
+		  cuda_print_operand (info, insn, table->ops + insn->first_op,
+				      k, lw, hw);
+		}
+	    }
+	}
     }
   }
 

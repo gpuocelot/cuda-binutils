@@ -64,9 +64,11 @@ enum cuda_sass_operand_kind
    optional.  The encoding header's short encoder fixes it to PT, so the
    assembler supplies PT when the source leaves it out, and NVIDIA's
    disassembler leaves it out when it holds PT.  Set by
-   nvbinutils/tools/gen_sass_tables.py; no other predicate uses PART.  */
+   nvbinutils/tools/gen_sass_tables.py.  The Blackwell tables use PART for
+   the position of a field inside its token (values 0..12), so the mark is
+   a bit of its own.  */
 
-#define CUDA_SASS_PART_OPTIONAL_PT 1
+#define CUDA_SASS_PART_OPTIONAL_PT 0x80
 
 /* One operand: a bit range in the 128-bit instruction.  Bits 0..63 are in
    the LO word, 64..127 in the HI word.  TOKEN/PART group fields that form
