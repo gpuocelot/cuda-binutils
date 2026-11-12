@@ -70,6 +70,12 @@ struct cuda_enc_form
   uint64_t mask_lo, mask_hi;
   uint64_t value_lo, value_hi;
   uint64_t modvar_lo, modvar_hi;
+  /* The modifier bits that differ between corpus words printing the SAME
+     text (the whole line, operands included): the text does not carry
+     them, so the encoder refuses the form rather than fill them.  */
+  uint64_t hidden_lo, hidden_hi;
+  /* The architectures that evidence is from: bit (mach - 64).  */
+  uint32_t hidden_machs;
 };
 
 struct cuda_enc_default

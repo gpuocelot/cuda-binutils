@@ -1960,6 +1960,30 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	  uint64_t mv_lo = f->modvar_lo & ~suf_lo & ~neg_lo;
 	  uint64_t mv_hi = f->modvar_hi & ~suf_hi & ~neg_hi;
 
+	  bool hid_here = (req->mach < 64 || req->mach >= 96
+			   || (f->hidden_machs >> (req->mach - 64)) & 1);
+	  uint64_t hv_lo = hid_here ? f->hidden_lo & ~suf_lo & ~neg_lo : 0;
+	  uint64_t hv_hi = hid_here ? f->hidden_hi & ~suf_hi & ~neg_hi : 0;
+
+	  /* A field that differs between corpus words printing this very
+	     text is not in the text: whatever its majority, filling it
+	     would be a guess.  The fix is on the printer side (spell it,
+	     under -M lossless if NVIDIA does not).  */
+	  if ((hv_lo | hv_hi) != 0)
+	    {
+	      char mods[128];
+
+	      if (!cuda_varying_mods (insn, fields, hv_lo, hv_hi, mods,
+				      sizeof mods))
+		strcpy (mods, insn->mods != NULL ? insn->mods : "?");
+	      snprintf (enc_err, sizeof (enc_err),
+			"modifier '%s' of `%s' is not carried by the printed "
+			"text on sm_%u (corpus words with this very text "
+			"differ in it); refusing to guess",
+			mods, req->mnemonic, req->mach);
+	      enc_err_fatal = true;
+	      return false;
+	    }
 	  if ((mv_lo | mv_hi) != 0
 	      && (((f->value_lo & mv_lo) | (f->value_hi & mv_hi)) != 0))
 	    {
