@@ -2967,12 +2967,12 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
 	  cuda_print_operand (info, insn, table->ops + insn->first_op, i,
 			      lw, hw);
+	  /* The first printed operand is the destination register; the
+	     guard before it is not an operand.  "P2R R2, PR, RZ, 0x7f"
+	     (sm_80 corpus: 25 of 25 P2R).  */
+	  if (!printed)
+	    (*info->fprintf_func) (info->stream, ", PR");
 	  printed = 1;
-	  if (i == 0)
-	    {
-	      /* The first operand is the destination register.  */
-	      (*info->fprintf_func) (info->stream, ", PR");
-	    }
 	}
       return width;
     }
@@ -3000,19 +3000,45 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   /* R2P writes the predicate register file PR; the source is Ra.  */
   if (strcmp (insn->mnemonic, "R2P") == 0)
     {
+      /* Then the source Ra and the mask.  The mask of the immediate form
+	 is optional with default 0xff (the header's R2P_RIR short encoder
+	 fixes Ra_offset to 0xff; NVIDIA prints "R2P PR, R3, 0xf" and "R2P
+	 PR, R2"); the register form always prints its Rb, RZ included
+	 (R2P_RRR takes Rb as a parameter), or "R2P PR, R2, RZ" would read
+	 back as the immediate form.  */
+      const struct cuda_sass_operand *ops = table->ops + insn->first_op;
+      bool ra_done = false;
+
       (*info->fprintf_func) (info->stream, " PR");
       for (i = 0; i < insn->nops; i++)
 	{
-	  const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
+	  const struct cuda_sass_operand *op = &ops[i];
 
-	  if (op->kind == CUDA_SASS_OP_GPR)
+	  if (op->kind == CUDA_SASS_OP_GUARD
+	      || op->kind == CUDA_SASS_OP_IMPLICIT
+	      || op->kind == CUDA_SASS_OP_MODIFIER
+	      || (op->kind == CUDA_SASS_OP_CBANK && op->part != 0))
+	    continue;
+	  if (op->kind == CUDA_SASS_OP_GPR && !ra_done)
 	    {
 	      /* R255 is RZ ("R2P PR, RZ" in the corpus).  */
 	      (*info->fprintf_func) (info->stream, ", ");
 	      cuda_print_gpr (info,
 			      (unsigned int) cuda_field_value (op, lw, hw));
-	      break;
+	      ra_done = true;
+	      continue;
 	    }
+	  if (!ra_done)
+	    continue;
+	  if (op->kind == CUDA_SASS_OP_IMM
+	      && cuda_field_value (op, lw, hw) == 0xff)
+	    continue;
+	  (*info->fprintf_func) (info->stream, ", ");
+	  if (op->kind == CUDA_SASS_OP_GPR)
+	    cuda_print_gpr (info,
+			    (unsigned int) cuda_field_value (op, lw, hw));
+	  else
+	    cuda_print_operand (info, insn, ops, i, lw, hw);
 	}
       return width;
     }
