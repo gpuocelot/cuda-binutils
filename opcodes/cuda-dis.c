@@ -1480,6 +1480,31 @@ cuda_print_operand (disassemble_info *info,
 	  return;
 	}
 
+      /* The coordinate register of a surface access is printed as an
+	 address: "SULD.D.BA.2D.STRONG.SM.TRAP R6, [R6], 0x0, 0x5f",
+	 "SUST.D.BA.2D.STRONG.SM.TRAP [R2], R13, 0x0, 0x60" (sm_70..sm_88
+	 corpus).  Only a table carrying bank5/tsPtrIdx has this spelling.  */
+      if (op->kind == CUDA_SASS_OP_GPR && cuda_name_is (op, "Ra")
+	  && (strncmp (insn->mnemonic, "SULD", 4) == 0
+	      || strncmp (insn->mnemonic, "SUST", 4) == 0))
+	{
+	  unsigned int k;
+	  bool surface_imm = false;
+
+	  for (k = 0; k < insn->nops; k++)
+	    if (ops[k].kind == CUDA_SASS_OP_IMM
+		&& (cuda_name_is (&ops[k], "Sb_bank")
+		    || cuda_name_is (&ops[k], "Sb_addr")))
+	      surface_imm = true;
+	  if (surface_imm)
+	    {
+	      (*info->fprintf_func) (info->stream, "[");
+	      cuda_print_gpr (info, v);
+	      (*info->fprintf_func) (info->stream, "]");
+	      return;
+	    }
+	}
+
       {
 	unsigned int neg = 0, absv = 0;
 
