@@ -112,6 +112,10 @@ enum cuda_operand_kind
 /* The immediate was written as a hexadecimal literal: it spells the bits
    of the field, not a value.  */
 #define CUDA_OPF_HEX        0x80
+/* A memory address indexed by a uniform register, [Rn+URm] or
+   [Rn+URm+off] (LDS), or the UR of desc[URm][Rn.64+off]: the uniform
+   register is in UREG.  */
+#define CUDA_OPF_UREG_INDEX 0x100
 
 /* One parsed operand.  Only the fields relevant to KIND are meaningful;
    REG is ~0U when a memory-like operand has no base register.  */

@@ -399,7 +399,8 @@ cuda_parse_mem (char *s, struct cuda_operand *op, const char *tok)
       op->flags |= CUDA_OPF_UNIFORM;
       s = (char *) rest;
     }
-  else if (strcasecmp (s, "RZ") == 0)
+  else if (strncasecmp (s, "RZ", 2) == 0
+	   && (s[2] == '\0' || s[2] == '+' || s[2] == '-' || s[2] == '.'))
     {
       /* The zero register is the all-ones encoding (0xff), the same
 	 value the disassembler prints as RZ.  The closing bracket has
@@ -436,6 +437,23 @@ cuda_parse_mem (char *s, struct cuda_operand *op, const char *tok)
 	  return false;
 	}
       s = end;
+    }
+
+  /* [Rn+URm] / [Rn+URm+off]: the address is indexed by a uniform
+     register (LDS on sm_80, as the disassembler prints it).  */
+  if (s[0] == '+' && strncasecmp (s + 1, "URZ", 3) == 0
+      && (s[4] == '\0' || s[4] == '+' || s[4] == '-'))
+    {
+      op->ureg = 63;
+      op->flags |= CUDA_OPF_UREG_INDEX;
+      s += 4;
+    }
+  else if (s[0] == '+' && (s[1] == 'U' || s[1] == 'u')
+	   && cuda_parse_reg (s + 1, "UR", 63, &r, &rest))
+    {
+      op->ureg = r;
+      op->flags |= CUDA_OPF_UREG_INDEX;
+      s = (char *) rest;
     }
 
   if (*s == '+' || *s == '-')
@@ -549,6 +567,12 @@ cuda_parse_desc (char *s, struct cuda_operand *op, const char *tok)
   *close = '\0';
   if (!cuda_parse_mem (inner, op, tok))
     return false;
+  if (op->flags & CUDA_OPF_UREG_INDEX)
+    {
+      cuda_op_error (tok, _("a descriptor address has no uniform index"));
+      return false;
+    }
+  op->ureg = ureg;
   op->kind = CUDA_OP_DESC;
   return true;
 }

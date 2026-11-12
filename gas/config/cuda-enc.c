@@ -640,6 +640,76 @@ cuda_group_takes_cbank (const struct cuda_enc_insn *insn,
 	 || strcasecmp (insn->mnemonic, "LDCU") == 0;
 }
 
+/* The address of a sm_80 load whose printed form names a uniform
+   register: desc[URn][Rk.64+off] (LD with bit 72 clear, LDL) or
+   [Rk+URn+off] (LDS).  The decoder's ga10x table
+   (nvbinutils/tools/gen_sass_tables.py, UNIFORM_FIELD_NAMES) reads the
+   three of them from Ra (24..31), Ra_URb (32..37) and Ra_offset (40..63,
+   signed); the encoder table of the row has no Ra_URb field and, for LD,
+   an offset field at 32..63 that only the [Rk+off] layout (bit 72 set,
+   printed LD.E) uses.  So the layout is written here, as for the
+   constant-bank descriptor, and MASK_LO keeps the corpus facts off it.
+   Any other row refuses the operand.  */
+static bool
+cuda_put_ur_address (const struct cuda_insn_request *req,
+		     const struct cuda_enc_insn *insn,
+		     const struct cuda_enc_field *fields,
+		     const struct cuda_enc_group *grp,
+		     const struct cuda_operand *op,
+		     uint64_t *lo, uint64_t *hi, uint64_t *mask_lo)
+{
+  unsigned int i;
+  bool ra = false;
+  bool is_desc = op->kind == CUDA_OP_DESC;
+  const char *m = insn->mnemonic;
+
+  if (req->mach < 80 || req->mach > 89)
+    return false;
+  if (is_desc
+      ? !(strcasecmp (m, "LD") == 0 || strcasecmp (m, "LDL") == 0)
+      : strcasecmp (m, "LDS") != 0)
+    return false;
+  /* LD.E is the [Rk+off] layout (bit 72 set); the descriptor form is the
+     one without .E.  */
+  if (is_desc && strcasecmp (m, "LD") == 0)
+    {
+      const char *e = req->mnemonic;
+      while ((e = strchr (e, '.')) != NULL)
+	{
+	  e++;
+	  if ((e[0] == 'E' || e[0] == 'e') && (e[1] == '.' || e[1] == '\0'))
+	    return false;
+	}
+    }
+  if (op->reg == ~0U || op->ureg > 63)
+    return false;
+  if (op->width != 0 && op->width != 64)
+    return false;
+  if (!is_desc && op->width != 0)
+    return false;
+  if (op->imm < -(1LL << 23) || op->imm > (1LL << 23) - 1)
+    {
+      snprintf (enc_err, sizeof (enc_err),
+		"memory offset 0x%llx for `%s' does not fit the signed 24-bit "
+		"field", (unsigned long long) op->imm, req->mnemonic);
+      enc_err_fatal = true;
+      return false;
+    }
+  for (i = 0; i < grp->nf; i++)
+    {
+      const struct cuda_enc_field *f = &fields[insn->first_field + grp->fidx[i]];
+      if ((f->kind == K_GPR) && f->lo == 24)
+	ra = true;
+    }
+  if (!ra)
+    return false;
+  put_bits (lo, hi, 24, 8, op->reg);
+  put_bits (lo, hi, 32, 8, op->ureg);
+  put_bits (lo, hi, 40, 24, (uint64_t) op->imm);
+  *mask_lo = ~(uint64_t) 0 << 32;
+  return true;
+}
+
 static bool
 mnemonic_is_setp (const char *m)
 {
@@ -1106,6 +1176,19 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       /* A branch target may be written as a symbol: the immediate field
 	 then receives zero and the front end emits a CUDA relocation, the
 	 same shape nvcc produces for a cross-function branch.  */
+      if (grp->kind == K_MEM
+	  && (op->kind == CUDA_OP_DESC
+	      || (op->kind == CUDA_OP_MEM
+		  && (op->flags & CUDA_OPF_UREG_INDEX))))
+	{
+	  uint64_t m_lo;
+
+	  if (!cuda_put_ur_address (req, insn, fields, grp, op, &lo, &hi,
+				    &m_lo))
+	    return false;
+	  cbank_lo |= m_lo;
+	  continue;
+	}
       if (!operand_matches (grp->kind, op)
 	  && !(grp->kind == K_IMM && op->kind == CUDA_OP_SYMBOL
 	       && (insn->flags & CUDA_ENC_F_BRANCH)))
