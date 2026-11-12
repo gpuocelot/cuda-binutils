@@ -935,6 +935,69 @@ cuda_offset_magnitude (unsigned int width, unsigned int off)
   return (1ULL << width) - off;
 }
 
+/* -M lossless: print every field NVIDIA's text leaves out on the
+   architecture, in an explicit spelling the assembler accepts.  The
+   default output is NVIDIA's text; it is what the decoder is measured
+   against, and it cannot always be assembled back to the same bits.  A
+   field NVIDIA hides is named by cuda_hidden_field; the printer prints
+   it when cuda_print_hidden says so.  A spelling is added only for a
+   field that carries bits the default text drops.  */
+
+enum cuda_hidden_field
+{
+  /* The uniform register of a 64-bit global address, which sm_80..sm_88
+     do not print ("[R8.64]" for a word whose bits 32..37 hold UR12;
+     sm_90 prints "desc[UR12][R8.64]").  Lossless: desc[URn][Rk.64+off].
+     Over the corpus the field holds UR4, UR6, UR8, UR10 or UR12 (2052
+     sm_80..sm_88 words), so it cannot be inferred.  */
+  CUDA_HIDDEN_DESC_UR,
+  /* The zero base register and the address width of a uniform global
+     address below sm_90 ("[UR7+-0x1]" for both widths).  Lossless:
+     "[RZ.U32+UR7+-0x1]" (the sm_90 spelling) or, 64-bit,
+     "desc[UR7][RZ.64+-0x1]" (sm_80..sm_88) / "[RZ.64+UR7+-0x1]"
+     (sm_75).  */
+  CUDA_HIDDEN_RZ_WIDTH
+};
+
+static bool
+cuda_print_hidden (const disassemble_info *info,
+		   enum cuda_hidden_field field ATTRIBUTE_UNUSED)
+{
+  const char *o = info->disassembler_options;
+
+  /* The options are a comma-separated list.  */
+  while (o != NULL && *o != '\0')
+    {
+      size_t n = strcspn (o, ",");
+
+      if (n == 8 && strncmp (o, "lossless", 8) == 0)
+	return true;
+      o += n;
+      if (*o == ',')
+	o++;
+    }
+  return false;
+}
+
+/* The -M options of the CUDA disassembler, for objdump --help.  */
+
+void
+print_cuda_disassembler_options (FILE *stream)
+{
+  fprintf (stream, _("\n\
+The following CUDA SASS specific disassembler options are supported for use\n\
+with the -M switch (multiple options should be separated by commas):\n"));
+  fprintf (stream, _("\n\
+  lossless       Also print the fields NVIDIA's disassembler leaves out on\n\
+                 the architecture, in a spelling the assembler accepts\n\
+                 (the uniform register of a 64-bit global address on\n\
+                 sm_80..sm_88: desc[UR4][R2.64]), so that the text\n\
+                 assembles back to the same bits.\n"));
+  fprintf (stream, _("\n\
+  cuda=bit91     Mark an instruction decoded by the 12-bit opcode fallback\n\
+                 with /* bit91 */.\n"));
+}
+
 /* The stride of a shared-memory address, printed after the base register
    ("LDS.U R0, [R11.X4]"): the stride field (79..78) of LDS, STS and
    ATOMS, keywords STRIDE_X1 0, X4 1, X8 2, X16 3 of NVIDIA's header.
@@ -1090,11 +1153,16 @@ cuda_print_descriptor_token (disassemble_info *info,
 	    break;
 	  }
 
-      if (have_wide
-	  && (!wide || info->mach == 75
-	      || (info->mach < 90 && have_reg && reg == 0xff)))
+      bool rz_hidden = (info->mach < 90 && have_reg && reg == 0xff);
+
+      if (have_wide && rz_hidden && wide && info->mach != 75
+	  && cuda_print_hidden (info, CUDA_HIDDEN_RZ_WIDTH))
+	/* desc[URn][RZ.64+off], below.  */
+	;
+      else if (have_wide && (!wide || info->mach == 75 || rz_hidden))
 	{
-	  bool drop_rz = (info->mach < 90 && have_reg && reg == 0xff);
+	  bool drop_rz = (rz_hidden
+			  && !cuda_print_hidden (info, CUDA_HIDDEN_RZ_WIDTH));
 
 	  (*info->fprintf_func) (info->stream, "[");
 	  if (have_reg && !drop_rz)
@@ -1127,12 +1195,18 @@ cuda_print_descriptor_token (disassemble_info *info,
      corpus, sm_75..sm_88 never print a descriptor and sm_90 and later
      always do), so the printed form depends on the machine and not on
      the encoding.  */
-  if (have_ur && info->mach >= 90)
+  if (have_ur
+      && (info->mach >= 90
+	  || (info->mach >= 80
+	      && cuda_print_hidden (info, reg == 0xff ? CUDA_HIDDEN_RZ_WIDTH
+						     : CUDA_HIDDEN_DESC_UR))))
     (*info->fprintf_func) (info->stream, "desc[UR%u]", ur);
   if (have_reg)
     {
-      if (reg == 0xff)
+      if (reg == 0xff && !have_ur)
 	(*info->fprintf_func) (info->stream, "[RZ.64]");
+      else if (reg == 0xff)
+	(*info->fprintf_func) (info->stream, "[RZ.64");
       else
 	(*info->fprintf_func) (info->stream, "[R%u.64", reg);
       if (have_off && off != 0)
@@ -1145,7 +1219,7 @@ cuda_print_descriptor_token (disassemble_info *info,
 	  else
 	    (*info->fprintf_func) (info->stream, "+0x%x", off);
 	}
-      if (reg != 0xff)
+      if (reg != 0xff || have_ur)
 	(*info->fprintf_func) (info->stream, "]");
     }
   else if (have_off && off != 0)

@@ -586,6 +586,9 @@ disassembler_usage (FILE *stream ATTRIBUTE_UNUSED)
 #ifdef ARCH_bpf
   print_bpf_disassembler_options (stream);
 #endif
+#ifdef ARCH_cuda
+  print_cuda_disassembler_options (stream);
+#endif
   return;
 }
 
