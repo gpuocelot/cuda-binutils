@@ -281,9 +281,18 @@ cuda_trim (char *s)
   return s;
 }
 
+/* True when the token is a hexadecimal literal ("0x1f"): such a literal
+   spells the bits of the field it goes into, not a value.  */
 static bool
-cuda_parse_long (const char *s, long long *out)
+cuda_is_hex_literal (const char *s)
 {
+  if (*s == '+' || *s == '-')
+    s++;
+  return s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
+}
+
+static bool
+cuda_parse_long (const char *s, long long *out){
   char *end;
   long long v;
 
@@ -726,6 +735,19 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
     {
       op->kind = CUDA_OP_IMM;
       op->imm = v;
+      if (cuda_is_hex_literal (s))
+	/* A hexadecimal literal spells the bits of the field, the way
+	   the older prints of the floating-point constants did.  */
+	op->flags |= CUDA_OPF_HEX;
+      else
+	{
+	  /* A decimal literal is a value.  Keep it as one: a field that
+	     holds a floating-point constant reads the value the
+	     disassembler prints ("2", "1.9375"), not the bits behind
+	     it.  */
+	  op->fimm = strtod (s, NULL);
+	  op->flags |= CUDA_OPF_DECIMAL;
+	}
       return true;
     }
   else if ((*s == '.' || isdigit ((unsigned char) *s)
@@ -741,7 +763,7 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
 	{
 	  op->kind = CUDA_OP_IMM;
 	  op->fimm = d;
-	  op->flags |= CUDA_OPF_FLOAT;
+	  op->flags |= CUDA_OPF_FLOAT | CUDA_OPF_DECIMAL;
 	  return true;
 	}
       cuda_op_error (tok, _("malformed floating-point immediate"));

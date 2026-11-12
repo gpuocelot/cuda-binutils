@@ -28,6 +28,12 @@
 #define K_BAR		7
 #define K_MODIFIER	8	/* bits the printed form does not spell out */
 #define K_NEGPRED	9	/* the negated predicate of LOP3.LUT */
+/* A constant that the disassembler prints as a floating-point value: the
+   FFMA constant (IEEE binary32) and the two HFMA2 constants (IEEE
+   binary16).  The printed form is the contract, so the assembler has to
+   read the value the printer wrote, not the bits behind it.  */
+#define K_F32		10
+#define K_F16		11
 
 static char enc_err[192];
 static bool enc_err_fatal;
@@ -250,9 +256,151 @@ operand_matches (unsigned int tkind, const struct cuda_operand *op)
     case K_NEGPRED: return op->kind == CUDA_OP_PRED;
     case K_BAR:  return op->kind == CUDA_OP_BARRIER;
     case K_IMM:  return op->kind == CUDA_OP_IMM || op->kind == CUDA_OP_SYSREG;
+    case K_F32:
+    case K_F16:  return op->kind == CUDA_OP_IMM;
     case K_MEM:  return op->kind == CUDA_OP_MEM;
     default:     return false;
     }
+}
+
+/* The IEEE binary16 bits of a value, rounded to nearest (ties to even).
+
+   False when the value does not fit the format: it would become an
+   infinity, and the field is range-checked like every other immediate.  */
+static bool
+cuda_double_to_half (double d, unsigned int *out)
+{
+  union { double d; unsigned long long u; } c;
+  unsigned int sign, exp;
+  unsigned long long frac, sig, rem, m, roundbit;
+  int k, eh;
+
+  c.d = d;
+  sign = (unsigned int) ((c.u >> 63) & 1);
+  exp = (unsigned int) ((c.u >> 52) & 0x7ff);
+  frac = c.u & 0xfffffffffffffULL;
+
+  if (exp == 0x7ff)
+    {
+      /* An infinity or a NaN.  A NaN has no bit pattern a printer
+	 would write, so it is refused; an infinity is one.  */
+      if (frac != 0)
+	return false;
+      *out = (sign << 15) | 0x7c00;
+      return true;
+    }
+  if (exp == 0)
+    {
+      /* A denormal double (or a zero) is below the smallest half.  */
+      *out = sign << 15;
+      return true;
+    }
+
+  sig = (1ULL << 52) | frac;
+  /* The half holds 11 significand bits, the double 53: 42 bits are cut
+     in the normal case, and more when the value is subnormal in the
+     half.  */
+  if (exp >= 1009)
+    {
+      k = 42;
+      eh = (int) exp - 1008;
+    }
+  else
+    {
+      k = 1051 - (int) exp;
+      eh = 1;
+    }
+  m = sig >> k;
+  rem = sig & ((1ULL << k) - 1);
+  roundbit = 1ULL << (k - 1);
+  if (rem > roundbit || (rem == roundbit && (m & 1) != 0))
+    m++;
+  if (m == 0x400)
+    {
+      /* The rounding carried into the next exponent.  */
+      m = 0;
+      eh++;
+    }
+  if (eh > 30)
+    return false;		/* out of range: it would be an infinity */
+  *out = (sign << 15) | ((unsigned int) eh << 10) | ((unsigned int) m & 0x3ff);
+  return true;
+}
+
+/* The bits of a floating-point constant.
+
+   The disassembler prints such a constant as its decimal value: the
+   FFMA constant of the Hopper and Blackwell corpora prints as "2", the
+   HFMA2 constant as "1.9375".  A decimal in the source is therefore the
+   value of the constant, and a hexadecimal literal is its bit pattern
+   (the way the constants of the older prints were spelled).
+
+   The conversion rounds to nearest, ties to even, and a value that does
+   not fit the format is refused: the field is range-checked like every
+   other immediate.  */
+static bool
+cuda_float_bits (unsigned int kind, const struct cuda_operand *op,
+		 unsigned int width, const char *mnemonic,
+		 unsigned int mach, unsigned int *bits)
+{
+  if (op->flags & CUDA_OPF_HEX)
+    {
+      /* The literal spells the bits of the field.  */
+      if (op->imm < 0
+	  || (width < 64
+	      && (unsigned long long) op->imm >= ((unsigned long long) 1 << width)))
+	{
+	  snprintf (enc_err, sizeof enc_err,
+		    "immediate 0x%llx for `%s' does not fit a %u-bit field",
+		    (unsigned long long) op->imm, mnemonic, width);
+	  enc_err_fatal = true;
+	  return false;
+	}
+      *bits = (unsigned int) op->imm;
+      return true;
+    }
+  if (!(op->flags & CUDA_OPF_DECIMAL))
+    {
+      snprintf (enc_err, sizeof enc_err,
+		"the constant of `%s' on sm_%u is a floating-point value, "
+		"but the source spells neither a value nor a bit pattern",
+		mnemonic, mach);
+      enc_err_fatal = true;
+      return false;
+    }
+  if (kind == K_F32)
+    {
+      float f = (float) op->fimm;
+
+      if (op->fimm != op->fimm)
+	{
+	  snprintf (enc_err, sizeof enc_err,
+		    "the constant of `%s' on sm_%u is not a number", mnemonic,
+		    mach);
+	  enc_err_fatal = true;
+	  return false;
+	}
+      if (op->fimm > 3.40282346638528859812e+38
+	  || op->fimm < -3.40282346638528859812e+38)
+	{
+	  snprintf (enc_err, sizeof enc_err,
+		    "the constant %g of `%s' does not fit a 32-bit "
+		    "floating-point field", op->fimm, mnemonic);
+	  enc_err_fatal = true;
+	  return false;
+	}
+      memcpy (bits, &f, sizeof (f));
+      return true;
+    }
+  if (!cuda_double_to_half (op->fimm, bits))
+    {
+      snprintf (enc_err, sizeof enc_err,
+		"the constant %g of `%s' does not fit a 16-bit "
+		"floating-point field", op->fimm, mnemonic);
+      enc_err_fatal = true;
+      return false;
+    }
+  return true;
 }
 
 /* Branch displacement unit: 4 bytes on sm_70..86, 16 bytes on sm_90+.  */
@@ -940,6 +1088,31 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 			  (op->flags & CUDA_OPF_COMPLEMENT) ? 1 : 0);
 	      else
 		put_bits (&lo, &hi, f->lo, f->width, op->reg);
+	    }
+	}
+      else if (grp->kind == K_F32 || grp->kind == K_F16)
+	{
+	  /* A constant the disassembler prints as a floating-point
+	     value: the value of the source is the value of the
+	     constant, and the bits of the field are the ones of that
+	     value in the format the field holds.  */
+	  uint64_t v;
+	  unsigned int bits = 0;
+	  unsigned int total = 0;
+
+	  if (op->kind != CUDA_OP_IMM)
+	    return false;
+	  for (i = 0; i < grp->nf; i++)
+	    total += fields[insn->first_field + grp->fidx[i]].width;
+	  if (!cuda_float_bits (grp->kind, op, total, req->mnemonic,
+			       req->mach, &bits))
+	    return false;
+	  v = bits;
+	  for (i = 0; i < grp->nf; i++)
+	    {
+	      const struct cuda_enc_field *f
+		= &fields[insn->first_field + grp->fidx[i]];
+	      put_bits (&lo, &hi, f->lo, f->width, v);
 	    }
 	}
       else if (grp->kind == K_IMM)

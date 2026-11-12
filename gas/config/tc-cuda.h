@@ -104,6 +104,14 @@ enum cuda_operand_kind
    of the control word (122..124 on sm_70..sm_90), set by the encoder from
    the register's field; see cuda-enc.c.  */
 #define CUDA_OPF_REUSE      0x20
+/* The immediate was written as a decimal number (as opposed to a
+   hexadecimal literal, which spells the bits of the field).  A decimal
+   number in a floating-point field is the value of the constant, which
+   is what the disassembler prints.  */
+#define CUDA_OPF_DECIMAL    0x40
+/* The immediate was written as a hexadecimal literal: it spells the bits
+   of the field, not a value.  */
+#define CUDA_OPF_HEX        0x80
 
 /* One parsed operand.  Only the fields relevant to KIND are meaningful;
    REG is ~0U when a memory-like operand has no base register.  */
