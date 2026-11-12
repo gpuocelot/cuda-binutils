@@ -1435,6 +1435,19 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	    }
 	  return false;
 	}
+      /* A LEA that is not .HI does not print its Rc: it is RZ
+	 ("LEA R6, R6, 0x27f, 0x7" has 0xff at 64..71 in every corpus
+	 word; "LEA.HI R3, R13, R8, RZ, 0x1b" prints it).  */
+      if (grp->kind == K_GPR && grp->nf == 1
+	  && strncasecmp (req->mnemonic, "lea", 3) == 0
+	  && !cuda_has_token (req->mnemonic, "HI")
+	  && fields[insn->first_field + grp->fidx[0]].name != NULL
+	  && strncmp (fields[insn->first_field + grp->fidx[0]].name, "Rc", 2) == 0)
+	{
+	  put_bits (&lo, &hi, fields[insn->first_field + grp->fidx[0]].lo,
+		    8, 0xff);
+	  continue;
+	}
       op = &req->ops[opidx++];
       if (op->kind == CUDA_OP_CBANK)
 	{
@@ -1828,6 +1841,12 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	cbank_lo |= m_lo;
 	cbank_hi |= m_hi;
       }
+    else
+      /* A source operand no group of the row takes: the row cannot
+	 express it, and dropping it would encode a different
+	 instruction (the shift of a LEA was dropped this way and the
+	 corpus facts filled its bits).  */
+      return false;
 
   /* The sign of a constant-bank source ("-c[0x0][0x160]", and "~c[...]"
      in a .X form): bit 63 of the row's S?_negate field (binutils
