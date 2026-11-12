@@ -1204,7 +1204,17 @@ cuda_print_descriptor_token (disassemble_info *info,
      corpus, sm_75..sm_88 never print a descriptor and sm_90 and later
      always do), so the printed form depends on the machine and not on
      the encoding.  */
-  if (have_ur
+  /* LDGSTS is not a descriptor access: its Ra_URc (64..69) is a uniform
+     index register (NVIDIA's LDGSTS_RR32U/RR64U encoders), and the one
+     corpus word holds URZ there ("[R2.64]", sm_80..sm_88, 48 lines), so
+     the default text drops nothing.  Lossless prints any other index
+     inside the brackets ("[R2.64+UR4]"); no corpus word has one, and gas
+     refuses that spelling, so such a word fails closed instead of being
+     assembled with URZ.  */
+  bool ur_index = (have_ur && info->mach < 90
+		   && strncmp (insn->mnemonic, "LDGSTS", 6) == 0);
+
+  if (have_ur && !ur_index
       && (info->mach >= 90
 	  || (info->mach >= 80
 	      && cuda_print_hidden (info, reg == 0xff ? CUDA_HIDDEN_RZ_WIDTH
@@ -1218,6 +1228,9 @@ cuda_print_descriptor_token (disassemble_info *info,
 	(*info->fprintf_func) (info->stream, "[RZ.64");
       else
 	(*info->fprintf_func) (info->stream, "[R%u.64", reg);
+      if (ur_index && !ur_is_z
+	  && cuda_print_hidden (info, CUDA_HIDDEN_DESC_UR))
+	(*info->fprintf_func) (info->stream, "+UR%u", ur);
       if (have_off && off != 0)
 	{
 	  /* The offset of a global address is a signed one: NVIDIA prints
