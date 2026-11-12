@@ -257,6 +257,7 @@ static const struct cuda_sr_name cuda_sr_names[] =
   { 66, "SR_WARPERRORSTATUS" },
   { 67, "SR_VIRTUALSMID" },
   { 68, "SR_VIRTUALENGINEID" },
+  { 84, "SR_ESR_PC" },
   { 133, "SR_TTU_TICKET_INFO" },
   { 136, "SR_CgaCtaId" },
 };

@@ -390,10 +390,37 @@ cuda_field_value (const struct cuda_sass_operand *op,
 /* Special register names for S2R, keyed by the 8-bit SR number.  These are
    the names NVIDIA's disassembler prints; unknown numbers stay numeric.  */
 
+/* Special-register names that depend on the architecture, consulted
+   before the shared table.  Read off nvdisasm over the corpus:
+   number 0x18 is SR_MACHINE_ID_0 on sm_75 and SR_SW_SCRATCH on
+   sm_80/86/87/88; number 133 (SR_TTU_TICKET_INFO in the shared table) is
+   printed __HIR0X000 on sm_75 and sm_86 (sm_80/87/88 have no S2R of it;
+   the range is extended over them).  */
+
+struct cuda_sr_arch_name
+{
+  unsigned int num, mach_lo, mach_hi;
+  const char *name;
+};
+
+static const struct cuda_sr_arch_name cuda_sr_arch_names[] =
+{
+  { 0x18, 75, 75, "SR_MACHINE_ID_0" },
+  { 0x18, 80, 88, "SR_SW_SCRATCH" },
+  { 133, 75, 88, "__HIR0X000" },
+};
+
 static const char *
-cuda_sr_name (unsigned int num)
+cuda_sr_name (unsigned int mach, unsigned int num)
 {
   unsigned int i;
+
+  for (i = 0; i < sizeof (cuda_sr_arch_names) / sizeof (cuda_sr_arch_names[0]);
+       i++)
+    if (cuda_sr_arch_names[i].num == num
+	&& mach >= cuda_sr_arch_names[i].mach_lo
+	&& mach <= cuda_sr_arch_names[i].mach_hi)
+      return cuda_sr_arch_names[i].name;
 
   for (i = 0; i < sizeof (cuda_sr_names) / sizeof (cuda_sr_names[0]); i++)
     if (cuda_sr_names[i].num == num)
@@ -1368,7 +1395,7 @@ cuda_print_operand (disassemble_info *info,
   else if (op->kind == CUDA_SASS_OP_SYSREG)
     {
       unsigned int v = (unsigned int) cuda_field_value (op, lw, hw);
-      const char *name = cuda_sr_name (v);
+      const char *name = cuda_sr_name (info->mach, v);
 
       if (name != NULL)
 	(*info->fprintf_func) (info->stream, "%s", name);
@@ -1402,7 +1429,10 @@ cuda_print_operand (disassemble_info *info,
 	  && (strncmp (op->name, "f16", 3) == 0
 	      || strncmp (op->name, "h0nh1", 5) == 0))
 	{
-	  (*info->fprintf_func) (info->stream, "%g",
+	  /* Every half is a short exact decimal, and nvdisasm prints it in
+	     full ("1.78813934326171875e-07", "0.00048828125"); %.40g gives
+	     the exact digits and drops the trailing zeros.  */
+	  (*info->fprintf_func) (info->stream, "%.40g",
 				 (double) cuda_half_to_float ((unsigned int) v));
 	  return;
 	}
@@ -2385,7 +2415,7 @@ cuda_print_gm10x_operand (disassemble_info *info,
     case CUDA_SASS_GM10X_SPECIAL:
       {
 	unsigned int v = cuda_gm10x_field (op, word);
-	const char *name = (s2r ? cuda_sr_name (v) : NULL);
+	const char *name = (s2r ? cuda_sr_name (info->mach, v) : NULL);
 
 	if (v == 255)
 	  (*info->fprintf_func) (info->stream, "RZ");
@@ -2640,7 +2670,13 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
      the Hopper ISA, so they must not be used for the Blackwell
      architectures, which have tables of their own: R2UR and
      ENDCOLLECTIVE exist there as well, with a different layout.  */
-  if (info->mach >= 90 && info->mach < 100)
+  /* The HFMA2 row with an f16x2 constant (opcode 0x435) has the same
+     layout on sm_75..sm_88: nvdisasm prints "HFMA2.MMA R4, -RZ, RZ, 0,
+     0.00048828125" there too (the Turing/Ampere rows put the constant
+     before Rb and print it as an integer).  sm_70/72 are not checked:
+     the oracle refuses them.  */
+  if ((info->mach >= 90 && info->mach < 100)
+      || (opcode == 0x435 && info->mach >= 75 && info->mach < 90))
     {
       const struct cuda_sass_insn *hop =
 	cuda_find_insn (&cuda_hopper_table, opcode, bit91, lw, hw,
@@ -2907,7 +2943,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	}
       if (have_sr)
 	{
-	  const char *name = cuda_sr_name (sr);
+	  const char *name = cuda_sr_name (info->mach, sr);
 
 	  if (name != NULL)
 	    (*info->fprintf_func) (info->stream, ", %s", name);
@@ -2917,7 +2953,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       return width;
     }
 
-  /* CS2R <reg>, SRZ: the second operand is the zero special register.  */
+  /* CS2R <reg>, <special register>; SRZ is the zero one.  */
   if (strcmp (insn->mnemonic, "CS2R") == 0)
     {
       for (i = 0; i < insn->nops; i++)
@@ -2932,7 +2968,20 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	      break;
 	    }
 	}
-      (*info->fprintf_func) (info->stream, ", SRZ");
+      {
+	/* The source is the SRa field (imm8_HI, bits 72..79) of the
+	   header's CS2R encoder: 255 is SRZ, 84 SR_ESR_PC ("CS2R R2,
+	   SR_ESR_PC" in the corpus, traphandler_abi.cubin).  */
+	unsigned int sr = (unsigned int) ((hw >> 8) & 0xff);
+	const char *name = cuda_sr_name (info->mach, sr);
+
+	if (sr == CUDA_SR_ZERO)
+	  (*info->fprintf_func) (info->stream, ", SRZ");
+	else if (name != NULL)
+	  (*info->fprintf_func) (info->stream, ", %s", name);
+	else
+	  (*info->fprintf_func) (info->stream, ", 0x%x", sr);
+      }
       return width;
     }
 
@@ -3062,7 +3111,20 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  cuda_print_operand (info, insn, table->ops + insn->first_op, i, lw, hw);
 	  printed = 1;
 	}
-      if (has_target)
+      /* CALL.ABS (0x943) and JMP (0x94a) carry the unsigned Sb field
+	 (47 bits at 34) where BRA and CALL.REL carry the signed sImm: the
+	 header's CALL_ABS__RIR/JMP_IMM encoders take an absolute address,
+	 and the relocation on them is R_CUDA_ABS47_34.  So the field is the
+	 target itself, not a displacement from pc + 16.  Every such word of
+	 the corpus holds 0 under a relocation, so the unit of the field
+	 (bytes, as printed here, or 4-byte words) is not confirmed.  */
+      if (has_target && disp != NULL && info->mach < 90
+	  && cuda_name_is (disp, "Sb"))
+	(*info->fprintf_func) (info->stream, "%s0x%llx",
+			       printed ? ", " : " ",
+			       (unsigned long long) cuda_field_value (disp, lw,
+								      hw));
+      else if (has_target)
 	(*info->fprintf_func) (info->stream, "%s0x%llx",
 			       printed ? ", " : " ",
 			       (unsigned long long) (pc + 16 + off));
