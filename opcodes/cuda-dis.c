@@ -805,6 +805,10 @@ cuda_print_predicate (disassemble_info *info,
     (*info->fprintf_func) (info->stream, "%s%u", uniform ? "UP" : "P", v);
 }
 
+/* Forward declaration: the value of a bit of the instruction word.  */
+static int cuda_bit_value (unsigned long long lw, unsigned long long hw,
+			   int bit);
+
 /* The sign bit of a memory offset field of the given width.  */
 static unsigned long long
 cuda_offset_sign_bit (unsigned int width)
@@ -905,6 +909,45 @@ cuda_print_descriptor_token (disassemble_info *info,
 			       reg != 0xff ? "+" : "", ur);
       if (have_off && off != 0)
 	(*info->fprintf_func) (info->stream, "+0x%x", off);
+      (*info->fprintf_func) (info->stream, "]");
+      return;
+    }
+
+  /* A global memory address has two layouts.  The uniform-window layout
+     puts the uniform register into the address and makes the base
+     register 32 bits wide ("[R2.U32+UR4+0x1]"); the other one has a
+     64-bit base register and the uniform register is a descriptor
+     ("desc[UR4][R2.64+0x1]").  The bit that tells them apart is bit 90,
+     the size of the input register (NVIDIA's header calls it
+     input_reg_sz_32_dist): bit 90 clear prints the uniform-window
+     layout, bit 90 set the descriptor layout.  Measured over the
+     corpus: 705 of 705 words of the uniform-window layout have bit 90
+     clear and 705 of 705 of the other layout have it set, and the .U32
+     of the base register follows the same bit.  The decode table does
+     not carry the field yet (the generator drops it), so the printer
+     reads the bit of the word.  */
+  if (have_ur && !cuda_bit_value (lw, hw, 90))
+    {
+      (*info->fprintf_func) (info->stream, "[");
+      if (have_reg)
+	{
+	  if (reg == 0xff)
+	    (*info->fprintf_func) (info->stream, "RZ");
+	  else
+	    (*info->fprintf_func) (info->stream, "R%u", reg);
+	  (*info->fprintf_func) (info->stream, ".U32");
+	}
+      if (have_ur)
+	(*info->fprintf_func) (info->stream, "%sUR%u",
+			       have_reg ? "+" : "", ur);
+      if (have_off && off != 0)
+	{
+	  if ((off & cuda_offset_sign_bit (off_width)) != 0)
+	    (*info->fprintf_func) (info->stream, "+-0x%llx",
+				   cuda_offset_magnitude (off_width, off));
+	  else
+	    (*info->fprintf_func) (info->stream, "+0x%x", off);
+	}
       (*info->fprintf_func) (info->stream, "]");
       return;
     }
