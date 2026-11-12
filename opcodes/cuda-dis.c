@@ -419,25 +419,8 @@ cuda_field_value (const struct cuda_sass_operand *op,
 /* Special register names for S2R, keyed by the 8-bit SR number.  These are
    the names NVIDIA's disassembler prints; unknown numbers stay numeric.  */
 
-/* Special-register names that depend on the architecture, consulted
-   before the shared table.  Read off nvdisasm over the corpus:
-   number 0x18 is SR_MACHINE_ID_0 on sm_75 and SR_SW_SCRATCH on
-   sm_80/86/87/88; number 133 (SR_TTU_TICKET_INFO in the shared table) is
-   printed __HIR0X000 on sm_75 and sm_86 (sm_80/87/88 have no S2R of it;
-   the range is extended over them).  */
-
-struct cuda_sr_arch_name
-{
-  unsigned int num, mach_lo, mach_hi;
-  const char *name;
-};
-
-static const struct cuda_sr_arch_name cuda_sr_arch_names[] =
-{
-  { 0x18, 75, 75, "SR_MACHINE_ID_0" },
-  { 0x18, 80, 88, "SR_SW_SCRATCH" },
-  { 133, 75, 88, "__HIR0X000" },
-};
+/* The per-architecture names (cuda_sr_arch_names, include/elf/nvidia.h)
+   are consulted before the shared table.  */
 
 static const char *
 cuda_sr_name (unsigned int mach, unsigned int num)
@@ -1475,27 +1458,16 @@ cuda_print_operand (disassemble_info *info,
 			   cuda_field_value (op, lw, hw) ? "HI" : "LO");
   else if (op->kind == CUDA_SASS_OP_BAR && cuda_name_is (op, "cbu_state"))
     {
-      /* The convergence-barrier unit state of a BMOV.  The values are the
-	 header's KEYWORD_CBU_STATE_DIST_* (ga10x_sass.h, tu10x_sass.h):
-	 0..15 are the barriers B0..B15, 16..31 the named states.  NVIDIA
-	 spells a trailing _LO/_HI/_<digit> of a keyword with a dot
-	 ("ATEXIT_PC.HI", "THREAD_STATE_ENUM.4", "TRAP_RETURN_PC.LO") and
-	 keeps the others ("MEXITED", "OPT_STACK"), as the sm_80 corpus
-	 prints them.  */
-      static const char *const cbu_names[16] =
-	{
-	  "THREAD_STATE_ENUM.0", "THREAD_STATE_ENUM.1",
-	  "THREAD_STATE_ENUM.2", "THREAD_STATE_ENUM.3",
-	  "THREAD_STATE_ENUM.4", "TRAP_RETURN_PC.LO", "TRAP_RETURN_PC.HI",
-	  "TRAP_RETURN_MASK", "MEXITED", "MKILL", "MACTIVE", "MATEXIT",
-	  "OPT_STACK", "API_CALL_DEPTH", "ATEXIT_PC.LO", "ATEXIT_PC.HI"
-	};
+      /* The convergence-barrier unit state of a BMOV: B0..B15, then the
+	 named states of cuda_cbu_state_names (include/elf/nvidia.h, shared
+	 with the assembler).  */
       unsigned int v = (unsigned int) cuda_field_value (op, lw, hw);
 
-      if (v < 16)
+      if (v < CUDA_CBU_STATE_NAMED)
 	(*info->fprintf_func) (info->stream, "B%u", v);
-      else if (v < 32)
-	(*info->fprintf_func) (info->stream, "%s", cbu_names[v - 16]);
+      else if (v < CUDA_CBU_STATE_NAMED + 16)
+	(*info->fprintf_func) (info->stream, "%s",
+			       cuda_cbu_state_names[v - CUDA_CBU_STATE_NAMED]);
       else
 	(*info->fprintf_func) (info->stream, "0x%x", v);
     }

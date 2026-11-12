@@ -266,4 +266,43 @@ static const struct cuda_sr_name cuda_sr_names[] =
    SRZ, and the encoding gives it the all-ones register number.  */
 #define CUDA_SR_ZERO 0xff
 
+/* Special-register names that depend on the architecture, consulted
+   before the shared table.  Read off nvdisasm over the corpus:
+   number 0x18 is SR_MACHINE_ID_0 on sm_75 and SR_SW_SCRATCH on
+   sm_80/86/87/88; number 133 (SR_TTU_TICKET_INFO in the shared table) is
+   printed __HIR0X000 on sm_75 and sm_86 (sm_80/87/88 have no S2R of it;
+   the range is extended over them).  */
+
+struct cuda_sr_arch_name
+{
+  unsigned int num, mach_lo, mach_hi;
+  const char *name;
+};
+
+static const struct cuda_sr_arch_name cuda_sr_arch_names[] =
+{
+  { 0x18, 75, 75, "SR_MACHINE_ID_0" },
+  { 0x18, 80, 88, "SR_SW_SCRATCH" },
+  { 133, 75, 88, "__HIR0X000" },
+};
+
+/* The convergence-barrier unit state of a BMOV.  The values are the
+   header's KEYWORD_CBU_STATE_DIST_* (ga10x_sass.h, tu10x_sass.h): 0..15
+   are the barriers B0..B15, CUDA_CBU_STATE_NAMED + I the named state I of
+   this table.  NVIDIA spells a trailing _LO/_HI/_<digit> of a keyword with
+   a dot ("ATEXIT_PC.HI", "THREAD_STATE_ENUM.4", "TRAP_RETURN_PC.LO") and
+   keeps the others ("MEXITED", "OPT_STACK"), as nvdisasm prints them.
+   Shared by the disassembler and the assembler.  */
+
+#define CUDA_CBU_STATE_NAMED 16
+
+static const char *const cuda_cbu_state_names[16] =
+{
+  "THREAD_STATE_ENUM.0", "THREAD_STATE_ENUM.1",
+  "THREAD_STATE_ENUM.2", "THREAD_STATE_ENUM.3",
+  "THREAD_STATE_ENUM.4", "TRAP_RETURN_PC.LO", "TRAP_RETURN_PC.HI",
+  "TRAP_RETURN_MASK", "MEXITED", "MKILL", "MACTIVE", "MATEXIT",
+  "OPT_STACK", "API_CALL_DEPTH", "ATEXIT_PC.LO", "ATEXIT_PC.HI"
+};
+
 #endif /* _ELF_NVIDIA_H */

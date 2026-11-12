@@ -274,12 +274,24 @@ cuda_neg_value (const struct cuda_enc_insn *insn,
    SRZ for the zero register, and the name from the shared table
    otherwise.  Returns false for a name that is not a special register.  */
 static bool
-cuda_sr_number (const char *name, unsigned int *num)
+cuda_sr_number (const char *name, unsigned int mach, unsigned int *num)
 {
   unsigned int i;
 
   if (name == NULL)
     return false;
+  /* The per-architecture names first, as the disassembler does: a name
+     belongs to the architectures it is printed on and to no other.  */
+  for (i = 0; i < sizeof (cuda_sr_arch_names) / sizeof (cuda_sr_arch_names[0]);
+       i++)
+    if (strcasecmp (cuda_sr_arch_names[i].name, name) == 0)
+      {
+	if (mach < cuda_sr_arch_names[i].mach_lo
+	    || mach > cuda_sr_arch_names[i].mach_hi)
+	  return false;
+	*num = cuda_sr_arch_names[i].num;
+	return true;
+      }
   if (strcasecmp (name, "SRZ") == 0)
     {
       *num = CUDA_SR_ZERO;
@@ -302,6 +314,17 @@ cuda_sr_number (const char *name, unsigned int *num)
   for (i = 0; i < sizeof (cuda_sr_names) / sizeof (cuda_sr_names[0]); i++)
     if (strcasecmp (cuda_sr_names[i].name, name) == 0)
       {
+	/* A number the disassembler prints by an architecture-specific
+	   name on this architecture is not spelt by its shared name.  */
+	unsigned int j;
+
+	for (j = 0;
+	     j < sizeof (cuda_sr_arch_names) / sizeof (cuda_sr_arch_names[0]);
+	     j++)
+	  if (cuda_sr_arch_names[j].num == cuda_sr_names[i].num
+	      && mach >= cuda_sr_arch_names[j].mach_lo
+	      && mach <= cuda_sr_arch_names[j].mach_hi)
+	    return false;
 	*num = cuda_sr_names[i].num;
 	return true;
       }
@@ -1492,7 +1515,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	      /* A special register goes into the field as its number.  */
 	      unsigned int sr;
 
-	      if (!cuda_sr_number (op->name, &sr))
+	      if (!cuda_sr_number (op->name, req->mach, &sr))
 		return false;
 	      for (i = 0; i < grp->nf; i++)
 		{
@@ -1607,6 +1630,14 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	}
       else if (grp->kind == K_BAR)
 	{
+	  unsigned int total = 0;
+
+	  /* A named convergence-barrier state (16..31) only fits the
+	     cbu_state field; the barReg slot of BSSY/BSYNC is 4 bits.  */
+	  for (i = 0; i < grp->nf; i++)
+	    total += fields[insn->first_field + grp->fidx[i]].width;
+	  if (total < 32 && op->reg >= (1u << total))
+	    return false;
 	  for (i = 0; i < grp->nf; i++)
 	    {
 	      const struct cuda_enc_field *f

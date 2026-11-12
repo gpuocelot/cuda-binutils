@@ -21,6 +21,7 @@
 #include "as.h"
 #include "subsegs.h"
 #include "elf/common.h"
+#include "elf/nvidia.h"
 #include "tc-cuda.h"
 #include "cuda-enc-arch.h"
 #include <ctype.h>
@@ -710,6 +711,29 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
       op->flags |= CUDA_OPF_UNIFORM;
       return true;
     }
+  /* The named convergence-barrier states a BMOV moves, spelt as the
+     disassembler prints them (cuda_cbu_state_names, elf/nvidia.h).  */
+  {
+    unsigned int k;
+
+    for (k = 0; k < 16; k++)
+      if (strcmp (s, cuda_cbu_state_names[k]) == 0)
+	{
+	  op->kind = CUDA_OP_BARRIER;
+	  op->reg = CUDA_CBU_STATE_NAMED + k;
+	  return true;
+	}
+    /* A special register whose name depends on the architecture
+       (cuda_sr_arch_names); the encoder checks the architecture.  */
+    for (k = 0;
+	 k < sizeof (cuda_sr_arch_names) / sizeof (cuda_sr_arch_names[0]); k++)
+      if (strcmp (s, cuda_sr_arch_names[k].name) == 0)
+	{
+	  op->kind = CUDA_OP_SYSREG;
+	  op->name = xstrdup (s);
+	  return true;
+	}
+  }
   if (strncasecmp (s, "SR_", 3) == 0 || strcasecmp (s, "SRZ") == 0)
     {
       op->kind = CUDA_OP_SYSREG;
@@ -1603,6 +1627,29 @@ md_assemble (char *str)
       as_bad (_("uniform predicate guards are not supported by the SASS "
 		"encoder yet"));
       goto fail;
+    }
+  /* "R2P PR, Ra[, mask]": PR, the whole predicate register file, is the
+     implicit destination; nvdisasm omits the mask when it is 0xff
+     ("R2P PR, R2" is 0x000000ff02007804, "R2P PR, R3, 0xf" is
+     0x0000000f03007804).  The encoding rows take Ra and the mask.  */
+  if (req.mach >= 70 && strcasecmp (req.mnemonic, "r2p") == 0
+      && req.nops >= 2 && req.nops <= 3
+      && req.ops[0].kind == CUDA_OP_SYMBOL
+      && strcmp (req.ops[0].name, "PR") == 0
+      && req.ops[0].flags == 0)
+    {
+      memmove (&req.ops[0], &req.ops[1], (req.nops - 1) * sizeof (req.ops[0]));
+      req.nops--;
+      if (req.nops == 1)
+	{
+	  memset (&req.ops[1], 0, sizeof (req.ops[1]));
+	  req.ops[1].kind = CUDA_OP_IMM;
+	  req.ops[1].imm = 0xff;
+	  req.ops[1].flags = CUDA_OPF_HEX;
+	  req.ops[1].column = req.ops[0].column;
+	  req.ops[1].bank = ~0U;
+	  req.nops = 2;
+	}
     }
   for (i = 0; i < req.nops; i++)
     {
