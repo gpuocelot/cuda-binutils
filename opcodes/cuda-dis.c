@@ -3403,6 +3403,20 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 			       printed ? ", " : " ",
 			       (unsigned long long) cuda_field_value (disp, lw,
 								      hw));
+      else if (has_target
+	       && (strcmp (insn->mnemonic, "BRX") == 0
+		   || strcmp (insn->mnemonic, "BRXU") == 0))
+	{
+	  /* BRX/BRXU print their signed byte displacement, not a resolved
+	     address, and separate it from the register with whitespace rather
+	     than a comma (sm_70..sm_88 corpus: "BRX R4 -0x100").  */
+	  if (off < 0)
+	    (*info->fprintf_func) (info->stream, " -0x%llx",
+				   (unsigned long long) -off);
+	  else
+	    (*info->fprintf_func) (info->stream, " 0x%llx",
+				   (unsigned long long) off);
+	}
       else if (has_target)
 	(*info->fprintf_func) (info->stream, "%s0x%llx",
 			       printed ? ", " : " ",
