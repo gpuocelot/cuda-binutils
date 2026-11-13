@@ -976,7 +976,13 @@ enum cuda_hidden_field
      are blank instruction slots), while the decoder names both TTUOPEN:
      16 words / one exact text on each of sm_75 and sm_86, values 0 and
      1.  Lossless: TTUOPEN.NOE / TTUOPEN.E.  */
-  CUDA_HIDDEN_TTUOPEN_E
+  CUDA_HIDDEN_TTUOPEN_E,
+  /* IDE's action (clear_HI, bit 84; IDEACTION_EN 0 / _DI 1 in the
+     gv10x/tu10x/ga10x headers).  NVIDIA prints neither value (both words
+     are blank instruction slots), the decoder names both "IDE 0xc10": 52
+     sm_70..sm_88 words, paired as the ide_di / ide_en targets of
+     syscall_asm_funcs.  Lossless: IDE.EN / IDE.DI.  */
+  CUDA_HIDDEN_IDE_ACTION
 };
 
 static bool
@@ -3040,6 +3046,13 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  }
       (*info->fprintf_func) (info->stream, e ? ".E" : ".NOE");
     }
+
+  /* NVIDIA prints neither value of IDE's action bit (84), so the default
+     text drops it.  Lossless uses the header's keywords; bare IDE stays
+     ambiguous and gas refuses it.  */
+  if (info->mach < 90 && strcmp (insn->mnemonic, "IDE") == 0
+      && cuda_print_hidden (info, CUDA_HIDDEN_IDE_ACTION))
+    (*info->fprintf_func) (info->stream, ((hw >> 20) & 1) ? ".DI" : ".EN");
 
   /* Opt-in diagnostic for the 12-bit fallback: -M cuda=bit91.  The default
      output never changes, but a low-confidence match can be observed.  */
