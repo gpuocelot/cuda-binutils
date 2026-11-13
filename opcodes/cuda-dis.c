@@ -1778,7 +1778,6 @@ cuda_is_const_form (const struct cuda_sass_insn *insn,
 	|| strcmp (m, "ULEA") == 0
 	|| strcmp (m, "SHF") == 0
 	|| strcmp (m, "ISETP") == 0
-	|| strcmp (m, "UISETP") == 0
 	|| strcmp (m, "FSETP") == 0
 	|| strcmp (m, "HSETP") == 0
 	|| strcmp (m, "JMP") == 0
