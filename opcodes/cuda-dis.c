@@ -170,6 +170,17 @@ cuda_printed_name (unsigned int mach, unsigned int opcode,
 	continue;
       return r->name;
     }
+  /* EXIT's mode (84..85, the header's EXIT_MODE: KEEPREFCOUNT 1,
+     PREEMPTED 2) is not in the gv10x decode row.  NVIDIA prints the word
+     the sm_70/sm_72 trap handlers have (mode PREEMPTED, no_atexit set)
+     as "EXIT.PREEMPTED.NO_ATEXIT" on sm_75 and sm_80 (nvdisasm -c,
+     traphandler_abi_cilp.2.cubin; the sm_70 oracle refuses that file),
+     the tu10x and ga10x rules above; without it the word printed as
+     "EXIT.NO_ATEXIT", the text of the mode-0 word too.  */
+  if (mach >= 70 && mach <= 74 && opcode == 0x94d
+      && (lw & 0xe000000100008000ULL) == 0
+      && (hw & 0x471ff00ULL) == 0x600000ULL)
+    return "EXIT.PREEMPTED.NO_ATEXIT";
   return NULL;
 }
 
@@ -2900,8 +2911,13 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
     }
   if (insn == NULL)
     {
-      (*info->fprintf_func) (info->stream, ".word 0x%08llx, 0x%08llx",
-			     lw, hw);
+      /* Four 32-bit words: gas's .word is four bytes, and two 64-bit
+	 values printed here were truncated by it (".word
+	 0x5a0002097a17, 0xfe20003800000" assembled to other bytes).  */
+      (*info->fprintf_func) (info->stream,
+			     ".word 0x%08llx, 0x%08llx, 0x%08llx, 0x%08llx",
+			     lw & 0xffffffffULL, lw >> 32,
+			     hw & 0xffffffffULL, hw >> 32);
       return width;
     }
 
@@ -3093,6 +3109,25 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   if (confirmed_name != NULL
       && strncmp (confirmed_name, "BAR.SYNCALL", 11) == 0)
     return width;
+
+  /* BAR.SYNC with register barrier and count (opcode 0x31d,
+     BAR_SYNC_RR_RR): the header's encoder names no register field, but
+     the word holds one at 32..39 and NVIDIA prints it twice, "@P0
+     BAR.SYNC R3, R3" for 0x000000030000031d (nvdisasm -c, sm_88
+     memcheck.cubin; "R0, R0" where the byte is zero).  Printed only when
+     24..31 are zero, the one layout the corpus shows.  */
+  if (opcode == 0x31d && confirmed_name != NULL
+      && strcmp (confirmed_name, "BAR.SYNC") == 0
+      && ((lw >> 24) & 0xff) == 0)
+    {
+      unsigned int rb = (unsigned int) ((lw >> 32) & 0xff);
+
+      if (rb == 0xff)
+	(*info->fprintf_func) (info->stream, " RZ, RZ");
+      else
+	(*info->fprintf_func) (info->stream, " R%u, R%u", rb, rb);
+      return width;
+    }
 
   /* The 64-bit moves to the convergence unit and to the return PC have a
      fixed destination that no field encodes (the header's BMOV_DST64_*
