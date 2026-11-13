@@ -3447,13 +3447,19 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       /* The extended compare (bit 72, printed ".EX"; the header's
 	 ISETP_*_EX variants take it as the parameter ex) ends with the
 	 predicate Pr (bits 70..68, negated by bit 71): "ISETP.NE.AND.EX P0,
-	 PT, R0, R9, PT, P0".  The other variants have no Pr.  */
+	 PT, R0, R9, PT, P0".  The other variants pin Pr to PT (their short
+	 encoders); NVIDIA prints it when it holds anything else:
+	 "ISETP.GE.U32.AND P0, PT, R2, c[0x0][0x170], PT, !PT" (28 sm_70
+	 lines, Pr 7 with bit 71 set; 1780 with PT are not printed).  */
       bool ex = false;
 
       for (i = 0; i < insn->nops; i++)
 	if (ops[i].kind == CUDA_SASS_OP_MODIFIER && cuda_name_is (&ops[i], "e")
 	    && cuda_field_value (&ops[i], lw, hw) != 0)
 	  ex = true;
+      if (info->mach < 90 && strcmp (insn->mnemonic, "ISETP") == 0
+	  && (((hw >> 4) & 7) != 7 || ((hw >> 7) & 1) != 0))
+	ex = true;
 
       for (int pass = 0; pass < 5; pass++)
 	for (i = 0; i < insn->nops; i++)
