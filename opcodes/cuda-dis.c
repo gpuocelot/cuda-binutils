@@ -3855,6 +3855,26 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	else
 	  (*info->fprintf_func) (info->stream, ", %sP%u", pnot, pp);
       }
+    /* DEPBAR without .LE (bit 47 clear) waits on scoreboard_list
+       (37..32, DEPBAR_NOLE in the gv10x/tu10x/ga10x headers); nvdisasm
+       lists the set bits from the highest: "DEPBAR {5,4,3,2,1,0}" for
+       0x0000003f0000791a (sm_70..sm_88 corpus).  */
+    if (info->mach < 90 && strcmp (insn->mnemonic, "DEPBAR") == 0
+	&& ((lw >> 47) & 1) == 0 && ((lw >> 32) & 0x3f) != 0)
+      {
+	int b;
+	const char *sep = "";
+
+	(*info->fprintf_func) (info->stream, "%s{", printed ? ", " : " ");
+	for (b = 5; b >= 0; b--)
+	  if ((lw >> (32 + b)) & 1)
+	    {
+	      (*info->fprintf_func) (info->stream, "%s%d", sep, b);
+	      sep = ",";
+	    }
+	(*info->fprintf_func) (info->stream, "}");
+	printed = 1;
+      }
   }
 
   /* LOP3.LUT ends with its boolean predicate operand; NVIDIA prints the
