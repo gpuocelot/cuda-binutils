@@ -3786,6 +3786,14 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  && strcmp (insn->mnemonic, "VOTE") == 0
 	  && cuda_field_value (op, lw, hw) == 0xff)
 	continue;
+      /* LEA.HI .SX32 has no Rc: the header's LEA_HI_*_SX32* encoders
+	 take none (the high word is the sign of Ra), and nvdisasm prints
+	 "LEA.HI.X.SX32 R3, R0, c[0x0][0x16c], 0x1, P0" with RZ in 71..64.  */
+      if (info->mach < 90 && confirmed_name != NULL
+	  && strncmp (confirmed_name, "LEA.HI", 6) == 0
+	  && strstr (confirmed_name, ".SX32") != NULL
+	  && cuda_name_is (op, "Rc"))
+	continue;
       if (imad_x && op->kind == CUDA_SASS_OP_PRED)
 	{
 	  imad_x_carry = (int) i;
