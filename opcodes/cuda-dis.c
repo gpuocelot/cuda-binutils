@@ -3516,6 +3516,31 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	    cuda_print_operand (info, insn, ops, i, lw, hw);
 	    printed = 1;
 	  }
+      /* UISETP_OPTIONAL_UPR__* (tu10x/ga10x headers) is the .EX form: ex
+	 at bit 72 and UPr at 70..68, negated by bit 71.  When the table
+	 row is the plain UISETP one it has no Pr operand; print it from
+	 the header's bits: "UISETP.GE.U32.AND.EX UP1, UPT, UR5, UR9, UPT,
+	 UP1" (sm_75..sm_88 corpus).  */
+      if (strcmp (insn->mnemonic, "UISETP") == 0
+	  && info->mach >= 75 && info->mach < 90
+	  && ((hw >> 8) & 1) != 0)
+	{
+	  bool have_pr = false;
+
+	  for (i = 0; i < insn->nops; i++)
+	    if (cuda_name_is (&ops[i], "Pr"))
+	      have_pr = true;
+	  if (!have_pr)
+	    {
+	      unsigned int pr = (unsigned int) ((hw >> 4) & 7);
+	      const char *pnot = ((hw >> 7) & 1) ? "!" : "";
+
+	      if (pr == 7)
+		(*info->fprintf_func) (info->stream, ", %sUPT", pnot);
+	      else
+		(*info->fprintf_func) (info->stream, ", %sUP%u", pnot, pr);
+	    }
+	}
       return width;
     }
 
