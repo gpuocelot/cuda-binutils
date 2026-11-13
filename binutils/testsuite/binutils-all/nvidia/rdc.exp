@@ -43,7 +43,15 @@ if {![string match "*elf32-nvidia*" $targets]} {
   return
 }
 
-set hostobj "$srcdir/$subdir/rdc-a.o"
+# rdc-a.o is the host object of nvcc -rdc=true -dc (with __nv_relfatbin).
+# It is member a.o of libdev.a, byte for byte, so it is taken from there:
+# a loose *.o fixture is caught by .gitignore and was never committed,
+# which made these tests fail on every clean checkout.
+set hostobj "tmpdir/rdc-a.o"
+file delete -force $hostobj
+if {[catch {exec $AR p $srcdir/$subdir/libdev.a a.o > $hostobj} msg]} {
+  perror "cannot extract rdc-a.o from libdev.a: $msg"
+}
 set reloc "$srcdir/$subdir/rdc-reloc.cubin"
 set linked "$srcdir/$subdir/rdc-linked.cubin"
 

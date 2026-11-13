@@ -150,14 +150,18 @@ if {$status == 0} then {
   fail $testname
 }
 
-# An unsupported codec stays listable but fails closed when read.
+# zstd.fatbin is synthetic: the zstd flag is set on a payload that is a
+# plain ELF, not a zstd frame.  Since zstd is a supported codec (images
+# are decoded when read) this is a corrupt image, and listing it must fail
+# closed.  NVIDIA's cuobjdump 13.x does the same: "-lelf -lptx" on this
+# file prints "cuobjdump fatal : Uncompress failed" and exits 1.
 set zstd "$srcdir/$subdir/zstd.fatbin"
 set text [cuo_text "${CUOBJDUMP} -l $zstd"]
 set status [lindex [remote_exec host "${CUOBJDUMP} -l $zstd"] 0]
-if {$status == 0 && [string match "*arch = sm_80*" $text]} then {
-  pass "cuobjdump -l lists a zstd image"
+if {$status != 0 && [string match "*corrupt zstd payload*" $text]} then {
+  pass "cuobjdump -l rejects a corrupt zstd image"
 } else {
-  fail "cuobjdump -l lists a zstd image"
+  fail "cuobjdump -l rejects a corrupt zstd image"
 }
 
 set status [lindex [remote_exec host "${CUOBJDUMP} -f $zstd"] 0]
@@ -249,7 +253,16 @@ cuo_cmp "cuobjdump -x reproduces the sm_86 host image" \
 # A relocatable fatbin (__nv_relfatbin): byte-exact, including the ET_REL
 # symbol table.
 set rdcdir "tmpdir/nvx-rdc"
-cuo_extract $rdcdir "${CUOBJDUMP} -x $ref/rdc-a.o"
+# rdc-a.o is the host object of nvcc -rdc=true -dc (with __nv_relfatbin).
+# It is member a.o of libdev.a, byte for byte, so it is taken from there:
+# a loose *.o fixture is caught by .gitignore and was never committed,
+# which made these tests fail on every clean checkout.
+set hostobj "tmpdir/rdc-a.o"
+file delete -force $hostobj
+if {[catch {exec $AR p $srcdir/$subdir/libdev.a a.o > $hostobj} msg]} {
+  perror "cannot extract rdc-a.o from libdev.a: $msg"
+}
+cuo_extract $rdcdir "${CUOBJDUMP} -x $hostobj"
 cuo_cmp "cuobjdump -x reproduces a relocatable image" \
   "$rdcdir/rdc-a.1.sm_80.cubin" "$ref/rdc-a.sm_80.ref.cubin"
 
