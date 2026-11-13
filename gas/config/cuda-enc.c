@@ -397,7 +397,8 @@ cuda_double_to_half (double d, unsigned int *out)
   sig = (1ULL << 52) | frac;
   /* The half holds 11 significand bits, the double 53: 42 bits are cut
      in the normal case, and more when the value is subnormal in the
-     half.  */
+     half.  M keeps the implicit bit of a normal half (0x400..0x7ff); a
+     subnormal half has exponent field 0 and M below 0x400.  */
   if (exp >= 1009)
     {
       k = 42;
@@ -406,17 +407,30 @@ cuda_double_to_half (double d, unsigned int *out)
   else
     {
       k = 1051 - (int) exp;
-      eh = 1;
+      eh = 0;
+      if (k > 54)
+	{
+	  /* Below half the smallest subnormal: rounds to zero.  */
+	  *out = sign << 15;
+	  return true;
+	}
     }
   m = sig >> k;
   rem = sig & ((1ULL << k) - 1);
   roundbit = 1ULL << (k - 1);
   if (rem > roundbit || (rem == roundbit && (m & 1) != 0))
     m++;
-  if (m == 0x400)
+  if (eh == 0)
+    {
+      /* A subnormal half; rounding up to 0x400 is the smallest normal
+	 one, which the same bits spell.  */
+      *out = (sign << 15) | (unsigned int) m;
+      return true;
+    }
+  if (m == 0x800)
     {
       /* The rounding carried into the next exponent.  */
-      m = 0;
+      m = 0x400;
       eh++;
     }
   if (eh > 30)
