@@ -1488,7 +1488,10 @@ cuda_print_operand (disassemble_info *info,
       /* The coordinate register of a surface access is printed as an
 	 address: "SULD.D.BA.2D.STRONG.SM.TRAP R6, [R6], 0x0, 0x5f",
 	 "SUST.D.BA.2D.STRONG.SM.TRAP [R2], R13, 0x0, 0x60" (sm_70..sm_88
-	 corpus).  Only a table carrying bank5/tsPtrIdx has this spelling.  */
+	 corpus).  Only a table carrying bank5/tsPtrIdx has this spelling.
+	 The gv10x header names the same descriptor fields Sc_bank/Sc_addr
+	 (bits 58:54 and 53:40) where tu10x/ga10x say Sb_bank/Sb_addr; the
+	 SM70 oracle brackets the coordinate there too.  */
       if (op->kind == CUDA_SASS_OP_GPR && cuda_name_is (op, "Ra")
 	  && (strncmp (insn->mnemonic, "SULD", 4) == 0
 	      || strncmp (insn->mnemonic, "SUST", 4) == 0))
@@ -1499,7 +1502,9 @@ cuda_print_operand (disassemble_info *info,
 	  for (k = 0; k < insn->nops; k++)
 	    if (ops[k].kind == CUDA_SASS_OP_IMM
 		&& (cuda_name_is (&ops[k], "Sb_bank")
-		    || cuda_name_is (&ops[k], "Sb_addr")))
+		    || cuda_name_is (&ops[k], "Sb_addr")
+		    || cuda_name_is (&ops[k], "Sc_bank")
+		    || cuda_name_is (&ops[k], "Sc_addr")))
 	      surface_imm = true;
 	  if (surface_imm)
 	    {
