@@ -3372,6 +3372,28 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  return width;
 	}
 
+      /* BRA_UNIFORM shares opcode 0x947 with BRA and adds URb (29..24,
+	 inverted by bit 30) in the tu10x/ga10x headers.  nvdisasm prints it
+	 for BRA.DIV/BRA.CONV when the field is not zero: "BRA.CONV ~URZ,
+	 0xf70" (0x...7f007947), while 0x...00007947 prints "BRA.CONV 0xf70"
+	 (sm_80..sm_88 corpus, 10 lines each).  */
+      if (info->mach >= 75 && info->mach < 90
+	  && strcmp (insn->mnemonic, "BRA") == 0
+	  && ((lw >> 32) & 3) >= 2
+	  && ((lw >> 24) & 0x7f) != 0)
+	{
+	  unsigned int ur = (unsigned int) ((lw >> 24) & 0x3f);
+	  const char *inv = ((lw >> 30) & 1) ? "~" : "";
+
+	  if (ur == 63)
+	    (*info->fprintf_func) (info->stream, "%s%sURZ",
+				   printed ? ", " : " ", inv);
+	  else
+	    (*info->fprintf_func) (info->stream, "%s%sUR%u",
+				   printed ? ", " : " ", inv, ur);
+	  printed = 1;
+	}
+
       for (i = 0; i < insn->nops; i++)
 	{
 	  const struct cuda_sass_operand *op = &ops[i];
