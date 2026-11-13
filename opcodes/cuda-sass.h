@@ -84,6 +84,11 @@ enum cuda_sass_operand_kind
 
 #define CUDA_SASS_PART_OPTIONAL_ZERO 0x10
 
+/* PART of an immediate whose NVIDIA encoder shape calls the source SI
+   (signed immediate), as distinct from I/UI.  */
+
+#define CUDA_SASS_PART_SIGNED_IMM 0x08
+
 /* One operand: a bit range in the 128-bit instruction.  Bits 0..63 are in
    the LO word, 64..127 in the HI word.  TOKEN/PART group fields that form
    one printed operand; BASE is the operand index of the register a memory

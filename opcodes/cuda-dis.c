@@ -233,7 +233,7 @@ static const struct cuda_sass_operand cuda_hopper_ops[] =
   { 8, 23, 16, CUDA_SASS_OP_GPR, 1, 0, 0xff, "Rd_LO" },
   { 8, 31, 24, CUDA_SASS_OP_GPR, 2, 0, 0xff, "Ra_LO" },
   { 8, 71, 64, CUDA_SASS_OP_GPR, 3, 0, 0xff, "Rb_HI" },
-  { 32, 63, 32, CUDA_SASS_OP_IMM, 4, 0, 0xff, "imm" },
+  { 32, 63, 32, CUDA_SASS_OP_IMM, 4, CUDA_SASS_PART_SIGNED_IMM, 0xff, "imm" },
   { 1, 73, 73, CUDA_SASS_OP_MODIFIER, 5, 0, 0xff, "sz" },
   /* HFMA2 <Rd>, <Ra>, <Rb>, <f16>, <f16>: the constant is two halves,
      the high one first.  The half-select bits belong to the sources:
@@ -1647,26 +1647,12 @@ cuda_print_operand (disassemble_info *info,
 	  return;
 	}
 
-      /* The header gives the 32-bit immediate no type: it is the same
-	 field (Sb, bits 32..63) in every instruction, so the sign is a
-	 property of the instruction.  NVIDIA's disassembler over the
-	 sm_75..sm_88 corpus prints it negative ("-0x1") in IADD3, ISETP
-	 (also the .U32 compares), IMAD (also .MOV.U32/.WIDE/.X) and UIADD3,
-	 and never above 0x7fffffff there; it prints it unsigned
-	 ("0xfffffff0") in LOP3, SEL, MOV, LEA, SHF, BMOV and WARPSYNC, and
-	 never negative there.  The table row may carry a suffix
-	 ("IMAD.WIDE"), so the base name decides.  IABS has no immediate
-	 in the corpus and keeps its earlier signed reading.  */
-      size_t base = strcspn (insn->mnemonic, ".");
-      bool signed_imm =
-	(op->kind == CUDA_SASS_OP_IMM && op->width == 32
-	 && ((base == 5 && strncmp (insn->mnemonic, "IADD3", 5) == 0)
-	     || (base == 6 && strncmp (insn->mnemonic, "UIADD3", 6) == 0)
-	     || (base == 5 && strncmp (insn->mnemonic, "ISETP", 5) == 0)
-	     || (base == 4 && strncmp (insn->mnemonic, "IMAD", 4) == 0)
-	     || (base == 4 && strncmp (insn->mnemonic, "IABS", 4) == 0)));
+      /* Signedness is table data from the NVIDIA encoder shape: SI denotes
+	 a signed immediate, unlike I/UI.  This also distinguishes instructions
+	 that share the same 32-bit Sb field without a mnemonic policy here.  */
+      bool signed_imm = (op->part & CUDA_SASS_PART_SIGNED_IMM) != 0;
 
-      if (signed_imm && (v & 0x80000000ULL) != 0)
+      if (signed_imm && op->width == 32 && (v & 0x80000000ULL) != 0)
 	(*info->fprintf_func) (info->stream, "-0x%llx",
 			       (unsigned long long) (0x100000000ULL - v));
       else
