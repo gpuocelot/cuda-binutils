@@ -1442,6 +1442,8 @@ encode_one (const struct cuda_insn_request *req, const char *family,
   hi = 0;
   if (insn->match | insn->value)
     lo = (lo & ~insn->match) | insn->value;
+  if (insn->match_hi | insn->value_hi)
+    hi = (hi & ~insn->match_hi) | insn->value_hi;
 
   /* BRA.DIV/BRA.CONV print the uniform register of BRA_UNIFORM (URb,
      24..29, "~" is bit 30) before the target when those bits are not

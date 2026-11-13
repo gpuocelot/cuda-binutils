@@ -46,6 +46,8 @@ struct cuda_enc_insn
      printed form and this discriminator, and the encoder looks them up
      by the same key.  */
   const char *disc;
+  /* Bits 64..127 of match/value (zero for most rows).  */
+  uint64_t match_hi, value_hi;
 };
 
 /* What the corpus says about one printed form of one encoding row.
