@@ -782,8 +782,15 @@ cuda_print_mod_suffixes (disassemble_info *info,
 		else if (strncmp (ops[j].name, "private", 7) == 0)
 		  priv = (unsigned int) cuda_field_value (&ops[j], lw, hw);
 	      }
+	  /* A constant access prints its scope on gv10x only: sm_70/72
+	     "LDG.E.CONSTANT.CTA R2, [R2]" (sco 0; ldc_war_bug200364993 and
+	     printed_forms.json gv10x), while the ga10x harvest prints
+	     "LD.E.CONSTANT" for the same sco 0.  sm_75 has no sample.  */
 	  if (v == 0)
-	    (*info->fprintf_func) (info->stream, ".CONSTANT");
+	    (*info->fprintf_func) (info->stream, ".CONSTANT%s%s",
+				   info->mach < 75 && sco < 4 ? "." : "",
+				   info->mach < 75 && sco < 4
+				   ? sco_names[sco] : "");
 	  else if (sco < 4)
 	    (*info->fprintf_func) (info->stream, "%s.%s",
 				   v == 2 ? ".STRONG" : v == 3 ? ".MMIO" : "",
