@@ -3579,6 +3579,20 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
        corpus).  */
     bool bar_scan = (info->mach < 90 && confirmed_name != NULL
 		     && strncmp (confirmed_name, "BAR.SCAN", 8) == 0);
+    /* UR2UP and UP2UR move the whole uniform predicate file, the
+       unencoded keyword UPR (KEYWORD_UPRONLY_UPR in the tu10x/ga10x
+       headers).  nvdisasm prints it first for UR2UP ("UR2UP UPR, UR0,
+       0x7f") and after the destination for UP2UR ("UP2UR UR0, UPR, URZ,
+       0xff").  */
+    bool up2ur = (info->mach < 90 && insn->mnemonic != NULL
+		  && strncmp (insn->mnemonic, "UP2UR", 5) == 0);
+
+    if (info->mach < 90 && insn->mnemonic != NULL
+	&& strncmp (insn->mnemonic, "UR2UP", 5) == 0)
+      {
+	(*info->fprintf_func) (info->stream, " UPR");
+	printed = 1;
+      }
 
   /* LOP3.LUT prints its optional predicate destination first, before the
      register destination ("LOP3.LUT P2, RZ, R0, 0x100, RZ, 0xc0, !PT"),
@@ -3721,6 +3735,8 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	 register destination: "IMAD.WIDE.U32 R2, P0, R3, R4, RZ", "LEA R4,
 	 P0, R2, R6, 0x2", "VOTE.ANY R0, PT, P1" (sm_80 corpus: 4 IMAD.WIDE,
 	 39 LEA, 42 VOTE, every one after the destination).  */
+      if (first && up2ur)
+	(*info->fprintf_func) (info->stream, ", UPR");
       if (first && (op->kind == CUDA_SASS_OP_GPR
 		    || op->kind == CUDA_SASS_OP_UGPR)
 	  && strcmp (insn->mnemonic, "LOP3.LUT") != 0)
