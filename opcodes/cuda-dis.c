@@ -3573,6 +3573,12 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 
   {
     bool bar_imm = false;
+    /* BAR.SCAN prints its barrier and its count, then the predicate Pp
+       (89..87, negated by bit 90): BAR_SCAN_{RI,IR,II} in the gv10x,
+       tu10x and ga10x headers.  "BAR.SCAN 0x0, 0x420, PT" (sm_80
+       corpus).  */
+    bool bar_scan = (info->mach < 90 && confirmed_name != NULL
+		     && strncmp (confirmed_name, "BAR.SCAN", 8) == 0);
 
   /* LOP3.LUT prints its optional predicate destination first, before the
      register destination ("LOP3.LUT P2, RZ, R0, 0x100, RZ, 0xc0, !PT"),
@@ -3693,7 +3699,8 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  && cuda_field_value (op, lw, hw) == 0)
 	continue;
       if (op->kind == CUDA_SASS_OP_IMM
-	  && strncmp (insn->mnemonic, "BAR", 3) == 0)
+	  && strncmp (insn->mnemonic, "BAR", 3) == 0
+	  && !bar_scan)
 	{
 	  if (bar_imm)
 	    continue;
@@ -3736,6 +3743,16 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	    }
 	}
     }
+    if (bar_scan)
+      {
+	unsigned int pp = (hw >> 23) & 7;
+	const char *pnot = ((hw >> 26) & 1) ? "!" : "";
+
+	if (pp == 7)
+	  (*info->fprintf_func) (info->stream, ", %sPT", pnot);
+	else
+	  (*info->fprintf_func) (info->stream, ", %sP%u", pnot, pp);
+      }
   }
 
   /* LOP3.LUT ends with its boolean predicate operand; NVIDIA prints the
