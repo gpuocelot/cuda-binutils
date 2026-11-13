@@ -1871,6 +1871,10 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		  /* BRX/BRXU print the displacement itself in bytes, not a
 		     resolved target (opcodes/cuda-dis.c).  */
 		  bool rel = (strncasecmp (req->mnemonic, "brx", 3) == 0);
+		  /* A resolved target on sm_90+ is a count of 4-byte units
+		     (split, below); BRX keeps its byte unit.  */
+		  if (req->mach >= 90 && !rel)
+		    unit = 4;
 		  int64_t delta = rel ? target
 				      : target - (int64_t) (req->pc + 0x10);
 		  if (delta % unit != 0)
@@ -1885,6 +1889,22 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		      return false;
 		    }
 		  vv = delta / unit;
+		  /* sm_90 and newer: a signed count of 4-byte units whose low
+		     8 bits sit at 16..23 and the rest in the field at 34, the
+		     decoder's reading (opcodes/cuda-dis.c), which nvdisasm
+		     confirms on sm_90a (k_branch) and which every sm_90 corpus
+		     BRA follows ("@!P3 BRA.U 0x1f0" at 0x1d0 is 4 at 16..23).
+		     A 16-byte unit at bit 34 made every sm_90 branch
+		     silent-wrong.  */
+		  if (req->mach >= 90 && !rel)
+		    {
+		      int64_t count = vv;
+
+		      put_bits (&lo, &hi, 16, 8, (uint64_t) count & 0xff);
+		      /* The source spells these bits: no corpus fill.  */
+		      neg_lo |= (uint64_t) 0xff << 16;
+		      vv = count >> 8;
+		    }
 		  if (vv < -(1LL << 23) || vv > (1LL << 23) - 1)
 		    {
 		      snprintf (enc_err, sizeof (enc_err),
