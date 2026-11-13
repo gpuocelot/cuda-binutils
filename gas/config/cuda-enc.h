@@ -76,6 +76,10 @@ struct cuda_enc_form
   uint64_t hidden_lo, hidden_hi;
   /* The architectures that evidence is from: bit (mach - 64).  */
   uint32_t hidden_machs;
+  /* The bits of the row's predicate operands (and their "!") that hold
+     one value in every corpus word of this form, and that value.  A
+     predicate the text leaves out is filled from here, never assumed.  */
+  uint64_t predfix_lo, predfix_hi, predval_lo, predval_hi;
 };
 
 struct cuda_enc_default
@@ -133,5 +137,8 @@ extern const unsigned int cuda_enc_forms_count;
    does not spell is PT.  The rule is
    nvbinutils/enc/volta.py:_OPTIONAL_PT_FAMILY.  */
 #define CUDA_ENC_F_OPTIONAL_PT 8
+/* The row's last operand group is a predicate the header's short encoder
+   fixes to PT: a source that leaves it out means PT.  */
+#define CUDA_ENC_F_SHORT_PT_LAST 16
 
 #endif

@@ -540,6 +540,8 @@ struct cuda_suffixes
   struct cuda_suffix item[CUDA_MAX_SUFFIX];
   unsigned int n;
   bool strong_gpu;		/* .STRONG.GPU also sets hw bit 13  */
+  /* The scope a .STRONG names (CTA 0, SM 1, GPU 2, SYS 3), or -1.  */
+  int strong_scope;
   bool syncall;		/* .SYNCALL: the barrier form without operands  */
 };
 
@@ -619,12 +621,14 @@ static const struct
 #define CUDA_CBANK_OFF_LO_WIDE 39
 #define CUDA_CBANK_OFF_WIDTH_WIDE 15
 
-/* LDCU and ULDC are the forms with the wider offset field.  */
+/* LDCU is the form with the wider offset field (opcodes/cuda-dis.c,
+   cuda_cbank_offset_ldcu).  ULDC is not: sm_75..sm_88 words hold its
+   offset at 40..53 like every other form ("ULDC.64 UR4, c[0x0][0x160]"
+   has 0x58 at bit 40).  */
 static bool
 cuda_cbank_wide (const struct cuda_enc_insn *insn)
 {
-  return strncasecmp (insn->mnemonic, "LDCU", 4) == 0
-         || strncasecmp (insn->mnemonic, "ULDC", 4) == 0;
+  return strncasecmp (insn->mnemonic, "LDCU", 4) == 0;
 }
 
 /* Write the descriptor of the constant-bank operand OP into LO/HI and
@@ -834,7 +838,12 @@ cuda_put_memdesc (const struct cuda_insn_request *req,
 	}
     }
   put_bits (lo, hi, 24, 8, base);
-  put_bits (lo, hi, urpos, 8, ureg);
+  /* At 64 the uniform register is six bits (Ra_URc, 64..69); bits 70
+     and 71 are not the register's, and the corpus fills them (RED's
+     uniform row has bit 71 set: "RED.E.ADD.64.STRONG.GPU
+     desc[UR8][R6.64], R10" is 0x88 at 64..71 on sm_80, and with it
+     clear the word decodes as another row, "[R6.64]").  */
+  put_bits (lo, hi, urpos, urpos == 64 ? 6 : 8, ureg);
   put_bits (lo, hi, 40, 24, (uint64_t) op->imm);
   put_bits (lo, hi, 91, 1, 1);
   /* Bit 90 (input_reg_sz_32_dist) selects the layout: set for the
@@ -846,7 +855,7 @@ cuda_put_memdesc (const struct cuda_insn_request *req,
   if (urpos == 32)
     *mask_lo |= (uint64_t) 0xff << 32;
   else
-    *mask_hi |= 0xff;
+    *mask_hi |= 0x3f;
   return true;
 }
 
@@ -1162,6 +1171,7 @@ parse_suffixes (const char *prefix, char *tokens[], unsigned int ntok,
 
   out->n = 0;
   out->strong_gpu = false;
+  out->strong_scope = -1;
   out->syncall = false;
 
   for (t = 0; t < ntok; t++)
@@ -1212,6 +1222,7 @@ parse_suffixes (const char *prefix, char *tokens[], unsigned int ntok,
 	      out->item[out->n].value = 1;
 	      out->n++;
 	      out->strong_gpu = true;
+	      out->strong_scope = 2;
 	      t++;
 	      continue;
 	    }
@@ -1220,6 +1231,21 @@ parse_suffixes (const char *prefix, char *tokens[], unsigned int ntok,
 	      out->item[out->n].field = "sem";
 	      out->item[out->n].value = 2;
 	      out->n++;
+	      out->strong_scope = 3;
+	      t++;
+	      continue;
+	    }
+	  /* .STRONG.CTA and .STRONG.SM exist on sm_70..sm_75 only (the
+	     sco field of gv10x/tu10x); apply_suffixes refuses them on a
+	     later architecture.  */
+	  if (strcasecmp (tokens[t + 1], "CTA") == 0
+	      || strcasecmp (tokens[t + 1], "SM") == 0)
+	    {
+	      out->item[out->n].field = "sem";
+	      out->item[out->n].value = 2;
+	      out->n++;
+	      out->strong_scope = toupper ((unsigned char) tokens[t + 1][0])
+				  == 'C' ? 0 : 1;
 	      t++;
 	      continue;
 	    }
@@ -1271,6 +1297,25 @@ parse_suffixes (const char *prefix, char *tokens[], unsigned int ntok,
       out->item[out->n].value = cuda_suffix_map[i].value;
       out->n++;
     }
+  /* The printer spells IMAD's sz (73) only when it is zero, ".U32"
+     (opcodes/cuda-dis.c): a text without it has sz 1.  Left to the
+     corpus facts, a row whose IMAD form the corpus does not know took
+     the majority 0 ("IMAD R19, R12, R5, 0x20", sm_88, assembled to the
+     .U32 word).  */
+  if (imad)
+    {
+      bool u32 = false;
+
+      for (t = 0; t < out->n; t++)
+	if (strcmp (out->item[t].field, "sz") == 0)
+	  u32 = true;
+      if (!u32 && out->n < CUDA_MAX_SUFFIX)
+	{
+	  out->item[out->n].field = "sz";
+	  out->item[out->n].value = 1;
+	  out->n++;
+	}
+    }
   return true;
 }
 
@@ -1280,19 +1325,31 @@ parse_suffixes (const char *prefix, char *tokens[], unsigned int ntok,
    suffix.  */
 
 static bool
-apply_suffixes (const struct cuda_enc_field *fields,
+apply_suffixes (unsigned int mach, const struct cuda_enc_field *fields,
 		const struct cuda_enc_insn *insn,
 		const struct cuda_suffixes *suf, uint64_t *lo, uint64_t *hi,
 		uint64_t *mask_lo, uint64_t *mask_hi)
 {
   unsigned int s, i;
 
+  /* sm_70..sm_75 (gv10x, tu10x) spell a strong access as sem (80:79)
+     = STRONG (2) and its scope in sco (78:77; CTA 0, SM 1, GPU 2, SYS 3),
+     the decoder's reading (opcodes/cuda-dis.c); sm_80.. as sem = 1 with
+     bit 77 for GPU, or sem = 2 for SYS, and has no CTA/SM scope.  */
+  bool sco = suf->strong_scope >= 0 && mach >= 70 && mach <= 75;
+
+  if (suf->strong_scope >= 0 && suf->strong_scope < 2 && !sco)
+    return false;
   *mask_lo = 0;
   *mask_hi = 0;
   for (s = 0; s < suf->n; s++)
     {
       size_t len = strlen (suf->item[s].field);
       bool found = false;
+      unsigned int value = suf->item[s].value;
+
+      if (sco && strcmp (suf->item[s].field, "sem") == 0)
+	value = 2;
 
       for (i = 0; i < insn->nfields; i++)
 	{
@@ -1303,7 +1360,7 @@ apply_suffixes (const struct cuda_enc_field *fields,
 	    continue;
 	  if (strncmp (f->name, suf->item[s].field, len) != 0)
 	    continue;
-	  put_bits (lo, hi, f->lo, f->width, suf->item[s].value);
+	  put_bits (lo, hi, f->lo, f->width, value);
 	  for (b = 0; b < f->width; b++)
 	    {
 	      unsigned int pos = f->lo + b;
@@ -1319,7 +1376,12 @@ apply_suffixes (const struct cuda_enc_field *fields,
       if (!found)
 	return false;
     }
-  if (suf->strong_gpu)
+  if (sco)
+    {
+      put_bits (lo, hi, 77, 2, (uint64_t) suf->strong_scope);
+      *mask_hi |= (uint64_t) 3 << 13;
+    }
+  else if (suf->strong_gpu)
     {
       /* .STRONG.GPU selects the GPU scope with bit 77 of the instruction
 	 (bit 13 of the high word); the disassembler prints .STRONG.SYS
@@ -1520,17 +1582,46 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		}
 	      continue;
 	    }
-	  /* BRA/CALL and RET print no predicate; it is implicit PT.  */
+	  /* BRA/CALL and RET print no predicate; it is implicit PT.  Only
+	     where the header's short encoder fixes it to PT, or where every
+	     corpus word of this printed form holds one value there (the
+	     non-.EX ISETP's Pr): elsewhere a predicate the text leaves out
+	     is not known.  */
 	  if (grp->kind == K_PRED && opidx == req->nops
 	      && g == insn->nops - 1)
 	    {
+	      const struct cuda_enc_form *pf = cuda_find_form (insn, form);
+	      bool pinned = pf != NULL;
+
+	      for (i = 0; i < grp->nf && pinned; i++)
+		{
+		  const struct cuda_enc_field *f
+		    = &fields[insn->first_field + grp->fidx[i]];
+		  unsigned int b;
+
+		  for (b = f->lo; b < f->lo + f->width; b++)
+		    if (!(((b < 64 ? pf->predfix_lo >> b
+			    : pf->predfix_hi >> (b - 64)) & 1)))
+		      pinned = false;
+		}
+	      if (!pinned && (insn->flags & CUDA_ENC_F_SHORT_PT_LAST) == 0)
+		return false;
 	      for (i = 0; i < grp->nf; i++)
 		{
 		  const struct cuda_enc_field *f
 		    = &fields[insn->first_field + grp->fidx[i]];
-		  /* PT, not negated: the printer writes a "!PT" out.  */
-		  put_bits (&lo, &hi, f->lo, f->width,
-			    f->kind == K_NEGPRED ? 0 : 7);
+		  uint64_t v;
+
+		  if (pinned)
+		    v = (f->lo < 64
+			 ? (pf->predval_lo >> f->lo)
+			   | (f->lo + f->width > 64
+			      ? pf->predval_hi << (64 - f->lo) : 0)
+			 : pf->predval_hi >> (f->lo - 64));
+		  else
+		    /* PT, not negated: the printer writes a "!PT" out.  */
+		    v = f->kind == K_NEGPRED ? 0 : 7;
+		  put_bits (&lo, &hi, f->lo, f->width, v);
 		}
 	      continue;
 	    }
@@ -1654,6 +1745,18 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       else if (grp->kind == K_PRED
 	       && (op->kind == CUDA_OP_PRED || op->kind == CUDA_OP_UPRED))
 	{
+	  /* A field the header names UP* holds a uniform predicate: a
+	     "P1" is not one (BRA_UNIFORM_PRED's UPq took "BRA P1, ...").  */
+	  for (i = 0; i < grp->nf; i++)
+	    {
+	      const struct cuda_enc_field *f
+		= &fields[insn->first_field + grp->fidx[i]];
+
+	      if (f->kind == K_PRED && f->name != NULL
+		  && strncmp (f->name, "UP", 2) == 0
+		  && op->kind != CUDA_OP_UPRED)
+		return false;
+	    }
 	  for (i = 0; i < grp->nf; i++)
 	    {
 	      const struct cuda_enc_field *f
@@ -1813,6 +1916,34 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		      return false;
 		    }
 		  vv = delta / 4;
+		}
+	      /* RET prints the low 32 bits of the word's high half of lw,
+		 bits 32..63 (opcodes/cuda-dis.c), raw: its sImm field
+		 (34..81) holds the value divided by four, and 32..33 are
+		 zero.  The bits of sImm above the printed 32 are the sign
+		 extension of the printed value in every corpus word
+		 ("RET.REL.NODEC R6 0xffffed80": 0x3ffff at 64..81,
+		 "RET.ABS R12 0x20": zero).  */
+	      else if (strcasecmp (insn->mnemonic, "RET") == 0)
+		{
+		  if (vv < 0 || vv > 0xffffffffLL || (vv & 3) != 0)
+		    {
+		      snprintf (enc_err, sizeof (enc_err),
+				"RET value 0x%llx is not a 4-byte aligned "
+				"32-bit value",
+				(unsigned long long) vv);
+		      enc_err_fatal = true;
+		      return false;
+		    }
+		  vv = (int64_t) (int32_t) (uint32_t) vv / 4;
+		  v = (uint64_t) vv;
+		  for (i = 0; i < grp->nf; i++)
+		    {
+		      const struct cuda_enc_field *f
+			= &fields[insn->first_field + grp->fidx[i]];
+		      put_bits (&lo, &hi, f->lo, f->width, v);
+		    }
+		  continue;
 		}
 	      v = (uint64_t) vv;
 	    }
@@ -2070,7 +2201,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 
     if (suf->n != 0 || suf->strong_gpu)
       {
-	if (!apply_suffixes (fields, insn, suf, &lo, &hi, &suf_lo, &suf_hi))
+	if (!apply_suffixes (req->mach, fields, insn, suf, &lo, &hi, &suf_lo, &suf_hi))
 	  return false;		/* this row cannot express the suffix  */
       }
     else
@@ -2332,9 +2463,95 @@ no_hidden_pred:
   return true;
 }
 
+static bool
+cuda_encode_insn_1 (const struct cuda_insn_request *req,
+		    struct cuda_encode_result *res, const char **err);
+
+/* "BRA P1, 0x4f0": the decoder prints the predicate Pp of a BRA (87..89)
+   before the target when it is not PT (opcodes/cuda-dis.c), while the
+   BRA row lists the target first.  The source is put in row order here,
+   and a relocation's operand index is mapped back.  Without this the
+   line matched BRA_UNIFORM_PRED, whose first predicate is the uniform
+   UPq, and the P1 went there (sm_80/sm_86 corpus, 80 lines).  */
+
 bool
 cuda_encode_insn (const struct cuda_insn_request *req,
 		  struct cuda_encode_result *res, const char **err)
+{
+  struct cuda_insn_request swapped;
+  unsigned int i;
+  bool ok;
+
+  if (strncasecmp (req->mnemonic, "bra", 3) == 0
+      && (req->mnemonic[3] == '\0' || req->mnemonic[3] == '.')
+      && req->nops == 2 && req->ops[0].kind == CUDA_OP_PRED
+      && (req->ops[1].kind == CUDA_OP_IMM
+	  || req->ops[1].kind == CUDA_OP_SYMBOL))
+    {
+      swapped = *req;
+      swapped.ops[0] = req->ops[1];
+      swapped.ops[1] = req->ops[0];
+      ok = cuda_encode_insn_1 (&swapped, res, err);
+      if (ok)
+	for (i = 0; i < res->nrelocs; i++)
+	  if (res->relocs[i].op_index < 2)
+	    res->relocs[i].op_index ^= 1;
+      return ok;
+    }
+
+  /* "BAR.SYNC R3, R3": the register form of BAR.SYNC (opcode 0x31d,
+     BAR_SYNC_RR_RR) has no register field in the header's encoder; the
+     decoder prints the byte at 32..39 twice, as nvdisasm does, when
+     24..31 are zero (opcodes/cuda-dis.c).  The row is encoded without
+     operands and the register is written there.  */
+  if (strcasecmp (req->mnemonic, "bar.sync") == 0 && req->nops == 2
+      && req->ops[0].kind == CUDA_OP_GPR && req->ops[1].kind == CUDA_OP_GPR
+      && req->ops[0].flags == 0 && req->ops[1].flags == 0
+      && req->ops[0].reg == req->ops[1].reg)
+    {
+      unsigned int reg = req->ops[0].reg == ~0U ? 0xff : req->ops[0].reg;
+
+      swapped = *req;
+      swapped.nops = 0;
+      ok = cuda_encode_insn_1 (&swapped, res, err);
+      if (ok && res->len == 16
+	  && (res->bytes[0] | ((res->bytes[1] & 0xf) << 8)) == 0x31d
+	  && res->bytes[3] == 0)
+	{
+	  res->bytes[4] = (unsigned char) reg;
+	  return true;
+	}
+      if (ok)
+	{
+	  snprintf (enc_err, sizeof (enc_err),
+		    "`%s' with register operands has no encoding on sm_%u",
+		    req->mnemonic, req->mach);
+	  *err = enc_err;
+	  res->len = 0;
+	}
+      return false;
+    }
+  ok = cuda_encode_insn_1 (req, res, err);
+  /* The register form prints its registers: a bare BAR.SYNC that
+     encodes as it would leave the register byte to the corpus.  */
+  if (ok && strcasecmp (req->mnemonic, "bar.sync") == 0 && req->nops == 0
+      && res->len == 16
+      && (res->bytes[0] | ((res->bytes[1] & 0xf) << 8)) == 0x31d)
+    {
+      snprintf (enc_err, sizeof (enc_err),
+		"`%s' without operands is the register form, whose registers "
+		"the text does not give on sm_%u; write `BAR.SYNC Rn, Rn'",
+		req->mnemonic, req->mach);
+      *err = enc_err;
+      res->len = 0;
+      return false;
+    }
+  return ok;
+}
+
+static bool
+cuda_encode_insn_1 (const struct cuda_insn_request *req,
+		    struct cuda_encode_result *res, const char **err)
 {
   const struct cuda_enc_field *fields;
   const struct cuda_enc_group *groups;
@@ -2547,7 +2764,7 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 		       &lo, &hi, &cost, &crel, &cnrel)
 	  && !(!enc_err_fatal && (suf.n != 0 || suf.strong_gpu)
 	       && cuda_form_known (insn, formkey)
-	       && (suf.n = 0, suf.strong_gpu = false,
+	       && (suf.n = 0, suf.strong_gpu = false, suf.strong_scope = -1,
 		   encode_one (req, family, fields, groups, insn, &suf,
 			       formkey, cond, &lo, &hi, &cost, &crel,
 			       &cnrel))))
