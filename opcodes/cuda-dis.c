@@ -3779,6 +3779,13 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	    continue;
 	  bar_imm = true;
 	}
+      /* VOTE drops a destination register that is RZ: "VOTE.ANY P0, P3"
+	 for 0x0000000000ff7806 (sm_70..sm_88 corpus; every other VOTE
+	 prints its register: "VOTE.ANY R0, PT, P0").  */
+      if (info->mach < 90 && op->kind == CUDA_SASS_OP_GPR && first
+	  && strcmp (insn->mnemonic, "VOTE") == 0
+	  && cuda_field_value (op, lw, hw) == 0xff)
+	continue;
       if (imad_x && op->kind == CUDA_SASS_OP_PRED)
 	{
 	  imad_x_carry = (int) i;
