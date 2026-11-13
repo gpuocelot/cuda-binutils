@@ -3617,7 +3617,16 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
      predicate inputs, then the two truth tables, uimm8 (split: 76..72 high,
      66..64 low) before vimm8 (23..16): "PLOP3.LUT P1, PT, P4, P5, PT,
      0xf8, 0x8f" (sm_80 corpus).  */
-  if (strcmp (insn->mnemonic, "PLOP3") == 0)
+  /* UPLOP3_LUT_2OUT (0x89c) has the same operand list and the same printed
+     order: "UPLOP3.LUT UP0, UPT, UPT, UPT, UPT, 0x80, 0x0" (sm_75 corpus).
+     PLOP3_LUT_2OUT_UNIFORM shares opcode 0x81c with PLOP3_LUT_2OUT and
+     takes UPr for Pr; the header defines the UP field at bit 67
+     (TU10X/GA10X_FIELD_BITS_1_67_67_UP_HI) and no encoder sets it, yet
+     every corpus word with bit 67 set prints Pr as UPn and every other one
+     as Pn ("PLOP3.LUT P0, PT, PT, PT, UP1, 0x80, 0x0": 6 sm_75 + 1 sm_80
+     words with bit 67 set, 0 of the others).  */
+  if (strcmp (insn->mnemonic, "PLOP3") == 0
+      || strcmp (insn->mnemonic, "UPLOP3") == 0)
     {
       const struct cuda_sass_operand *ops = table->ops + insn->first_op;
       static const char *const order[] = { "Pu", "cop", "Pp", "Pq", "Pr" };
@@ -3643,7 +3652,25 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 		{
 		  (*info->fprintf_func) (info->stream, "%s",
 					 printed ? ", " : " ");
-		  cuda_print_operand (info, insn, ops, i, lw, hw);
+		  if (k == 4 && strcmp (insn->mnemonic, "PLOP3") == 0
+		      && ((hw >> 3) & 1) != 0)
+		    {
+		      unsigned int pv = (unsigned int) cuda_field_value (&ops[i],
+									 lw, hw);
+		      unsigned int neg = 0, j;
+
+		      for (j = 0; j < insn->nops; j++)
+			if (ops[j].base == i)
+			  neg = (unsigned int) cuda_field_value (&ops[j], lw, hw);
+		      if (pv == 7)
+			(*info->fprintf_func) (info->stream, "%sUPT",
+					       neg ? "!" : "");
+		      else
+			(*info->fprintf_func) (info->stream, "%sUP%u",
+					       neg ? "!" : "", pv);
+		    }
+		  else
+		    cuda_print_operand (info, insn, ops, i, lw, hw);
 		  printed = 1;
 		}
 	  (*info->fprintf_func) (info->stream, "%s0x%x, 0x%x",
@@ -3752,7 +3779,12 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  }
       }
 
-  if (strcmp (insn->mnemonic, "LOP3.LUT") == 0)
+  /* ULOP3 likewise: "ULOP3.LUT UP0, URZ, UR10, 0x3, URZ, 0xc0, !UPT"
+     (sm_75 corpus, 2 of 2 ULOP3 with a predicate destination).  */
+  bool lop3_pu = (strcmp (insn->mnemonic, "LOP3.LUT") == 0
+		  || strcmp (insn->mnemonic, "ULOP3") == 0);
+
+  if (lop3_pu)
     for (i = 0; i < insn->nops; i++)
       {
 	const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
@@ -3807,7 +3839,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	continue;
       /* LOP3.LUT prints its optional predicate destination before the
 	 register destination; see above.  */
-      if (cuda_pred_optional (op) && strcmp (insn->mnemonic, "LOP3.LUT") == 0)
+      if (cuda_pred_optional (op) && lop3_pu)
 	continue;
       /* An optional predicate destination (Pu, Pv) follows the register
 	 destination; it is printed right after it, below.  */
