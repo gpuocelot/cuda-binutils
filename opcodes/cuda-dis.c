@@ -3638,6 +3638,13 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
        0xff").  */
     bool up2ur = (info->mach < 90 && insn->mnemonic != NULL
 		  && strncmp (insn->mnemonic, "UP2UR", 5) == 0);
+    /* IMAD.X ends with its carry-in predicate, after every source, also
+       when the last source is an immediate or a uniform register:
+       "IMAD.X R0, RZ, RZ, -0x1, P1", "IMAD.X R2, RZ, RZ, UR4, P0"
+       (sm_70..sm_88 corpus).  */
+    bool imad_x = (info->mach < 90 && confirmed_name != NULL
+		   && strncmp (confirmed_name, "IMAD.X", 6) == 0);
+    int imad_x_carry = -1;
 
     if (info->mach < 90 && insn->mnemonic != NULL
 	&& strncmp (insn->mnemonic, "UR2UP", 5) == 0)
@@ -3772,6 +3779,11 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	    continue;
 	  bar_imm = true;
 	}
+      if (imad_x && op->kind == CUDA_SASS_OP_PRED)
+	{
+	  imad_x_carry = (int) i;
+	  continue;
+	}
       if (op->token != CUDA_SASS_TOKEN_NONE && !cuda_token_first (insn, table->ops + insn->first_op, i))
 	continue;
       (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
@@ -3811,6 +3823,13 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	    }
 	}
     }
+    if (imad_x_carry >= 0)
+      {
+	(*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
+	cuda_print_operand (info, insn, table->ops + insn->first_op,
+			    imad_x_carry, lw, hw);
+	printed = 1;
+      }
     if (bar_scan)
       {
 	unsigned int pp = (hw >> 23) & 7;
