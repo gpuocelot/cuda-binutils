@@ -1917,8 +1917,8 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		    }
 		  vv = delta / 4;
 		}
-	      /* RET prints the low 32 bits of the word's high half of lw,
-		 bits 32..63 (opcodes/cuda-dis.c), raw: its sImm field
+	      /* RET.ABS prints bits 32..63 of lw raw, a relative RET the
+		 target they resolve to (opcodes/cuda-dis.c); its sImm field
 		 (34..81) holds the value divided by four, and 32..33 are
 		 zero.  The bits of sImm above the printed 32 are the sign
 		 extension of the printed value in every corpus word
@@ -1926,6 +1926,34 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		 "RET.ABS R12 0x20": zero).  */
 	      else if (strcasecmp (insn->mnemonic, "RET") == 0)
 		{
+		  /* Without .ABS the return is relative and the text holds
+		     the resolved target pc + 16 + value (opcodes/cuda-dis.c);
+		     encode the displacement, which must fit signed 32.  */
+		  if (!cuda_has_token (req->mnemonic, "ABS"))
+		    {
+		      int64_t delta;
+
+		      if (vv < 0 || vv > 0xffffffffLL)
+			{
+			  snprintf (enc_err, sizeof (enc_err),
+				    "RET target 0x%llx is not a 32-bit address",
+				    (unsigned long long) vv);
+			  enc_err_fatal = true;
+			  return false;
+			}
+		      delta = vv - (int64_t) (req->pc + 0x10);
+		      if (delta < INT32_MIN || delta > INT32_MAX)
+			{
+			  snprintf (enc_err, sizeof (enc_err),
+				    "RET target 0x%llx is out of signed 32-bit "
+				    "range from pc 0x%llx",
+				    (unsigned long long) vv,
+				    (unsigned long long) req->pc);
+			  enc_err_fatal = true;
+			  return false;
+			}
+		      vv = (int64_t) (uint32_t) (int32_t) delta;
+		    }
 		  if (vv < 0 || vv > 0xffffffffLL || (vv & 3) != 0)
 		    {
 		      snprintf (enc_err, sizeof (enc_err),

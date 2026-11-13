@@ -3166,10 +3166,18 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       return width;
     }
 
-  /* RET <reg> <value>: the second operand is a 32-bit value, not a branch
-     target.  */
+  /* RET <reg> <value>: the value is bits 32..63 (sImm * 4).  Bit 85 is
+     ABS (RET.ABS / RET.ABS.NODEC print the value as is: "RET.ABS.NODEC
+     R20 0x0").  Without it the return is RELATIVE and NVIDIA prints the
+     resolved target, pc + 16 + value, as a label: sm_72
+     kernel_graph_scheduler 0x9d0 "RET.REL.NODEC R4 `(conditionalScheduler)"
+     for value 0xfffff620 (0x9e0 - 0x9e0 = 0, the function start), and
+     0x12e0 / 0xffffed10 likewise.  A target outside 0..0xffffffff is
+     printed as its 64-bit two's complement, which gas refuses.  */
   if (strcmp (insn->mnemonic, "RET") == 0)
     {
+      unsigned long long val = (lw >> 32) & 0xffffffffULL;
+
       for (i = 0; i < insn->nops; i++)
 	{
 	  const struct cuda_sass_operand *op = &table->ops[insn->first_op + i];
@@ -3181,8 +3189,10 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	      break;
 	    }
 	}
-      (*info->fprintf_func) (info->stream, " 0x%llx",
-			     (lw >> 32) & 0xffffffffULL);
+      if (((hw >> 21) & 1) == 0)
+	val = (unsigned long long) ((long long) pc + 16
+				    + (long long) (int32_t) (uint32_t) val);
+      (*info->fprintf_func) (info->stream, " 0x%llx", val);
       return width;
     }
 
