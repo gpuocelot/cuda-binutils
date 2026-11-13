@@ -916,7 +916,11 @@ cuda_print_predicate (disassemble_info *info,
 {
   unsigned int v = cuda_field_value (op, lw, hw);
   bool uniform = (op->name != NULL && strncmp (op->name, "UP", 2) == 0)
-    || (insn->mnemonic != NULL && insn->mnemonic[0] == 'U');
+    || (insn->mnemonic != NULL && insn->mnemonic[0] == 'U')
+    /* VOTEU's destination predicate is the header's UPu (in the Pu
+       field, 83..81): "VOTEU.ALL UR4, UPT, PT" (sm_75..sm_88 corpus).  */
+    || (insn->mnemonic != NULL && strcmp (insn->mnemonic, "VOTEU") == 0
+	&& cuda_name_is (op, "Pu"));
 
   if (v == 7)
     (*info->fprintf_func) (info->stream, "%s", uniform ? "UPT" : "PT");
