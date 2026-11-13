@@ -666,6 +666,44 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
       }
   }
 
+  /* A scoreboard list, "DEPBAR {5,4,3,2,1,0}": the set bits of the
+     field, listed from the highest (opcodes/cuda-dis.c).  */
+  if (*s == '{')
+    {
+      char *q = s + 1;
+      unsigned long long mask = 0;
+
+      for (;;)
+	{
+	  char *end;
+	  unsigned long b;
+
+	  while (isblank ((unsigned char) *q))
+	    q++;
+	  if (!isdigit ((unsigned char) *q))
+	    break;
+	  b = strtoul (q, &end, 10);
+	  if (b >= 32 || (mask & (1ULL << b)) != 0)
+	    break;
+	  mask |= 1ULL << b;
+	  q = end;
+	  while (isblank ((unsigned char) *q))
+	    q++;
+	  if (*q == ',')
+	    q++;
+	  else
+	    break;
+	}
+      if (*q != '}' || q[1] != '\0' || mask == 0)
+	{
+	  cuda_op_error (tok, _("malformed scoreboard list"));
+	  return false;
+	}
+      op->kind = CUDA_OP_IMM;
+      op->imm = (long long) mask;
+      op->flags |= CUDA_OPF_HEX;
+      return true;
+    }
   if (strncasecmp (s, "c[", 2) == 0)
     return cuda_parse_cbank (s, op, tok);
   if (strncasecmp (s, "desc[", 5) == 0)
@@ -1528,6 +1566,35 @@ md_assemble (char *str)
 	    *q = ',';
 	}
     }
+  /* BRX/BRXU print their signed byte displacement after the register,
+     separated by whitespace rather than a comma (`BRX R6 -0x1610';
+     opcodes/cuda-dis.c).  Gas's input scrubber drops the blank in front
+     of a `-', so the register may run straight into the sign.  Normalise
+     either spelling to a comma; the line buffer has a spare byte for the
+     inserted one (no bracket shift happens for BRX).  */
+  if (strcmp (req.mnemonic, "brx") == 0 || strcmp (req.mnemonic, "brxu") == 0)
+    {
+      char *q = p;
+
+      while (isblank ((unsigned char) *q))
+	q++;
+      while (isalnum ((unsigned char) *q) || *q == '_' || *q == '.')
+	q++;
+      if (isblank ((unsigned char) *q))
+	{
+	  char *r = q;
+
+	  while (isblank ((unsigned char) *r))
+	    r++;
+	  if (*r != '\0' && *r != ';' && *r != ',')
+	    *q = ',';
+	}
+      else if (*q == '-' && q[1] != '\0')
+	{
+	  memmove (q + 1, q, strlen (q) + 1);
+	  *q = ',';
+	}
+    }
   if (req.mnemonic[0] == '\0')
     {
       as_bad (_("missing instruction mnemonic"));
@@ -1549,9 +1616,9 @@ md_assemble (char *str)
       start = p;
       while (*p != '\0')
 	{
-	  if (*p == '[')
+	  if (*p == '[' || *p == '{')
 	    depth++;
-	  else if (*p == ']')
+	  else if (*p == ']' || *p == '}')
 	    depth--;
 	  else if (*p == ',' && depth == 0)
 	    break;
@@ -1665,6 +1732,41 @@ md_assemble (char *str)
     {
       memmove (&req.ops[1], &req.ops[2], 2 * sizeof (req.ops[0]));
       req.nops = 3;
+    }
+  /* VOTE leaves out a destination register that is RZ: "VOTE.ANY P0,
+     P3" (opcodes/cuda-dis.c, sm_70..sm_88).  The rows take Rd first.  */
+  if (req.mach >= 70 && req.mach < 90
+      && strncasecmp (req.mnemonic, "vote.", 5) == 0
+      && req.nops == 2 && req.nops < CUDA_MAX_OPERANDS
+      && req.ops[0].kind == CUDA_OP_PRED)
+    {
+      memmove (&req.ops[1], &req.ops[0], req.nops * sizeof (req.ops[0]));
+      memset (&req.ops[0], 0, sizeof (req.ops[0]));
+      req.ops[0].kind = CUDA_OP_GPR;
+      req.ops[0].reg = 255;
+      req.ops[0].bank = ~0U;
+      req.ops[0].column = req.ops[1].column;
+      req.nops++;
+    }
+  /* "UR2UP UPR, URa, mask" and "UP2UR URd, UPR, URa, mask": UPR, the
+     uniform predicate register file, is the implicit operand the printer
+     spells (opcodes/cuda-dis.c, sm_75..sm_88); the rows take the uniform
+     registers and the mask.  */
+  if (req.mach >= 75 && req.mach < 90)
+    {
+      int at = (strcasecmp (req.mnemonic, "ur2up") == 0 && req.nops == 3) ? 0
+	       : (strcasecmp (req.mnemonic, "up2ur") == 0 && req.nops == 4) ? 1
+	       : -1;
+
+      if (at >= 0
+	  && req.ops[at].kind == CUDA_OP_SYMBOL
+	  && strcmp (req.ops[at].name, "UPR") == 0
+	  && req.ops[at].flags == 0)
+	{
+	  memmove (&req.ops[at], &req.ops[at + 1],
+		   (req.nops - at - 1) * sizeof (req.ops[0]));
+	  req.nops--;
+	}
     }
   for (i = 0; i < req.nops; i++)
     {

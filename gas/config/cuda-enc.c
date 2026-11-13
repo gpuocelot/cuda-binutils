@@ -1355,11 +1355,56 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		    && !cuda_has_operand_kind (req, CUDA_OP_CBANK)
 		    && req->nops + 2 == insn->nops);
 
+  /* BAR.SYNCALL spells no operand, so every BAR row would take it; its
+     mode and predicate are modifier bits the corpus facts of the form
+     fill.  Only a row the corpus prints as this form is one.  */
+  if (suf->syncall && !cuda_form_known (insn, form))
+    return false;
+
   *nrelout = 0;
   lo = insn->opcode & 0xfff;
   hi = 0;
   if (insn->match | insn->value)
     lo = (lo & ~insn->match) | insn->value;
+
+  /* BRA.DIV/BRA.CONV print the uniform register of BRA_UNIFORM (URb,
+     24..29, "~" is bit 30) before the target when those bits are not
+     zero ("BRA.CONV ~URZ, 0xf70", opcodes/cuda-dis.c), so a source
+     without it has them zero.  The row holds them as modifier fields;
+     the source states them and the corpus facts do not fill them.  */
+  if (cond >= 2 && strcmp (insn->name, "BRA") == 0)
+    {
+      const struct cuda_enc_field *fur = NULL, *finv = NULL;
+
+      for (i = 0; i < insn->nfields; i++)
+	{
+	  const struct cuda_enc_field *f = &fields[insn->first_field + i];
+
+	  if (f->kind != K_MODIFIER || f->name == NULL)
+	    continue;
+	  if (strcmp (f->name, "URb_LO") == 0 && f->lo == 24 && f->width == 6)
+	    fur = f;
+	  else if (strcmp (f->name, "URb_invert_LO") == 0 && f->lo == 30
+		   && f->width == 1)
+	    finv = f;
+	}
+      if (req->nops > 0 && req->ops[0].kind == CUDA_OP_UGPR)
+	{
+	  const struct cuda_operand *uop = &req->ops[0];
+
+	  if (fur == NULL || finv == NULL
+	      || (uop->flags & ~(CUDA_OPF_COMPLEMENT | CUDA_OPF_UNIFORM)) != 0)
+	    return false;
+	  put_bits (&lo, &hi, 24, 6, uop->reg);
+	  put_bits (&lo, &hi, 30, 1,
+		    (uop->flags & CUDA_OPF_COMPLEMENT) ? 1 : 0);
+	  opidx = 1;
+	}
+      else if (fur != NULL && finv != NULL)
+	put_bits (&lo, &hi, 24, 7, 0);
+      if (fur != NULL && finv != NULL)
+	neg_lo |= (uint64_t) 0x7f << 24;
+    }
 
   for (g = 0; g < insn->nops; g++)
     {
@@ -1446,7 +1491,12 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	  if (grp->kind == K_IMM
 	      && (strncasecmp (req->mnemonic, "bpt", 3) == 0
 		  || strncasecmp (req->mnemonic, "brx", 3) == 0
-		  || strncasecmp (req->mnemonic, "bar", 3) == 0))
+		  || (strncasecmp (req->mnemonic, "bar", 3) == 0
+		      /* The barrier id is always printed.  */
+		      && !(fields[insn->first_field + grp->fidx[0]].name != NULL
+			   && strncmp (fields[insn->first_field
+					      + grp->fidx[0]].name,
+				       "barname", 7) == 0))))
 	    {
 	      for (i = 0; i < grp->nf; i++)
 		{
@@ -1464,7 +1514,9 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		{
 		  const struct cuda_enc_field *f
 		    = &fields[insn->first_field + grp->fidx[i]];
-		  put_bits (&lo, &hi, f->lo, f->width, 7);
+		  /* PT, not negated: the printer writes a "!PT" out.  */
+		  put_bits (&lo, &hi, f->lo, f->width,
+			    f->kind == K_NEGPRED ? 0 : 7);
 		}
 	      continue;
 	    }
@@ -1473,9 +1525,13 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       /* A LEA that is not .HI does not print its Rc: it is RZ
 	 ("LEA R6, R6, 0x27f, 0x7" has 0xff at 64..71 in every corpus
 	 word; "LEA.HI R3, R13, R8, RZ, 0x1b" prints it).  */
+      /* LEA.HI .SX32 has no Rc either: the header's SX32 encoders take
+	 none and the word has RZ there ("LEA.HI.X.SX32 R3, R0,
+	 c[0x0][0x16c], 0x1, P0", binutils eff4a949b).  */
       if (grp->kind == K_GPR && grp->nf == 1
 	  && strncasecmp (req->mnemonic, "lea", 3) == 0
-	  && !cuda_has_token (req->mnemonic, "HI")
+	  && (!cuda_has_token (req->mnemonic, "HI")
+	      || cuda_has_token (req->mnemonic, "SX32"))
 	  && fields[insn->first_field + grp->fidx[0]].name != NULL
 	  && strncmp (fields[insn->first_field + grp->fidx[0]].name, "Rc", 2) == 0)
 	{
@@ -1693,7 +1749,11 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		{
 		  int64_t target = vv;
 		  int64_t unit = branch_unit (req->mach);
-		  int64_t delta = target - (int64_t) (req->pc + 0x10);
+		  /* BRX/BRXU print the displacement itself in bytes, not a
+		     resolved target (opcodes/cuda-dis.c).  */
+		  bool rel = (strncasecmp (req->mnemonic, "brx", 3) == 0);
+		  int64_t delta = rel ? target
+				      : target - (int64_t) (req->pc + 0x10);
 		  if (delta % unit != 0)
 		    {
 		      snprintf (enc_err, sizeof (enc_err),
@@ -1861,6 +1921,56 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	      put_bits (&lo, &hi, f->lo, f->width, op->reg);
 	    }
 	}
+    }
+
+  /* BAR.SCAN prints its count (Sc, 42..53) when the row has one and ends
+     with the predicate Pp (87..89, "!" is bit 90); the other barrier
+     modes print neither (binutils 4062bf3dd).  The row holds them as
+     modifier fields, so the corpus facts of the other forms fill them
+     (and refuse a form whose words differ in them); here the source
+     states them, and their bits are excluded from the corpus fill like a
+     source sign.  */
+  if (strncasecmp (req->mnemonic, "bar.scan", 8) == 0 && opidx < req->nops)
+    {
+      const struct cuda_enc_field *fsc = NULL, *fpp = NULL, *fpn = NULL;
+      const struct cuda_operand *pop;
+
+      for (i = 0; i < insn->nfields; i++)
+	{
+	  const struct cuda_enc_field *f = &fields[insn->first_field + i];
+
+	  if (f->kind != K_MODIFIER || f->name == NULL)
+	    continue;
+	  if (strncmp (f->name, "Sc", 2) == 0 && f->lo == 42 && f->width == 12)
+	    fsc = f;
+	  else if (strcmp (f->name, "Pp_HI") == 0 && f->lo == 87
+		   && f->width == 3)
+	    fpp = f;
+	  else if (strcmp (f->name, "Pp_neg_HI") == 0 && f->lo == 90
+		   && f->width == 1)
+	    fpn = f;
+	}
+      if (fsc != NULL)
+	{
+	  pop = &req->ops[opidx];
+	  if (opidx + 2 != req->nops || pop->kind != CUDA_OP_IMM
+	      || pop->flags & (CUDA_OPF_NEGATE | CUDA_OPF_COMPLEMENT
+			       | CUDA_OPF_FLOAT)
+	      || pop->imm < 0 || pop->imm >= (1 << 12))
+	    return false;
+	  put_bits (&lo, &hi, 42, 12, (uint64_t) pop->imm);
+	  neg_lo |= (uint64_t) 0xfff << 42;
+	  opidx++;
+	}
+      pop = &req->ops[opidx];
+      if (fpp == NULL || fpn == NULL || opidx + 1 != req->nops
+	  || pop->kind != CUDA_OP_PRED
+	  || (pop->flags & ~CUDA_OPF_COMPLEMENT) != 0)
+	return false;
+      put_bits (&lo, &hi, 87, 3, pop->reg);
+      put_bits (&lo, &hi, 90, 1, (pop->flags & CUDA_OPF_COMPLEMENT) ? 1 : 0);
+      neg_hi |= (uint64_t) 0xf << (87 - 64);
+      opidx++;
     }
 
   /* A constant-bank operand that no group holds (the source of a form
@@ -2331,7 +2441,14 @@ cuda_encode_insn (const struct cuda_insn_request *req,
 	  for (gp = 0; gp < insn->nops; gp++)
 	    if (groups[insn->first_group + gp].kind == K_PRED)
 	      npred++;
-	  if (insn->nops < req->nops - ncbank)
+	  /* BAR.SCAN's count and predicate are modifier fields of the row
+	     that its source spells (encode_one takes them).  */
+	  unsigned int extra
+	    = strncasecmp (req->mnemonic, "bar.scan", 8) == 0 ? 2
+	      /* BRA.DIV/.CONV's uniform register (encode_one).  */
+	      : (cond >= 2 && req->nops > 0
+		 && req->ops[0].kind == CUDA_OP_UGPR) ? 1 : 0;
+	  if (insn->nops + extra < req->nops - ncbank)
 	    continue;
 	}
       }
