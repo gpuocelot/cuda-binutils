@@ -553,6 +553,11 @@ $(srcdir)/i386%tbl.h $(srcdir)/i386%init.h $(srcdir)/i386%mnem.h: \
 # to make sure they are re-generated as necessary.
 i386-dis.lo: $(srcdir)/i386-tbl.h $(srcdir)/i386-init.h $(srcdir)/i386-mnem.h
 
+# cuda-dis.c includes the generated printed-name table; without the rule a
+# regenerated table did not rebuild the disassembler when the dependency
+# files did not list it yet.
+cuda-dis.lo: $(srcdir)/cuda-sass-printed.h
+
 ia64-gen$(EXEEXT_FOR_BUILD): ia64-gen.o $(BUILD_LIB_DEPS)
 	$(AM_V_CCLD)$(LINK_FOR_BUILD) ia64-gen.o $(BUILD_LIBS)
 
