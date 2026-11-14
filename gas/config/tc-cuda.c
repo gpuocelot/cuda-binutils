@@ -1735,7 +1735,7 @@ md_assemble (char *str)
     }
   /* VOTE leaves out a destination register that is RZ: "VOTE.ANY P0,
      P3" (opcodes/cuda-dis.c, sm_70..sm_88).  The rows take Rd first.  */
-  if (req.mach >= 70 && req.mach < 90
+  if (req.mach >= 70 && req.mach <= 90
       && strncasecmp (req.mnemonic, "vote.", 5) == 0
       && req.nops == 2 && req.nops < CUDA_MAX_OPERANDS
       && req.ops[0].kind == CUDA_OP_PRED)
@@ -1752,8 +1752,21 @@ md_assemble (char *str)
      uniform predicate register file, is the implicit operand the printer
      spells (opcodes/cuda-dis.c, sm_75..sm_88); the rows take the uniform
      registers and the mask.  */
-  if (req.mach >= 75 && req.mach < 90)
+  if (req.mach >= 75 && req.mach <= 90)
     {
+      /* The mask of UR2UP defaults to 0xff, which the printer leaves
+	 out: "UR2UP UPR, UR7" (sm_90).  */
+      if (strcasecmp (req.mnemonic, "ur2up") == 0 && req.nops == 2
+	  && req.ops[1].kind == CUDA_OP_UGPR)
+	{
+	  memset (&req.ops[2], 0, sizeof (req.ops[2]));
+	  req.ops[2].kind = CUDA_OP_IMM;
+	  req.ops[2].imm = 0xff;
+	  req.ops[2].flags = CUDA_OPF_HEX;
+	  req.ops[2].column = req.ops[1].column;
+	  req.ops[2].bank = ~0U;
+	  req.nops = 3;
+	}
       int at = (strcasecmp (req.mnemonic, "ur2up") == 0 && req.nops == 3) ? 0
 	       : (strcasecmp (req.mnemonic, "up2ur") == 0 && req.nops == 4) ? 1
 	       : -1;

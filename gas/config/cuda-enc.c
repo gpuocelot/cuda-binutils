@@ -852,6 +852,28 @@ cuda_put_memdesc (const struct cuda_insn_request *req,
   put_bits (lo, hi, 90, 1, (uint64_t) wide);
   *mask_lo = (uint64_t) 0xffffff << 40;
   *mask_hi = (uint64_t) 3 << 26;
+  /* sm_90: bit 76 equals bit 90 in every MEMDESC word whose row has no
+     field there (LDG 0x981, ST 0x985, STG 0x986: 1789 samples/sm_90
+     words, and the sm_86 words alike), and the Ampere default left it
+     set under the uniform window: "STG.E [RZ.U32+UR4+0x2b0], R8" (380
+     corpus words).  */
+  if (req->mach == 90)
+    {
+      bool field76 = false;
+
+      for (i = 0; i < insn->nfields; i++)
+	{
+	  const struct cuda_enc_field *f = &fields[insn->first_field + i];
+
+	  if (f->lo <= 76 && 76 < f->lo + f->width)
+	    field76 = true;
+	}
+      if (!field76)
+	{
+	  put_bits (lo, hi, 76, 1, (uint64_t) wide);
+	  *mask_hi |= (uint64_t) 1 << 12;
+	}
+    }
   if (urpos == 32)
     *mask_lo |= (uint64_t) 0xff << 32;
   else
@@ -2516,6 +2538,9 @@ no_hidden_pred:
 static bool
 cuda_encode_insn_1 (const struct cuda_insn_request *req,
 		    struct cuda_encode_result *res, const char **err);
+static bool
+cuda_encode_insn_0 (const struct cuda_insn_request *req,
+		    struct cuda_encode_result *res, const char **err);
 
 /* "BRA P1, 0x4f0": the decoder prints the predicate Pp of a BRA (87..89)
    before the target when it is not PT (opcodes/cuda-dis.c), while the
@@ -2524,9 +2549,168 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
    line matched BRA_UNIFORM_PRED, whose first predicate is the uniform
    UPq, and the P1 went there (sm_80/sm_86 corpus, 80 lines).  */
 
+/* Bit access to an encoded 16-byte instruction (bit 0 is the least
+   significant bit of byte 0).  */
+
+static void
+sm90_words (const struct cuda_encode_result *res, uint64_t *lo, uint64_t *hi)
+{
+  unsigned int k;
+
+  *lo = 0;
+  *hi = 0;
+  for (k = 0; k < 8; k++)
+    {
+      *lo |= (uint64_t) res->bytes[k] << (8 * k);
+      *hi |= (uint64_t) res->bytes[8 + k] << (8 * k);
+    }
+}
+
+static void
+sm90_store (struct cuda_encode_result *res, uint64_t lo, uint64_t hi)
+{
+  unsigned int k;
+
+  for (k = 0; k < 8; k++)
+    {
+      res->bytes[k] = (unsigned char) (lo >> (8 * k));
+      res->bytes[8 + k] = (unsigned char) (hi >> (8 * k));
+    }
+}
+
+/* Write COUNT, a signed number of 4-byte units, in the split field of the
+   sm_90 branches: the low 8 bits at 16..23, the rest at 34..81.  */
+
+static void
+sm90_put_split (uint64_t *lo, uint64_t *hi, long long count)
+{
+  put_bits (lo, hi, 16, 8, (uint64_t) count & 0xff);
+  put_bits (lo, hi, 34, 48, ((uint64_t) (count >> 8)) & 0xffffffffffffULL);
+}
+
+static bool
+sm90_refuse (struct cuda_encode_result *res, const char **err,
+	     const char *why, const struct cuda_insn_request *req)
+{
+  snprintf (enc_err, sizeof (enc_err), "`%s' on sm_90: %s", req->mnemonic,
+	    why);
+  *err = enc_err;
+  res->len = 0;
+  res->nrelocs = 0;
+  return false;
+}
+
+/* sm_90 is encoded through the ga10x (sm_80..sm_88) rows.  Where the
+   Hopper word differs from the Ampere one, measured on the samples/sm_90
+   corpus (nvbinutils tests/gas_corpus_roundtrip.py, nvdisasm 13.5), the
+   word is corrected here, or the line is refused when the corpus does
+   not say how.  */
+
+static bool
+cuda_sm90_fixup (const struct cuda_insn_request *req,
+		 struct cuda_encode_result *res, const char **err)
+{
+  uint64_t lo, hi;
+  unsigned int opc;
+
+  if (res->len != 16)
+    return true;
+  sm90_words (res, &lo, &hi);
+  opc = (unsigned int) (lo & 0xfff);
+
+  /* R2UR is opcode 0x2ca on sm_90 (0x3c2 on sm_80..sm_88), the rest of
+     the word alike: 724 of 724 corpus words.  */
+  if (opc == 0x3c2 && strcasecmp (req->mnemonic, "r2ur") == 0)
+    {
+      lo = (lo & ~(uint64_t) 0xfff) | 0x2ca;
+      sm90_store (res, lo, hi);
+      return true;
+    }
+
+  /* WARPSYNC Rn (0x348) has its register at 24..31 on sm_90, at 32..39
+     on sm_80..sm_88: "WARPSYNC R20" is 0x0000000014007348 (114 corpus
+     words).  The forms with a mode (85..86) are refused: the ga10x rows
+     do not encode WARPSYNC.COLLECTIVE's target.  */
+  if (opc == 0x348 && strncasecmp (req->mnemonic, "warpsync", 8) == 0)
+    {
+      if (strcasecmp (req->mnemonic, "warpsync") != 0 || req->nops != 1
+	  || ((hi >> 21) & 3) != 0)
+	return sm90_refuse (res, err, "the ga10x rows do not encode this "
+			    "WARPSYNC form", req);
+      put_bits (&lo, &hi, 24, 8, (lo >> 32) & 0xff);
+      put_bits (&lo, &hi, 32, 8, 0);
+      sm90_store (res, lo, hi);
+      return true;
+    }
+
+  /* RET.ABS: the value is the split 4-byte-unit count of the sm_90
+     branches, "RET.ABS R12 0x20" is 0x000000000c087950 (46 corpus
+     words); the relative RET is not in the corpus.  */
+  if (opc == 0x950)
+    {
+      unsigned long long v;
+
+      if (((hi >> 21) & 1) == 0)
+	return sm90_refuse (res, err, "the relative RET is not confirmed",
+			    req);
+      v = (lo >> 32) & 0xffffffffULL;
+      if (res->nrelocs != 0 || (v & 3) != 0)
+	return sm90_refuse (res, err, "the RET value is not a multiple of 4",
+			    req);
+      put_bits (&lo, &hi, 32, 32, 0);
+      sm90_put_split (&lo, &hi, (long long) (v >> 2));
+      sm90_store (res, lo, hi);
+      return true;
+    }
+
+  /* BRX Rn disp: the byte displacement is the split count too, "BRX R4
+     -0xf0" is 0xfffffffc04c47949 (25 corpus words).  */
+  if (opc == 0x949 && strcasecmp (req->mnemonic, "brx") == 0
+      && req->nops == 2 && req->ops[1].kind == CUDA_OP_IMM
+      && res->nrelocs == 0)
+    {
+      long long d = req->ops[1].imm;
+
+      if (d % 4 != 0)
+	return sm90_refuse (res, err, "the BRX displacement is not a "
+			    "multiple of 4", req);
+      put_bits (&lo, &hi, 16, 8, 0);
+      put_bits (&lo, &hi, 32, 50, 0);
+      sm90_put_split (&lo, &hi, d / 4);
+      sm90_store (res, lo, hi);
+      return true;
+    }
+
+  /* ATOMS (0x38c): bits 64..71 are not a field of the ga10x row, and
+     the sm_90 word "ATOMS.EXCH.U8 R4, [RZ], R0" holds 0 there where the
+     Ampere default is 0xff (cilp_traphandler, 2 words); refused.  */
+  if (opc == 0x38c)
+    return sm90_refuse (res, err, "bits 64..71 of ATOMS are not given by "
+			"the text", req);
+
+  /* BRA with a uniform predicate (0x547): the sm_90 words set bit 91 and
+     the ga10x row loses the negation; refused.  */
+  if (opc == 0x547)
+    return sm90_refuse (res, err, "BRA with a uniform predicate is not "
+			"encoded", req);
+
+  return true;
+}
+
 bool
 cuda_encode_insn (const struct cuda_insn_request *req,
 		  struct cuda_encode_result *res, const char **err)
+{
+  bool ok = cuda_encode_insn_0 (req, res, err);
+
+  if (ok && req->mach == 90)
+    ok = cuda_sm90_fixup (req, res, err);
+  return ok;
+}
+
+static bool
+cuda_encode_insn_0 (const struct cuda_insn_request *req,
+		    struct cuda_encode_result *res, const char **err)
 {
   struct cuda_insn_request swapped;
   unsigned int i;
