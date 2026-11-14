@@ -97,8 +97,10 @@ cuda_printed_table (unsigned int mach)
     case 80: case 81: case 82: case 83: case 84:
     case 85: case 86: case 87: case 88: case 89:
       return cuda_sass_printed_ga10x;
+    /* sm_90 and sm_90a: the samples/sm_90 corpus and the sm_90a
+       fixtures, decoded through ga10x but a generation of its own.  */
     case 90:
-      return cuda_sass_printed_sm90a;
+      return cuda_sass_printed_gh100;
     case 100:
     case 101:
       return cuda_sass_printed_sm100a;
@@ -115,7 +117,7 @@ cuda_printed_table (unsigned int mach)
 }
 
 /* The memory-ordering suffix of a load, store or atomic ("STRONG.GPU")
-   on a generation whose header defines no ordering field (ga10x), or
+   on a generation whose header defines no ordering field (ga10x, and gh100 which decodes through it), or
    NULL.  Learned from the corpus by nvbinutils/tools/gen_printed_names.py
    (suffix_rules); used only when no whole-name rule fired.  */
 
@@ -127,9 +129,12 @@ cuda_printed_suffix (unsigned int mach, unsigned int opcode,
   const struct cuda_sass_printed *tab;
   unsigned int i;
 
-  if (mach < 80 || mach > 89)
+  if (mach == 90)
+    tab = cuda_sass_printed_suffix_gh100;
+  else if (mach >= 80 && mach <= 89)
+    tab = cuda_sass_printed_suffix_ga10x;
+  else
     return NULL;
-  tab = cuda_sass_printed_suffix_ga10x;
   for (i = 0; tab[i].name != NULL; i++)
     {
       const struct cuda_sass_printed *r = &tab[i];
@@ -224,7 +229,9 @@ static const struct cuda_sass_operand cuda_hopper_ops[] =
   { 1, 75, 75, CUDA_SASS_OP_MODIFIER, 5, 1, 0xff, "neg" },
   /* R2UR <URd>, <Rd>: an opcode the Ampere table does not contain.  */
   { 3, 14, 12, CUDA_SASS_OP_GUARD, 0, 0, 0xff, "Pg_LO" },
-  { 8, 23, 16, CUDA_SASS_OP_UGPR, 1, 0, 0xff, "URd_LO" },
+  /* Six bits, URZ = 63, as in the Ampere rows: samples/sm_90 R2UR
+     words hold 0..63 there and print 63 as URZ.  */
+  { 6, 21, 16, CUDA_SASS_OP_UGPR, 1, 0, 0xff, "URd_LO" },
   { 8, 31, 24, CUDA_SASS_OP_GPR, 2, 0, 0xff, "Rd_LO" },
   /* FFMA <Rd>, <Ra>, <Rb>, <f32>: the constant is the last operand,
      and each source carries a negation and an absolute value bit.  */
@@ -283,6 +290,31 @@ static const struct cuda_sass_table cuda_hopper_table =
   "hopper", cuda_hopper_insns,
   sizeof (cuda_hopper_insns) / sizeof (cuda_hopper_insns[0]),
   cuda_hopper_ops
+};
+
+/* Hopper words NVIDIA prints as instructions the Ampere table does not
+   have, with their text (nvdisasm -c of samples/sm_90, CUDA 13.5).  Each
+   row is one word (the scheduling bits 105..127 aside), so no field of
+   it is interpreted: a word that differs anywhere else is not matched.  */
+
+static const struct
+{
+  unsigned long long lw, hw;
+  const char *text;
+} cuda_hopper_words[] =
+{
+  { 0x00000000003f782fULL, 0x0000000003800000ULL, "ELECT P0, URZ, PT" },
+  { 0x00000000000079b1ULL, 0x0000000000000000ULL, "SYNCS.CCTL.IVALL" },
+  { 0x0000000000007dc7ULL, 0x0000000008000000ULL, "UCGABAR_WAIT" },
+  { 0x00000008000073c8ULL, 0x00000000080e0500ULL,
+    "USETMAXREG.DEALLOC.CTAPOOL UR8" },
+  { 0x00000007000073c8ULL, 0x00000000080e0600ULL,
+    "USETMAXREG.TRY_ALLOC.CTAPOOL UPT, UR7" },
+  { 0x00000008000073c9ULL, 0x0000000008000000ULL, "USETSHMSZ UR8" },
+  { 0x0000000700007d5eULL, 0x0000000008700000ULL, "WARPGROUPSET.AC UR7" },
+  { 0x0000003f00007d5eULL, 0x0000000008700000ULL, "WARPGROUPSET.AC URZ" },
+  { 0x0000000700007d5eULL, 0x0000000008008000ULL,
+    "WARPGROUPSET.SB UR7, gsb0" },
 };
 
 static unsigned int
@@ -673,7 +705,7 @@ cuda_print_mod_suffixes (disassemble_info *info,
      every CAS with the e bit prints "ATOM.E.CAS", never "ATOM.CAS.E"); the
      row's name is ATOM.CAS, so the name printer leaves the .CAS to here.  */
   bool cas_order = (atom_cas && strcmp (m, "ATOM.CAS") == 0
-		    && info->mach >= 70 && info->mach <= 89);
+		    && info->mach >= 70 && info->mach <= 90);
 
   if (cas_order)
     {
@@ -726,7 +758,7 @@ cuda_print_mod_suffixes (disassemble_info *info,
 		 S64 5; the float sizes are left unprinted (their spelling
 		 is not in the corpus).  */
 	      if ((atom || strncmp (m, "RED", 3) == 0) && op->width == 3
-		  && info->mach >= 70 && info->mach <= 89)
+		  && info->mach >= 70 && info->mach <= 90)
 		s = (v == 1 ? "S32" : v == 2 ? "64" : v == 5 ? "S64" : NULL);
 
 	      if (s != NULL)
@@ -858,6 +890,25 @@ cuda_is_branch (const char *mnemonic)
     if (strcmp (mnemonic, branches[i]) == 0)
       return true;
   return false;
+}
+
+/* The branch displacement of sm_90 and newer: a signed 56-bit count of
+   4-byte units, its low 8 bits at 16..23 and the high 48 at 34..81 (see
+   the branch-target printer below).  */
+
+static long long
+cuda_split_count (unsigned long long lw, unsigned long long hw)
+{
+  long long hi48 = (long long) ((lw >> 34) | ((hw & 0x3ffff) << 30));
+  unsigned int lo8 = (unsigned int) ((lw >> 16) & 0xff);
+  long long raw;
+
+  if (hi48 >= ((long long) 1 << 47))
+    hi48 -= (long long) 1 << 48;
+  raw = (hi48 << 8) | (long long) lo8;
+  if (raw >= ((long long) 1 << 55))
+    raw -= (long long) 1 << 56;
+  return raw;
 }
 
 static bool
@@ -1000,7 +1051,23 @@ enum cuda_hidden_field
      are blank instruction slots), the decoder names both "IDE 0xc10": 52
      sm_70..sm_88 words, paired as the ide_di / ide_en targets of
      syscall_asm_funcs.  Lossless: IDE.EN / IDE.DI.  */
-  CUDA_HIDDEN_IDE_ACTION
+  CUDA_HIDDEN_IDE_ACTION,
+  /* IADD3's first carry-out predicate when it is PT and the second is
+     not: NVIDIA prints only the predicates that are not PT, "IADD3 RZ,
+     P0, -R1, -0x1, R4" for pu=PT cop=P0 (samples/sm_90, 96 words; the
+     word with pu=P0 cop=PT prints the same).  Lossless: "IADD3 RZ, PT,
+     P0, ...", the pair the assembler reads.  */
+  CUDA_HIDDEN_IADD3_PU,
+  /* The register count RZ of BAR.SYNC with an immediate barrier (0x91d):
+     NVIDIA prints "BAR.SYNC 0x0", the text of the immediate-count word
+     0x7b1d too (samples/sm_90).  Lossless: "BAR.SYNC 0x0, RZ".  */
+  CUDA_HIDDEN_BAR_RZ,
+  /* The size of an sm_90 atomic whose corpus name has none (see the
+     name printer).  Lossless: .S32 / .64 / .S64, or .SZ<n>.  */
+  CUDA_HIDDEN_ATOM_SZ,
+  /* MOV_INDEXEDRF_RD (0xc78), printed as a plain MOV.  Lossless:
+     MOV.INDEXEDRF.  */
+  CUDA_HIDDEN_MOV_INDEXEDRF
 };
 
 static bool
@@ -1323,7 +1390,10 @@ cuda_insn_is_volta (const struct cuda_sass_insn *insn)
 {
   static const struct cuda_sass_table *const t[] =
     { &cuda_sass_gv10x_table, &cuda_sass_tu10x_table,
-      &cuda_sass_ga10x_table };
+      &cuda_sass_ga10x_table,
+      /* The Hopper override rows have the Volta+ format too: "IMAD R3,
+	 R10, R15.reuse, RZ" (samples/sm_90).  */
+      &cuda_hopper_table };
   unsigned int k;
 
   for (k = 0; k < sizeof t / sizeof t[0]; k++)
@@ -1629,6 +1699,10 @@ cuda_print_operand (disassemble_info *info,
       else if (v < CUDA_CBU_STATE_NAMED + 16)
 	(*info->fprintf_func) (info->stream, "%s",
 			       cuda_cbu_state_names[v - CUDA_CBU_STATE_NAMED]);
+      /* sm_90: 0x20 is MCOLLECTIVE ("BMOV.32 R10, MCOLLECTIVE" for
+	 0x00000000200a0355, samples/sm_90, 12 words).  */
+      else if (v == 0x20 && info->mach == 90)
+	(*info->fprintf_func) (info->stream, "MCOLLECTIVE");
       else
 	(*info->fprintf_func) (info->stream, "0x%x", v);
     }
@@ -2429,9 +2503,8 @@ cuda_print_iadd3_volta (disassemble_info *info,
      destination, and the trailing ones that hold PT are left out
      ("IADD3 R0, P0, R0, 0x6600, RZ").  Measured on the sm_80 corpus: 716
      of 716 IADD3 with a predicate print it right after Rd.  A pair with
-     pu=PT and cop not PT prints "PT, Pn": no such instruction is in the
-     corpus, so that spelling is the one the assembler syntax allows, not
-     one NVIDIA was seen to print.  */
+     pu=PT and cop not PT prints NVIDIA's "Pn" (samples/sm_90: 96 of 96
+     such words), and "PT, Pn" under -M lossless (CUDA_HIDDEN_IADD3_PU).  */
   for (i = 0; i < insn->nops; i++)
     if (cuda_pred_optional (&ops[i]))
       {
@@ -2449,12 +2522,18 @@ cuda_print_iadd3_volta (disassemble_info *info,
 	      continue;
 	    (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
 	    cuda_print_operand (info, insn, ops, i, lw, hw);
-	    if (!printed && npred > 0)
-	      (*info->fprintf_func) (info->stream, ", %s", pu == 7 ? "PT" : "");
-	    if (!printed && npred > 0 && pu != 7)
-	      (*info->fprintf_func) (info->stream, "P%d", pu);
-	    if (!printed && npred > 1)
+	    if (!printed && npred > 0 && pu == 7
+		&& !cuda_print_hidden (info, CUDA_HIDDEN_IADD3_PU))
 	      (*info->fprintf_func) (info->stream, ", P%d", cop);
+	    else if (!printed && npred > 0)
+	      {
+		if (pu == 7)
+		  (*info->fprintf_func) (info->stream, ", PT");
+		else
+		  (*info->fprintf_func) (info->stream, ", P%d", pu);
+		if (npred > 1)
+		  (*info->fprintf_func) (info->stream, ", P%d", cop);
+	      }
 	    printed = true;
 	  }
 	return true;
@@ -2910,12 +2989,32 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	cuda_find_insn (&cuda_hopper_table, opcode, bit91, lw, hw,
 			&low_confidence);
 
+      /* IMAD.X (x, bit 74) ends with its carry-in predicate (89..87),
+	 which the Hopper IMAD rows do not have and the Ampere rows do:
+	 "IMAD.X R0, RZ, RZ, R3, P2" (samples/sm_90, 115 lines).  */
+      if (hop != NULL && (opcode == 0x224 || opcode == 0x424)
+	  && insn != NULL && ((hw >> 10) & 1) != 0)
+	hop = NULL;
       if (hop != NULL)
 	{
 	  table = &cuda_hopper_table;
 	  insn = hop;
 	}
     }
+  /* Hopper words whose opcode no table describes, printed as NVIDIA
+     prints them, but only for the exact words of the corpus: the
+     layout of their fields is not known, so every bit but the
+     scheduling ones (105..127) has to match.  */
+  if (insn == NULL && info->mach == 90)
+    for (i = 0; i < sizeof cuda_hopper_words / sizeof cuda_hopper_words[0];
+	 i++)
+      if (lw == cuda_hopper_words[i].lw
+	  && (hw & 0x1ffffffffffULL) == cuda_hopper_words[i].hw)
+	{
+	  (*info->fprintf_func) (info->stream, "%s",
+				 cuda_hopper_words[i].text);
+	  return width;
+	}
   if (insn == NULL)
     {
       /* Four 32-bit words: gas's .word is four bytes, and two 64-bit
@@ -2960,7 +3059,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
      not confirm is left to the row.  */
   {
     const char *name = cuda_printed_name (info->mach, opcode, bit91, lw, hw);
-    const char *size;
+    const char *size = NULL;
 
     confirmed = (name != NULL);
     confirmed_name = name;
@@ -2983,10 +3082,42 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	else
 	  (*info->fprintf_func) (info->stream, "%s",
 				 (strcmp (insn->mnemonic, "ATOM.CAS") == 0
-				  && info->mach >= 70 && info->mach <= 89)
+				  && info->mach >= 70 && info->mach <= 90)
 				 ? "ATOM" : insn->mnemonic);
       }
+    /* sm_90: the size of an atomic (sz, 73..76) when the printed name
+       has none.  The samples/sm_90 names were all learned from words
+       with sz 0, so a word of another size prints the same name
+       ("ATOM.E.ADD" for sz 1, which sm_80 prints ATOM.E.ADD.S32).  */
+    {
+      const char *pn = confirmed ? name : insn->mnemonic;
+
+      if (info->mach == 90 && (confirmed || size == NULL)
+	  && (opcode == 0x38a || opcode == 0x98a || opcode == 0x9a8
+	      || opcode == 0x98e)
+	  && ((hw >> 9) & 0xf) != 0
+	  && strstr (pn, ".S32") == NULL && strstr (pn, ".64") == NULL
+	  && strstr (pn, ".S64") == NULL
+	  && cuda_print_hidden (info, CUDA_HIDDEN_ATOM_SZ))
+	{
+	  unsigned int v = (unsigned int) ((hw >> 9) & 0xf);
+
+	  if (v == 1 || v == 2 || v == 5)
+	    (*info->fprintf_func) (info->stream, ".%s",
+				   v == 1 ? "S32" : v == 2 ? "64" : "S64");
+	  else
+	    (*info->fprintf_func) (info->stream, ".SZ%u", v);
+	}
+    }
   }
+
+  /* MOV 0xc78 is the header's MOV_INDEXEDRF_RD, which the decoder
+     prints as the MOV of a uniform register (0xc02) is printed: "MOV
+     R8, UR7" (cilp_traphandler of samples/sm_90, 12 words; no oracle
+     lists it).  Lossless names the header's form.  */
+  if (opcode == 0xc78 && strcmp (insn->mnemonic, "MOV") == 0
+      && cuda_print_hidden (info, CUDA_HIDDEN_MOV_INDEXEDRF))
+    (*info->fprintf_func) (info->stream, ".INDEXEDRF");
 
   /* IMAD aliases: with Ra == RZ it is a shift (Sb == RZ too: a move);
      multiplying by one is an add.  These are operand-value facts, not
@@ -3035,7 +3166,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 		   && kind[3] != CUDA_SASS_OP_IMM && val[3] == 0xff
 		   && (val[2] == 0x2 || val[2] == 0x4 || val[2] == 0x8
 		       || val[2] == 0x10 || val[2] == 0x20)
-		   && info->mach >= 70 && info->mach <= 89)
+		   && info->mach >= 70 && info->mach <= 90)
 	    (*info->fprintf_func) (info->stream, ".SHL");
 	}
     }
@@ -3181,9 +3312,36 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
      for value 0xfffff620 (0x9e0 - 0x9e0 = 0, the function start), and
      0x12e0 / 0xffffed10 likewise.  A target outside 0..0xffffffff is
      printed as its 64-bit two's complement, which gas refuses.  */
+  /* WARPSYNC with a register (0x348) on sm_90 has its mask register at
+     24..31 and, for WARPSYNC.COLLECTIVE (85..86 = 2), a branch target
+     in the split 4-byte-unit count of the sm_90 branches (low 8 bits at
+     16..23, the rest at 34..): "WARPSYNC.COLLECTIVE R2, `(.L_x_29)" for
+     0x0000000002087348 at 0xc40, label 0xc70; "WARPSYNC R20" for
+     0x0000000014007348 (samples/sm_90: 130 of 130 words).  The Ampere
+     row reads the register from 32..39.  */
+  if (info->mach == 90 && opcode == 0x348
+      && strncmp (insn->mnemonic, "WARPSYNC", 8) == 0)
+    {
+      (*info->fprintf_func) (info->stream, " ");
+      cuda_print_gpr (info, (unsigned int) ((lw >> 24) & 0xff));
+      if (((hw >> 21) & 3) == 2)
+	(*info->fprintf_func) (info->stream, ", 0x%llx",
+			       (unsigned long long) (pc + 16
+						     + cuda_split_count (lw, hw)
+						     * 4));
+      return width;
+    }
+
   if (strcmp (insn->mnemonic, "RET") == 0)
     {
       unsigned long long val = (lw >> 32) & 0xffffffffULL;
+
+      /* RET.ABS on sm_90: the value is the split 4-byte-unit count of the
+	 sm_90 branches, "RET.ABS R12 0x20" for 0x000000000c087950
+	 (samples/sm_90: 177 of 177 RET.ABS words).  The corpus has no
+	 sm_90 RET.REL, so the relative form keeps the 32-bit field.  */
+      if (info->mach == 90 && ((hw >> 21) & 1) != 0)
+	val = (unsigned long long) (cuda_split_count (lw, hw) * 4);
 
       for (i = 0; i < insn->nops; i++)
 	{
@@ -3418,16 +3576,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       else
 	{
 	  /* sm_90 and newer: signed 56-bit count, low 8 bits at 16..23.  */
-	  long long hi48 = (long long) ((lw >> 34) | ((hw & 0x3ffff) << 30));
-	  unsigned int lo8 = (unsigned int) ((lw >> 16) & 0xff);
-	  long long raw;
-
-	  if (hi48 >= ((long long) 1 << 47))
-	    hi48 -= (long long) 1 << 48;
-	  raw = (hi48 << 8) | (long long) lo8;
-	  if (raw >= ((long long) 1 << 55))
-	    raw -= (long long) 1 << 56;
-	  off = raw * 4;
+	  off = cuda_split_count (lw, hw) * 4;
 	}
 
       /* An indirect jump through the constant bank has no displacement;
@@ -3445,7 +3594,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	 for BRA.DIV/BRA.CONV when the field is not zero: "BRA.CONV ~URZ,
 	 0xf70" (0x...7f007947), while 0x...00007947 prints "BRA.CONV 0xf70"
 	 (sm_80..sm_88 corpus, 10 lines each).  */
-      if (info->mach >= 75 && info->mach < 90
+      if (info->mach >= 75 && info->mach <= 90
 	  && strcmp (insn->mnemonic, "BRA") == 0
 	  && ((lw >> 32) & 3) >= 2
 	  && ((lw >> 24) & 0x7f) != 0)
@@ -3459,6 +3608,25 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  else
 	    (*info->fprintf_func) (info->stream, "%s%sUR%u",
 				   printed ? ", " : " ", inv, ur);
+	  printed = 1;
+	}
+
+      /* BRA with a uniform predicate (0x547, the header's BRA_UPRED:
+	 UPq 26..24, negated by bit 27) prints it before the target:
+	 "BRA.U !UP4, 0x890" for 0x000000010c0c7547 (samples/sm_90, 12
+	 words; no sm_75..sm_88 word has the opcode).  */
+      if (opcode == 0x547 && info->mach <= 90
+	  && strcmp (insn->mnemonic, "BRA") == 0)
+	{
+	  unsigned int up = (unsigned int) ((lw >> 24) & 7);
+	  const char *inv = ((lw >> 27) & 1) ? "!" : "";
+
+	  if (up == 7)
+	    (*info->fprintf_func) (info->stream, "%s%sUPT",
+				   printed ? ", " : " ", inv);
+	  else
+	    (*info->fprintf_func) (info->stream, "%s%sUP%u",
+				   printed ? ", " : " ", inv, up);
 	  printed = 1;
 	}
 
@@ -3491,8 +3659,10 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	 and the relocation on them is R_CUDA_ABS47_34.  So the field is the
 	 target itself, not a displacement from pc + 16.  Every such word of
 	 the corpus holds 0 under a relocation, so the unit of the field
-	 (bytes, as printed here, or 4-byte words) is not confirmed.  */
-      if (has_target && disp != NULL && info->mach < 90
+	 (bytes, as printed here, or 4-byte words) is not confirmed.  sm_90
+	 too (samples/sm_90: every CALL.ABS/JMP word holds 0 under a
+	 relocation).  */
+      if (has_target && disp != NULL && info->mach <= 90
 	  && cuda_name_is (disp, "Sb"))
 	(*info->fprintf_func) (info->stream, "%s0x%llx",
 			       printed ? ", " : " ",
@@ -3547,7 +3717,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	if (ops[i].kind == CUDA_SASS_OP_MODIFIER && cuda_name_is (&ops[i], "e")
 	    && cuda_field_value (&ops[i], lw, hw) != 0)
 	  ex = true;
-      if (info->mach < 90 && strcmp (insn->mnemonic, "ISETP") == 0
+      if (info->mach <= 90 && strcmp (insn->mnemonic, "ISETP") == 0
 	  && (((hw >> 4) & 7) != 7 || ((hw >> 7) & 1) != 0))
 	ex = true;
 
@@ -3591,7 +3761,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	 the header's bits: "UISETP.GE.U32.AND.EX UP1, UPT, UR5, UR9, UPT,
 	 UP1" (sm_75..sm_88 corpus).  */
       if (strcmp (insn->mnemonic, "UISETP") == 0
-	  && info->mach >= 75 && info->mach < 90
+	  && info->mach >= 75 && info->mach <= 90
 	  && ((hw >> 8) & 1) != 0)
 	{
 	  bool have_pr = false;
@@ -3725,24 +3895,24 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
        (89..87, negated by bit 90): BAR_SCAN_{RI,IR,II} in the gv10x,
        tu10x and ga10x headers.  "BAR.SCAN 0x0, 0x420, PT" (sm_80
        corpus).  */
-    bool bar_scan = (info->mach < 90 && confirmed_name != NULL
+    bool bar_scan = (info->mach <= 90 && confirmed_name != NULL
 		     && strncmp (confirmed_name, "BAR.SCAN", 8) == 0);
     /* UR2UP and UP2UR move the whole uniform predicate file, the
        unencoded keyword UPR (KEYWORD_UPRONLY_UPR in the tu10x/ga10x
        headers).  nvdisasm prints it first for UR2UP ("UR2UP UPR, UR0,
        0x7f") and after the destination for UP2UR ("UP2UR UR0, UPR, URZ,
        0xff").  */
-    bool up2ur = (info->mach < 90 && insn->mnemonic != NULL
+    bool up2ur = (info->mach <= 90 && insn->mnemonic != NULL
 		  && strncmp (insn->mnemonic, "UP2UR", 5) == 0);
     /* IMAD.X ends with its carry-in predicate, after every source, also
        when the last source is an immediate or a uniform register:
        "IMAD.X R0, RZ, RZ, -0x1, P1", "IMAD.X R2, RZ, RZ, UR4, P0"
        (sm_70..sm_88 corpus).  */
-    bool imad_x = (info->mach < 90 && confirmed_name != NULL
+    bool imad_x = (info->mach <= 90 && confirmed_name != NULL
 		   && strncmp (confirmed_name, "IMAD.X", 6) == 0);
     int imad_x_carry = -1;
 
-    if (info->mach < 90 && insn->mnemonic != NULL
+    if (info->mach <= 90 && insn->mnemonic != NULL
 	&& strncmp (insn->mnemonic, "UR2UP", 5) == 0)
       {
 	(*info->fprintf_func) (info->stream, " UPR");
@@ -3861,6 +4031,30 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	      || strncmp (insn->mnemonic, "MATCH", 5) == 0
 	      || strcmp (insn->mnemonic, "EXIT") == 0))
 	continue;
+      /* BAR.SYNC with an immediate barrier and the register count RZ
+	 (0x91d, Rb 39..32 = 255) prints as the immediate-count form does:
+	 "BAR.SYNC 0x0" for 0x000000ff0000791d (samples/sm_90, 16 words)
+	 and for 0x0000000000007b1d.  Lossless keeps "BAR.SYNC 0x0, RZ".  */
+      if (op->kind == CUDA_SASS_OP_GPR && cuda_name_is (op, "Rb")
+	  && opcode == 0x91d && info->mach <= 90 && confirmed_name != NULL
+	  && strcmp (confirmed_name, "BAR.SYNC") == 0
+	  && cuda_field_value (op, lw, hw) == 0xff
+	  && !cuda_print_hidden (info, CUDA_HIDDEN_BAR_RZ))
+	continue;
+      /* UR2UP's mask defaults to 0xff, which NVIDIA leaves out: "UR2UP
+	 UPR, UR7" for 0x000000ff07007884, "UR2UP UPR, UR7, 0x7f" for
+	 0x...7f07007884 (samples/sm_90; sm_75..sm_88 show only 0x7f).  */
+      if (op->kind == CUDA_SASS_OP_IMM && info->mach <= 90
+	  && strncmp (insn->mnemonic, "UR2UP", 5) == 0
+	  && cuda_field_value (op, lw, hw) == 0xff)
+	continue;
+      /* WARPSYNC.ALL is the immediate form with a zero mask, printed
+	 without it: "WARPSYNC.ALL" for 0x0000000000007948 (samples/sm_90,
+	 6 words).  */
+      if (op->kind == CUDA_SASS_OP_IMM && confirmed_name != NULL
+	  && strcmp (confirmed_name, "WARPSYNC.ALL") == 0
+	  && cuda_field_value (op, lw, hw) == 0)
+	continue;
       /* BAR has a barrier id and an arrival count; NVIDIA prints only the
 	 id.  */
       /* The count of BAR.SYNC and BAR.RED is optional, default 0: the
@@ -3883,14 +4077,14 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       /* VOTE drops a destination register that is RZ: "VOTE.ANY P0, P3"
 	 for 0x0000000000ff7806 (sm_70..sm_88 corpus; every other VOTE
 	 prints its register: "VOTE.ANY R0, PT, P0").  */
-      if (info->mach < 90 && op->kind == CUDA_SASS_OP_GPR && first
+      if (info->mach <= 90 && op->kind == CUDA_SASS_OP_GPR && first
 	  && strcmp (insn->mnemonic, "VOTE") == 0
 	  && cuda_field_value (op, lw, hw) == 0xff)
 	continue;
       /* LEA.HI .SX32 has no Rc: the header's LEA_HI_*_SX32* encoders
 	 take none (the high word is the sign of Ra), and nvdisasm prints
 	 "LEA.HI.X.SX32 R3, R0, c[0x0][0x16c], 0x1, P0" with RZ in 71..64.  */
-      if (info->mach < 90 && confirmed_name != NULL
+      if (info->mach <= 90 && confirmed_name != NULL
 	  && strncmp (confirmed_name, "LEA.HI", 6) == 0
 	  && strstr (confirmed_name, ".SX32") != NULL
 	  && cuda_name_is (op, "Rc"))
