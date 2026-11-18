@@ -1006,12 +1006,18 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	  {
 	    uint64_t mlo, mhi;
 	    uint64_t fixed;
+	    uint64_t have, want;
 
 	    bw_op_bits (op, &mlo, &mhi);
 	    fixed = row->match_lo & mlo;
 
-	    if (fixed != 0
-		&& ((row->value_lo ^ (uint64_t) req->guard) & fixed) != 0)
+	    /* The guard of the source is the value of the field, so it
+	       sits at the bits of the field: the value the row fixes
+	       there has to be the one the source names.  */
+	    have = row->value_lo & fixed;
+	    want = ((uint64_t) req->guard << op->lo) & fixed;
+
+	    if (fixed != 0 && have != want)
 	      {
 		*why = "this encoding fixes the predicate guard to a value "
 		       "the source does not name";
@@ -1074,7 +1080,10 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	}
       if (fixed == 0)
 	continue;
-      if (got != value)
+      /* The row fixes some bits of the field; the bits it does not fix
+	 are the source's to choose, so only the fixed ones have to
+	 agree.  */
+      if ((got & fixed) != (value & fixed))
 	{
 	  *why = "this encoding fixes bits that the source names "
 		 "differently";
