@@ -1842,10 +1842,13 @@ md_assemble (char *str)
 	  goto fail;
 	}
       /* `.reuse' is a bit of the Volta+ control word; only the sm_70 ..
-	 sm_90 encoder (cuda-enc.c) knows where it goes.  Refuse it on the
-	 other encoders rather than drop it.  */
+	 sm_90 encoder (cuda-enc.c) knows where it goes.  The Blackwell
+	 encoder knows it too: the reuse bit is a field of the row
+	 (cuda-enc-blackwell.c).  Refuse it on the other encoders rather
+	 than drop it.  */
       if ((req.ops[i].flags & CUDA_OPF_REUSE) != 0
-	  && !(req.mach >= 70 && req.mach <= 90))
+	  && !(req.mach >= 70 && req.mach <= 90)
+	  && !(req.mach >= 100 && req.mach <= 121))
 	{
 	  as_bad (_("`.reuse' on operand %u is not supported by the SASS "
 		    "encoder for sm_%u"), i + 1, req.mach);

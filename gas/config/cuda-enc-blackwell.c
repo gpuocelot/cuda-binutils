@@ -13,18 +13,717 @@
 #include "cuda-enc-arch.h"
 
 #include <stdio.h>
+#include <string.h>
+
+/* The encoder reads the rows of gas/config/cuda-enc-blackwell-tab.c.
+   Those rows are the decode tables of the disassembler: a row carries
+   the MATCH/VALUE the decoder uses to tell the variants of one
+   instruction apart, and the operand fields the decoder prints.  An
+   encoding built from a row therefore decodes to the text it was built
+   from, and the encoder cannot pick a different variant than the
+   decoder.
+
+   The rules:
+
+     * the printed form names the row.  The mnemonic of the source must
+       be the mnemonic of the row, and the operands of the source must be
+       the operands of the row, in the order the tokens of the row give.
+       A row whose operand list the text does not spell (a predicate the
+       disassembler leaves out, a descriptor, a constant bank) is
+       refused: the text does not say what those bits are.
+
+     * a bit the printed form does not name is never invented.  The bits
+       that neither the fixed bits nor a field of the row describes are
+       filled with the value the corpus observed for that row, which the
+       table carries; a row whose modifier bits differ between the
+       instances of the corpus is refused, naming the bits.
+
+     * the control word is never invented either.  The bits 105..127 are
+       not part of the instruction the text describes: they come from
+       the `.control' directive, and without one they are zero (the
+       assembler warns about that).
+
+   Everything the encoder does not model is refused with a diagnostic
+   that names what is not modelled.  */
+
+/* The instruction word: the bits 0..63 in LO, the bits 64..127 in HI.  */
+struct bw_word
+{
+  uint64_t lo, hi;
+};
+
+/* The control word: the bits 105..127 of the instruction word.  */
+#define BW_CONTROL_FIRST 105
+#define BW_CONTROL_LAST 127
+#define BW_CONTROL_MASK ((((uint64_t) 1 << 23) - 1) << (BW_CONTROL_FIRST - 64))
+
+/* The bit of the instruction word that says the guard is negated (the
+   "@!P0" of the printed form); it is not part of the guard field.  */
+#define BW_GUARD_NEG_BIT 15
+
+/* The maximum number of printed operands of a row.  */
+#define BW_MAX_SLOTS 8
+
+/* One printed operand of a row: the field the disassembler prints and
+   the modifier fields of the same token (the ".reuse" of a register,
+   the "-R" of a negated register, the "!" of a negated predicate).  */
+struct bw_slot
+{
+  unsigned int token;
+  const struct cuda_enc_bw_op *main;
+  const struct cuda_enc_bw_op *mods[4];
+  unsigned int nmods;
+};
+
+static char bw_err[512];
+static char bw_msg[512];
+
+/* The generated tables.  They are included here rather than compiled as
+   a second object, for the reason gas/config/tc-cuda.c gives: the
+   assembler links only the target's own object, so the tables have to be
+   part of it.  */
+#include "cuda-enc-blackwell-tab.c"
+
+/* The table of the architecture.  */
+static const struct cuda_enc_bw_table *
+bw_table_for_mach (unsigned int mach)
+{
+  switch (mach)
+    {
+    case 100: case 101:
+      return &cuda_enc_bw_sm100a;
+    case 103: case 110:
+      return &cuda_enc_bw_sm103a;
+    case 120:
+      return &cuda_enc_bw_sm120;
+    case 121:
+      return &cuda_enc_bw_sm121a;
+    default:
+      return NULL;
+    }
+}
+
+static uint64_t
+bw_mask (unsigned int width)
+{
+  return width >= 64 ? ~(uint64_t) 0 : (((uint64_t) 1 << width) - 1);
+}
+
+/* The bits of OP, in the half it lives in.  A field that crosses the
+   boundary of the two halves is not modelled: the tables do not have
+   one, and the encoder refuses a row that has.  */
+static uint64_t
+bw_op_mask (const struct cuda_enc_bw_op *op)
+{
+  return bw_mask (op->width) << (op->hi < 64 ? op->lo : op->lo - 64);
+}
+
+static void
+bw_put_field (const struct cuda_enc_bw_op *op, struct bw_word *w, uint64_t v)
+{
+  uint64_t m = bw_mask (op->width);
+
+  if (op->hi < 64)
+    w->lo = (w->lo & ~(m << op->lo)) | ((v & m) << op->lo);
+  else
+    w->hi = (w->hi & ~(m << (op->lo - 64))) | ((v & m) << (op->lo - 64));
+}
+
+/* The bit numbers of a pair of masks, as "63, 66..79".  */
+static void
+bw_format_bits (char *buf, size_t size, uint64_t lo, uint64_t hi)
+{
+  unsigned int b;
+  size_t n = 0;
+  bool first = true;
+
+  buf[0] = '\0';
+  for (b = 0; b < 128 && n + 16 < size; b++)
+    {
+      uint64_t bit = (b < 64) ? ((uint64_t) 1 << b)
+			      : ((uint64_t) 1 << (b - 64));
+      unsigned int end;
+
+      if (b < 64 ? ((lo & bit) == 0) : ((hi & bit) == 0))
+	continue;
+      for (end = b + 1; end < 128; end++)
+	{
+	  uint64_t e = (end < 64) ? ((uint64_t) 1 << end)
+				   : ((uint64_t) 1 << (end - 64));
+
+	  if (end < 64 ? ((lo & e) == 0) : ((hi & e) == 0))
+	    break;
+	}
+      n += (size_t) snprintf (buf + n, size - n, "%s%u", first ? "" : ", ", b);
+      if (end > b + 1)
+	n += (size_t) snprintf (buf + n, size - n, "..%u", end - 1);
+      first = false;
+      b = end - 1;
+    }
+}
+
+/* The bits of the word that neither the fixed bits nor a field of the
+   row describes.  These are the bits the printed form does not name.  */
+static void
+bw_uncovered (const struct cuda_enc_bw_table *tab,
+	      const struct cuda_enc_bw_insn *row, uint64_t *lo, uint64_t *hi)
+{
+  unsigned int i;
+
+  *lo = ~row->match_lo;
+  *hi = ~row->match_hi;
+  for (i = 0; i < row->nops; i++)
+    {
+      const struct cuda_enc_bw_op *op = &tab->ops[row->first_op + i];
+      uint64_t m = bw_op_mask (op);
+
+      if (op->hi < 64)
+	*lo &= ~m;
+      else
+	*hi &= ~m;
+    }
+  /* The control word is not part of the instruction.  */
+  *hi &= ~BW_CONTROL_MASK;
+}
+
+/* The printed operands of a row: the tokens of the row, in order, with
+   the modifier fields of the token attached to it.  The guard is not an
+   operand: it is the "@P0" of the printed form.
+
+   Returns false when the row has an operand layout the encoder does not
+   model (a token with two operands, a field that crosses the boundary
+   of the two halves of the word, too many operands).  */
+static bool
+bw_build_slots (const struct cuda_enc_bw_table *tab,
+		const struct cuda_enc_bw_insn *row, struct bw_slot *slots,
+		unsigned int *nslots, const char **why)
+{
+  unsigned int i, j;
+  int guard_token = -1;
+
+  *nslots = 0;
+  for (i = 0; i < row->nops; i++)
+    {
+      const struct cuda_enc_bw_op *op = &tab->ops[row->first_op + i];
+
+      if (op->hi < 64)
+	{
+	  if (op->lo + op->width - 1 != op->hi)
+	    {
+	      *why = "a field of this encoding crosses the boundary of "
+		     "the two halves of the instruction word, which the "
+		     "encoder does not model";
+	      return false;
+	    }
+	}
+      else if (op->lo - 64 + op->width - 1 != op->hi - 64)
+	{
+	  *why = "a field of this encoding crosses the boundary of the "
+		 "two halves of the instruction word, which the encoder "
+		 "does not model";
+	  return false;
+	}
+      if (op->kind == CUDA_ENC_BW_GUARD)
+	guard_token = op->token;
+    }
+
+  for (i = 0; i < row->nops; i++)
+    {
+      const struct cuda_enc_bw_op *op = &tab->ops[row->first_op + i];
+      struct bw_slot *s = NULL;
+      unsigned int token = op->token;
+
+      if (guard_token >= 0 && token == (unsigned int) guard_token)
+	continue;			/* the guard.  */
+      if (op->kind == CUDA_ENC_BW_MODIFIER
+	  || op->kind == CUDA_ENC_BW_IMPLICIT)
+	continue;			/* a suffix of its token.  */
+      /* An operand that is its own token gets one of its own.  */
+      if (token == 0xff)
+	token = 0x100 + i;
+      for (j = 0; j < *nslots; j++)
+	if (slots[j].token == token)
+	  {
+	    s = &slots[j];
+	    break;
+	  }
+      if (s == NULL)
+	{
+	  if (*nslots >= BW_MAX_SLOTS)
+	    {
+	      *why = "this encoding has more operands than the encoder "
+		     "models";
+	      return false;
+	    }
+	  s = &slots[(*nslots)++];
+	  s->token = token;
+	  s->main = NULL;
+	  s->nmods = 0;
+	}
+      if (s->main != NULL)
+	{
+	  *why = "this encoding has a composite operand (a descriptor, a "
+		 "constant bank or a memory operand), which the encoder "
+		 "does not model";
+	  return false;
+	}
+      s->main = op;
+    }
+
+  for (i = 0; i < row->nops; i++)
+    {
+      const struct cuda_enc_bw_op *op = &tab->ops[row->first_op + i];
+      struct bw_slot *s = NULL;
+      unsigned int token = op->token;
+
+      if (op->kind != CUDA_ENC_BW_MODIFIER)
+	continue;
+      if (token == 0xff)
+	continue;			/* a modifier without an operand.  */
+      for (j = 0; j < *nslots; j++)
+	if (slots[j].token == token)
+	  {
+	    s = &slots[j];
+	    break;
+	  }
+      if (s == NULL)
+	continue;			/* a modifier without an operand.  */
+      if (s->nmods >= 4)
+	{
+	  *why = "this encoding has more modifiers on one operand than "
+		 "the encoder models";
+	  return false;
+	}
+      s->mods[s->nmods++] = op;
+    }
+  return true;
+}
+
+/* The name of a kind of source operand.  */
+static const char *
+bw_operand_kind_name (enum cuda_operand_kind kind)
+{
+  switch (kind)
+    {
+    case CUDA_OP_GPR: return "a general register";
+    case CUDA_OP_UGPR: return "a uniform register";
+    case CUDA_OP_IMM: return "an immediate";
+    case CUDA_OP_PRED: return "a predicate";
+    case CUDA_OP_UPRED: return "a uniform predicate";
+    case CUDA_OP_SYSREG: return "a special register";
+    case CUDA_OP_MEM: return "a memory operand";
+    case CUDA_OP_CBANK: return "a constant bank operand";
+    case CUDA_OP_DESC: return "a descriptor";
+    case CUDA_OP_TMEM: return "a tensor memory operand";
+    case CUDA_OP_VECTOR: return "a vector operand";
+    case CUDA_OP_BARRIER: return "a barrier";
+    case CUDA_OP_SYMBOL: return "a symbol";
+    default: return "an operand";
+    }
+}
+
+/* The name of the kind of source operand a field of a row takes.  */
+static const char *
+bw_field_kind_name (int kind)
+{
+  switch (kind)
+    {
+    case CUDA_OP_GPR: return "a general register";
+    case CUDA_OP_UGPR: return "a uniform register";
+    case CUDA_OP_IMM: return "an immediate";
+    case CUDA_OP_PRED: return "a predicate";
+    case CUDA_OP_SYSREG: return "a special register";
+    default: return "an operand";
+    }
+}
+
+/* The kind of source operand a field of a row takes, or -1 when the
+   field is not one the encoder fills from the source.  */
+static int
+bw_field_kind (const struct cuda_enc_bw_op *op)
+{
+  switch (op->kind)
+    {
+    case CUDA_ENC_BW_GPR:
+      return CUDA_OP_GPR;
+    case CUDA_ENC_BW_UGPR:
+      return CUDA_OP_UGPR;
+    case CUDA_ENC_BW_IMM:
+      return CUDA_OP_IMM;
+    case CUDA_ENC_BW_PRED:
+      return CUDA_OP_PRED;
+    case CUDA_ENC_BW_SYSREG:
+      return CUDA_OP_SYSREG;
+    default:
+      return -1;
+    }
+}
+
+/* The value of an immediate field.  Only the plain immediate field is
+   modelled: a scaled one, a sub-immediate and a floating-point constant
+   are not.  */
+static bool
+bw_immediate_value (const struct cuda_enc_bw_op *op,
+		    const struct cuda_operand *src, uint64_t *value)
+{
+  int64_t minv, maxv;
+
+  if (op->name == NULL || strcmp (op->name, "imm") != 0)
+    return false;
+  if (src->flags & CUDA_OPF_FLOAT)
+    return false;		/* a floating-point constant.  */
+  if (op->width >= 63)
+    {
+      minv = INT64_MIN;
+      maxv = INT64_MAX;
+    }
+  else
+    {
+      minv = -((int64_t) 1 << (op->width - 1));
+      maxv = ((int64_t) 1 << (op->width - 1)) - 1;
+    }
+  if (src->imm < minv || src->imm > maxv)
+    return false;
+  *value = (uint64_t) src->imm;
+  return true;
+}
+
+/* Fill the word of one row from the source.  Returns false and sets
+   *WHY to the reason the row does not fit the source.  */
+static bool
+bw_fill_row (const struct cuda_enc_bw_table *tab,
+	     const struct cuda_enc_bw_insn *row,
+	     const struct cuda_insn_request *req, struct bw_word *w,
+	     const char **why)
+{
+  struct bw_slot slots[BW_MAX_SLOTS];
+  unsigned int nslots = 0, i, j;
+  uint64_t ulo, uhi;
+
+  if (!bw_build_slots (tab, row, slots, &nslots, why))
+    return false;
+  if (nslots != req->nops)
+    {
+      if (nslots > req->nops)
+	snprintf (bw_err, sizeof bw_err,
+		  "the printed form of `%s' does not name the operand %u of "
+		  "this encoding: the text does not say what its bits are; "
+		  "refusing to guess", req->mnemonic, req->nops + 1);
+      else
+	snprintf (bw_err, sizeof bw_err,
+		  "the printed form of `%s' names %u operand(s) but this "
+		  "encoding has %u; refusing to guess", req->mnemonic,
+		  req->nops, nslots);
+      *why = bw_err;
+      return false;
+    }
+
+  w->lo = row->opcode & 0xfff;
+  w->hi = 0;
+  if (row->bit91 != 0xff)
+    w->hi |= (uint64_t) (row->bit91 & 1) << (91 - 64);
+
+  /* The control word: what the caller supplied, and nothing else.  */
+  if (req->has_control)
+    {
+      w->hi &= ~BW_CONTROL_MASK;
+      w->hi |= (req->control & (((uint64_t) 1 << 23) - 1))
+	       << (BW_CONTROL_FIRST - 64);
+    }
+
+  /* The guard.  */
+  for (i = 0; i < row->nops; i++)
+    {
+      const struct cuda_enc_bw_op *op = &tab->ops[row->first_op + i];
+
+      if (op->kind != CUDA_ENC_BW_GUARD)
+	continue;
+      if (req->guard_uniform)
+	{
+	  *why = "a uniform predicate guard is not modelled for this "
+		 "architecture";
+	  return false;
+	}
+      bw_put_field (op, w, req->guard);
+    }
+
+  /* The operands.  */
+  for (i = 0; i < nslots; i++)
+    {
+      struct bw_slot *s = &slots[i];
+      const struct cuda_operand *src = &req->ops[i];
+      const struct cuda_enc_bw_op *main = s->main;
+      int want = bw_field_kind (main);
+      uint64_t value = 0;
+
+      if (want < 0)
+	{
+	  *why = "this operand is not modelled by the encoder";
+	  return false;
+	}
+      if ((int) src->kind != want)
+	{
+	  snprintf (bw_err, sizeof bw_err,
+		    "operand %u of `%s' is %s, but this encoding expects %s; "
+		    "refusing to guess", i + 1, req->mnemonic,
+		    bw_operand_kind_name (src->kind),
+		    bw_field_kind_name (want));
+	  *why = bw_err;
+	  return false;
+	}
+      switch (want)
+	{
+	case CUDA_OP_GPR:
+	case CUDA_OP_UGPR:
+	case CUDA_OP_PRED:
+	  value = src->reg;
+	  break;
+	case CUDA_OP_SYSREG:
+	  {
+	    unsigned int sr;
+
+	    if (!cuda_sr_number (src->name, req->mach, &sr))
+	      {
+		*why = "this special register is not known on this "
+		       "architecture";
+		return false;
+	      }
+	    value = sr;
+	  }
+	  break;
+	case CUDA_OP_IMM:
+	  if (!bw_immediate_value (main, src, &value))
+	    {
+	      *why = "this immediate is not modelled by the encoder";
+	      return false;
+	    }
+	  break;
+	default:
+	  *why = "this operand is not modelled by the encoder";
+	  return false;
+	}
+      if (main->width < 64 && (value & ~bw_mask (main->width)) != 0)
+	{
+	  *why = "the value of this operand does not fit the field the row "
+		 "has for it";
+	  return false;
+	}
+      bw_put_field (main, w, value);
+
+      /* The modifiers of the token: the ".reuse", the "-R" and the "!"
+	 the printed form spells on the operand.  */
+      for (j = 0; j < s->nmods; j++)
+	{
+	  const struct cuda_enc_bw_op *mod = s->mods[j];
+	  uint64_t bit = 0;
+
+	  if (mod->name == NULL)
+	    {
+	      *why = "a modifier of this operand is not modelled by the "
+		     "encoder";
+	      return false;
+	    }
+	  if (strcmp (mod->name, "neg") == 0)
+	    bit = (want == CUDA_OP_PRED)
+		  ? ((src->flags & CUDA_OPF_COMPLEMENT) ? 1 : 0)
+		  : ((src->flags & CUDA_OPF_NEGATE) ? 1 : 0);
+	  else if (strcmp (mod->name, "reuse") == 0)
+	    bit = (src->flags & CUDA_OPF_REUSE) ? 1 : 0;
+	  else if (strcmp (mod->name, "inv") == 0)
+	    bit = (src->flags & CUDA_OPF_COMPLEMENT) ? 1 : 0;
+	  else
+	    {
+	      *why = "a modifier of this operand is not modelled by the "
+		     "encoder";
+	      return false;
+	    }
+	  bw_put_field (mod, w, bit);
+	}
+      /* A modifier the source spells but the row has no field for.  */
+      if (src->flags & CUDA_OPF_REUSE)
+	{
+	  bool have = false;
+
+	  for (j = 0; j < s->nmods; j++)
+	    if (s->mods[j]->name != NULL
+		&& strcmp (s->mods[j]->name, "reuse") == 0)
+	      have = true;
+	  if (!have)
+	    {
+	      *why = "the `.reuse' of this operand has no field in this row";
+	      return false;
+	    }
+	}
+      if ((src->flags & CUDA_OPF_NEGATE) && want != CUDA_OP_PRED)
+	{
+	  bool have = false;
+
+	  for (j = 0; j < s->nmods; j++)
+	    if (s->mods[j]->name != NULL
+		&& strcmp (s->mods[j]->name, "neg") == 0)
+	      have = true;
+	  if (!have)
+	    {
+	      *why = "the negation of this operand has no field in this row";
+	      return false;
+	    }
+	}
+    }
+
+  /* The bits the printed form does not name.  */
+  bw_uncovered (tab, row, &ulo, &uhi);
+  switch (row->modstate)
+    {
+    case CUDA_ENC_BW_MOD_NONE:
+      break;
+    case CUDA_ENC_BW_MOD_CONST:
+      /* The value the corpus observed for this row.  */
+      for (i = 0; i < tab->nmods; i++)
+	if (tab->mods[i].row == (uint32_t) (row - tab->insns))
+	  {
+	    w->lo |= tab->mods[i].lo & ulo;
+	    w->hi |= tab->mods[i].hi & uhi;
+	  }
+      break;
+    case CUDA_ENC_BW_MOD_VARIES:
+      {
+	char bits[256];
+
+	bw_format_bits (bits, sizeof bits, ulo, uhi);
+	snprintf (bw_err, sizeof bw_err,
+		  "the printed form of `%s' does not determine the bits %s "
+		  "of this instruction: they differ between the instances "
+		  "of this encoding; refusing to guess",
+		  req->mnemonic, bits);
+	*why = bw_err;
+	return false;
+      }
+    default:
+      {
+	char bits[256];
+
+	bw_format_bits (bits, sizeof bits, ulo, uhi);
+	snprintf (bw_err, sizeof bw_err,
+		  "the bits %s of `%s' are not known: this encoding was "
+		  "never seen in the corpus; refusing to guess",
+		  bits, req->mnemonic);
+	*why = bw_err;
+	return false;
+      }
+    }
+
+  /* The guard's negation: the printed form says it, and the bit is not
+     part of any field of the row.  */
+  {
+    bool covered = false;
+
+    for (i = 0; i < row->nops; i++)
+      {
+	const struct cuda_enc_bw_op *op = &tab->ops[row->first_op + i];
+
+	if (op->hi < 64 && op->lo <= BW_GUARD_NEG_BIT
+	    && BW_GUARD_NEG_BIT < op->lo + op->width)
+	  covered = true;
+      }
+    if (covered)
+      {
+	if (req->guard_neg)
+	  {
+	    *why = "the negated guard of this instruction is not modelled "
+		   "by the encoder";
+	    return false;
+	  }
+      }
+    else if (req->guard_neg)
+      w->lo |= (uint64_t) 1 << BW_GUARD_NEG_BIT;
+    else
+      w->lo &= ~((uint64_t) 1 << BW_GUARD_NEG_BIT);
+  }
+
+  /* The fixed bits of the row: the discriminator of the decoder.  */
+  w->lo = (w->lo & ~row->match_lo) | row->value_lo;
+  w->hi = (w->hi & ~row->match_hi) | row->value_hi;
+
+  *why = NULL;
+  return true;
+}
 
 bool
 cuda_encode_insn_blackwell (const struct cuda_insn_request *req,
 			    struct cuda_encode_result *res, const char **err)
 {
-  static char msg[128];
+  const struct cuda_enc_bw_table *tab = bw_table_for_mach (req->mach);
+  struct bw_word best, cur;
+  const struct cuda_enc_bw_insn *best_row = NULL, *tie_row = NULL;
+  const char *why = NULL;
+  bool found = false, ambiguous = false;
+  unsigned int i;
 
   res->len = 0;
   res->nrelocs = 0;
-  snprintf (msg, sizeof (msg),
-	    "the Blackwell encoder for sm_%u is not implemented yet",
-	    req->mach);
-  *err = msg;
-  return false;
+  if (tab == NULL)
+    {
+      snprintf (bw_err, sizeof bw_err,
+		"no SASS encoder for sm_%u: this architecture is unsupported",
+		req->mach);
+      *err = bw_err;
+      return false;
+    }
+
+  for (i = 0; i < tab->count; i++)
+    {
+      const struct cuda_enc_bw_insn *row = &tab->insns[i];
+      const char *name = tab->strings + row->moff;
+      const char *row_why = NULL;
+
+      if (strcasecmp (name, req->mnemonic) != 0)
+	continue;
+      if (!bw_fill_row (tab, row, req, &cur, &row_why))
+	{
+	  if (row_why != NULL)
+	    why = row_why;
+	  continue;
+	}
+      if (found)
+	{
+	  if (cur.lo == best.lo && cur.hi == best.hi)
+	    continue;		/* the same word: no ambiguity.  */
+	  ambiguous = true;
+	  tie_row = row;
+	  continue;
+	}
+      best = cur;
+      best_row = row;
+      found = true;
+    }
+
+  if (!found)
+    {
+      if (why == NULL)
+	snprintf (bw_msg, sizeof bw_msg,
+		  "no encoding for `%s' with %u operand(s) on sm_%u",
+		  req->mnemonic, req->nops, req->mach);
+      else
+	snprintf (bw_msg, sizeof bw_msg, "%s", why);
+      *err = bw_msg;
+      return false;
+    }
+  if (ambiguous)
+    {
+      snprintf (bw_err, sizeof bw_err,
+		"ambiguous encoding for `%s' on sm_%u: the rows %s and %s of "
+		"the tables give different words; refusing to guess",
+		req->mnemonic, req->mach,
+		tab->strings + best_row->moff, tab->strings + tie_row->moff);
+      *err = bw_err;
+      return false;
+    }
+
+  for (i = 0; i < 8; i++)
+    {
+      res->bytes[i] = (unsigned char) (best.lo >> (8 * i));
+      res->bytes[8 + i] = (unsigned char) (best.hi >> (8 * i));
+    }
+  res->len = 16;
+  return true;
 }
