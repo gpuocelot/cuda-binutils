@@ -1492,8 +1492,13 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	{
 	  const struct cuda_operand *uop = &req->ops[0];
 
+	  /* CUDA_OPF_ZERO says the operand is the zero register of its
+	     file (RZ, URZ).  Only the Blackwell encoder acts on it; the
+	     Volta+ encoders only look at the register number, so the
+	     flag must not make them refuse the operand.  */
 	  if (fur == NULL || finv == NULL
-	      || (uop->flags & ~(CUDA_OPF_COMPLEMENT | CUDA_OPF_UNIFORM)) != 0)
+	      || (uop->flags & ~(CUDA_OPF_COMPLEMENT | CUDA_OPF_UNIFORM
+				 | CUDA_OPF_ZERO)) != 0)
 	    return false;
 	  put_bits (&lo, &hi, 24, 6, uop->reg);
 	  put_bits (&lo, &hi, 30, 1,
