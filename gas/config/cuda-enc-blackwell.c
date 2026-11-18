@@ -76,6 +76,9 @@ struct bw_slot
      operand ("desc[UR6][R2.64+0x8]").  */
   const struct cuda_enc_bw_op *desc;
   const struct cuda_enc_bw_op *off;
+  /* The constant bank of an address ("c[0x0][0x37c]"): the composite
+     field of the token that holds the bank and the offset.  */
+  const struct cuda_enc_bw_op *cbank;
   const struct cuda_enc_bw_op *mods[4];
   unsigned int nmods;
 };
@@ -240,8 +243,45 @@ bw_build_slots (const struct cuda_enc_bw_table *tab,
 
       if (guard_token >= 0 && token == (unsigned int) guard_token)
 	continue;			/* the guard.  */
-      if (op->kind == CUDA_ENC_BW_MODIFIER
-	  || op->kind == CUDA_ENC_BW_IMPLICIT)
+      if (op->kind == CUDA_ENC_BW_IMPLICIT)
+	continue;			/* not an operand.  */
+      /* The constant bank of an address is a field of its own, not a
+	 suffix of the token.  */
+      if (op->name != NULL
+	  && (strcmp (op->name, "cm16_off") == 0
+	      || strcmp (op->name, "cm17_off") == 0))
+	{
+	  for (j = 0; j < *nslots; j++)
+	    if (slots[j].token == token)
+	      {
+		s = &slots[j];
+		break;
+	      }
+	  if (s == NULL)
+	    {
+	      if (*nslots >= BW_MAX_SLOTS)
+		{
+		  *why = "this encoding has more operands than the "
+			 "encoder models";
+		  return false;
+		}
+	      s = &slots[(*nslots)++];
+	      s->token = token;
+	      s->main = NULL;
+	      s->desc = NULL;
+	      s->off = NULL;
+	      s->cbank = NULL;
+	      s->nmods = 0;
+	    }
+	  if (s->cbank != NULL)
+	    {
+	      *why = "this encoding has two constant banks";
+	      return false;
+	    }
+	  s->cbank = op;
+	  continue;
+	}
+      if (op->kind == CUDA_ENC_BW_MODIFIER)
 	continue;			/* a suffix of its token.  */
       /* An operand that is its own token gets one of its own.  */
       if (token == 0xff)
@@ -265,6 +305,7 @@ bw_build_slots (const struct cuda_enc_bw_table *tab,
 	  s->main = NULL;
 	  s->desc = NULL;
 	  s->off = NULL;
+	  s->cbank = NULL;
 	  s->nmods = 0;
 	}
       if (s->main == NULL)
@@ -354,6 +395,8 @@ bw_field_kind_name (int kind)
 static int
 bw_field_kind (const struct cuda_enc_bw_op *op)
 {
+  if (op == NULL)
+    return -1;
   switch (op->kind)
     {
     case CUDA_ENC_BW_GPR:
@@ -435,7 +478,7 @@ bw_immediate_value (const struct cuda_enc_bw_op *op,
 
 static bool
 bw_fill_row (const struct cuda_enc_bw_table *tab,
-	     const struct cuda_enc_bw_insn *row,
+	     const struct cuda_enc_bw_insn *row, const char *mnemonic,
 	     const struct cuda_insn_request *req, struct bw_word *w,
 	     const char **why, int *stage)
 {
@@ -495,7 +538,7 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
       struct bw_slot *s = &slots[i];
       const struct cuda_operand *src = &req->ops[i];
       const struct cuda_enc_bw_op *main = s->main;
-      int want = bw_field_kind (main);
+      int want;
       uint64_t value = 0;
       /* The bit of the "sysreg_hi1" modifier of the token.  */
       uint64_t sr_hi = 0;
@@ -505,6 +548,76 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	{
 	  *why = "this operand is not modelled by the encoder";
 	  return false;
+	}
+      want = bw_field_kind (main);
+      if (src->kind == CUDA_OP_CBANK)
+	{
+	  /* The constant bank of an address: "c[0x0][0x37c]" names the
+	     bank, the offset and the index register.  The row holds the
+	     bank and the offset in one composite field, and the index
+	     register in a field of the token (when the encoding has
+	     one).  The layout of the composite field is the one the
+	     disassembler reads: the offset in 4-byte units, then the
+	     bank.  */
+	  const struct cuda_enc_bw_op *f = s->cbank;
+	  unsigned int offw;
+	  uint64_t off, bank, v;
+
+	  if (f == NULL)
+	    {
+	      *why = "this constant bank does not fit the fields the row "
+		     "has for it";
+	      return false;
+	    }
+	  /* The offset is 15 bits wide for an LDCU and 14 bits wide
+	     otherwise (opcodes/cuda-dis.c: cuda_cbank_offset and
+	     cuda_cbank_offset_ldcu).  */
+	  offw = (strcmp (mnemonic, "LDCU") == 0) ? 15 : 14;
+	  if (f->width != offw + 7)
+	    {
+	      *why = "the constant bank of this encoding has a layout the "
+		     "encoder does not model";
+	      return false;
+	    }
+	  if (src->imm < 0 || (src->imm & 3) != 0)
+	    {
+	      snprintf (bw_err, sizeof bw_err,
+			"the offset 0x%llx of the constant bank of `%s' is "
+			"not a multiple of 4", (unsigned long long) src->imm,
+			req->mnemonic);
+	      *why = bw_err;
+	      return false;
+	    }
+	  off = (uint64_t) src->imm / 4;
+	  bank = src->bank;
+	  if (off >= ((uint64_t) 1 << offw) || bank > 31)
+	    {
+	      *why = "the constant bank of this encoding does not fit the "
+		     "fields the row has for it";
+	      return false;
+	    }
+	  /* The bits of the field the encoding fixes (the two high bits
+	     of the composite field) come from the row.  */
+	  v = (f->hi < 64 ? row->value_lo : row->value_hi)
+	      & bw_op_mask (f);
+	  v &= ~(((uint64_t) ((1 << offw) - 1) << 2)
+		  | (((uint64_t) 0x1f) << (2 + offw)));
+	  v |= off << 2;
+	  v |= bank << (2 + offw);
+	  /* The index register, when the encoding has one.  The
+	     disassembler prints the offset alone when the index
+	     register is the zero one, so an address without a register
+	     means the zero register.  */
+	  if (s->main != NULL && s->main->kind == CUDA_ENC_BW_GPR)
+	    {
+	      unsigned int reg = (src->reg == ~0U) ? 0xff : src->reg;
+
+	      bw_put_field (s->main, w,
+			    (src->flags & CUDA_OPF_ZERO)
+			    ? bw_mask (s->main->width) : reg);
+	    }
+	  bw_put_field (f, w, v);
+	  continue;
 	}
       if (src->kind == CUDA_OP_DESC)
 	{
@@ -872,7 +985,7 @@ cuda_encode_insn_blackwell (const struct cuda_insn_request *req,
 
       if (strcasecmp (name, req->mnemonic) != 0)
 	continue;
-      if (!bw_fill_row (tab, row, req, &cur, &row_why, &row_stage))
+      if (!bw_fill_row (tab, row, name, req, &cur, &row_why, &row_stage))
 	{
 	  if (row_why != NULL && row_stage >= best_stage)
 	    {
@@ -909,10 +1022,18 @@ cuda_encode_insn_blackwell (const struct cuda_insn_request *req,
   if (ambiguous)
     {
       snprintf (bw_err, sizeof bw_err,
-		"ambiguous encoding for `%s' on sm_%u: the rows %s and %s of "
-		"the tables give different words; refusing to guess",
+		"ambiguous encoding for `%s' on sm_%u: the rows %s (opcode "
+		"%#x, fixed bits %016llx/%016llx) and %s (opcode %#x, fixed "
+		"bits %016llx/%016llx) of the tables give different words; the "
+		"printed form does not say which one is meant; refusing to "
+		"guess",
 		req->mnemonic, req->mach,
-		tab->strings + best_row->moff, tab->strings + tie_row->moff);
+		tab->strings + best_row->moff, best_row->opcode,
+		(unsigned long long) best_row->value_lo,
+		(unsigned long long) best_row->value_hi,
+		tab->strings + tie_row->moff, tie_row->opcode,
+		(unsigned long long) tie_row->value_lo,
+		(unsigned long long) tie_row->value_hi);
       *err = bw_err;
       return false;
     }
