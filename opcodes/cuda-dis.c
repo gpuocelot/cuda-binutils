@@ -1065,6 +1065,15 @@ enum cuda_hidden_field
   /* The size of an sm_90 atomic whose corpus name has none (see the
      name printer).  Lossless: .S32 / .64 / .S64, or .SZ<n>.  */
   CUDA_HIDDEN_ATOM_SZ,
+  /* The predicate of a Blackwell instruction that NVIDIA's text leaves
+     out: the predicate of IMAD.WIDE.U32, EXIT, LDG.E and the like.  The
+     text does not name it, so the assembler cannot build the word back
+     from it.  The corpus shows the field holding PT in every instance
+     (EXIT: 5 of 5, IMAD.WIDE.U32: 5 of 5 on sm_100a), so the value is
+     not in doubt, but it is not in the text either.  Lossless prints
+     it, in the place its token gives ("IMAD.WIDE.U32 R2, PT, R9, 0x4,
+     R2").  */
+  CUDA_HIDDEN_BW_PRED,
   /* MOV_INDEXEDRF_RD (0xc78), printed as a plain MOV.  Lossless:
      MOV.INDEXEDRF.  */
   CUDA_HIDDEN_MOV_INDEXEDRF
@@ -4030,7 +4039,19 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	      || strncmp (insn->mnemonic, "LDG", 3) == 0
 	      || strncmp (insn->mnemonic, "MATCH", 5) == 0
 	      || strcmp (insn->mnemonic, "EXIT") == 0))
-	continue;
+	{
+	  /* The Blackwell tables hold the predicate of these
+	     instructions in a field NVIDIA's text does not print, so
+	     the text does not name it and the assembler cannot build
+	     the word back from it.  Under -M lossless the decoder
+	     prints it, in the place its token gives.  The other
+	     architectures are not touched: their lossless text is the
+	     contract the Volta+ gates measure.  */
+	  if (info->mach < 100
+	      || strcmp (insn->mnemonic, "LOP3.LUT") == 0
+	      || !cuda_print_hidden (info, CUDA_HIDDEN_BW_PRED))
+	    continue;
+	}
       /* BAR.SYNC with an immediate barrier and the register count RZ
 	 (0x91d, Rb 39..32 = 255) prints as the immediate-count form does:
 	 "BAR.SYNC 0x0" for 0x000000ff0000791d (samples/sm_90, 16 words)
