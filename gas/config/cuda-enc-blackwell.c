@@ -485,6 +485,8 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
       const struct cuda_enc_bw_op *main = s->main;
       int want = bw_field_kind (main);
       uint64_t value = 0;
+      /* The bit of the "sysreg_hi1" modifier of the token.  */
+      uint64_t sr_hi = 0;
 
       *stage = BW_STAGE_KIND;
       if (want < 0)
@@ -499,7 +501,8 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
       if ((int) src->kind == CUDA_OP_UPRED && want == CUDA_OP_PRED
 	  && tolower ((unsigned char) req->mnemonic[0]) == 'u')
 	want = CUDA_OP_UPRED;
-      if ((int) src->kind != want)
+      if ((int) src->kind != want
+	  && !(want == CUDA_OP_IMM && src->kind == CUDA_OP_SYSREG))
 	{
 	  snprintf (bw_err, sizeof bw_err,
 		    "operand %u of `%s' is %s, but this encoding expects %s; "
@@ -535,11 +538,45 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 		       "architecture";
 		return false;
 	      }
-	    value = sr;
+	    /* The number of the register does not always fit the field
+	       of the token: the row may hold its high bit in a modifier
+	       of its own ("sysreg_hi1").  */
+	    if (main->width < 64 && (sr >> main->width) > 1)
+	      {
+		snprintf (bw_err, sizeof bw_err,
+			  "the special register %s does not fit the %u-bit "
+			  "field of this encoding", src->name, main->width);
+		*why = bw_err;
+		return false;
+	      }
+	    sr_hi = (main->width < 64) ? ((sr >> main->width) & 1) : 0;
+	    value = (main->width < 64) ? (sr & bw_mask (main->width)) : sr;
 	  }
 	  break;
 	case CUDA_OP_IMM:
 	  *stage = BW_STAGE_VALUE;
+	  if (src->kind == CUDA_OP_SYSREG)
+	    {
+	      /* The special register of an S2R or an S2UR: the
+		 disassembler prints its name, and the row holds its
+		 number in an immediate field.  */
+	      unsigned int sr;
+
+	      if (!cuda_sr_number (src->name, req->mach, &sr))
+		{
+		  *why = "this special register is not known on this "
+			 "architecture";
+		  return false;
+		}
+	      if (main->width < 64 && (sr & ~bw_mask (main->width)) != 0)
+		{
+		  *why = "the special register does not fit the field the "
+			 "row has for it";
+		  return false;
+		}
+	      value = sr;
+	      break;
+	    }
 	  if (!bw_immediate_value (main, src, req->mnemonic, req->mach,
 				   &value))
 	    {
@@ -583,6 +620,10 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	    bit = (src->flags & CUDA_OPF_COMPLEMENT) ? 1 : 0;
 	  else if (strcmp (mod->name, "abs") == 0)
 	    bit = (src->flags & CUDA_OPF_ABSOLUTE) ? 1 : 0;
+	  else if (strcmp (mod->name, "sysreg_hi1") == 0)
+	    /* The high bit of the special register number, which the
+	       field of the token does not hold.  */
+	    bit = sr_hi;
 	  else
 	    {
 	      *why = "a modifier of this operand is not modelled by the "
