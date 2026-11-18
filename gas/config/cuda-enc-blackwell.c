@@ -71,6 +71,11 @@ struct bw_slot
 {
   unsigned int token;
   const struct cuda_enc_bw_op *main;
+  /* The other fields of a composite operand: the descriptor register
+     and the offset of a global address, which the text names in one
+     operand ("desc[UR6][R2.64+0x8]").  */
+  const struct cuda_enc_bw_op *desc;
+  const struct cuda_enc_bw_op *off;
   const struct cuda_enc_bw_op *mods[4];
   unsigned int nmods;
 };
@@ -258,16 +263,23 @@ bw_build_slots (const struct cuda_enc_bw_table *tab,
 	  s = &slots[(*nslots)++];
 	  s->token = token;
 	  s->main = NULL;
+	  s->desc = NULL;
+	  s->off = NULL;
 	  s->nmods = 0;
 	}
-      if (s->main != NULL)
+      if (s->main == NULL)
+	s->main = op;
+      else if (op->kind == CUDA_ENC_BW_DESCRIPTOR && s->desc == NULL)
+	s->desc = op;
+      else if ((op->kind == CUDA_ENC_BW_IMM || op->kind == CUDA_ENC_BW_MEM)
+	       && s->off == NULL)
+	s->off = op;
+      else
 	{
-	  *why = "this encoding has a composite operand (a descriptor, a "
-		 "constant bank or a memory operand), which the encoder "
-		 "does not model";
+	  *why = "this encoding has a composite operand (a constant bank "
+		 "or a memory operand), which the encoder does not model";
 	  return false;
 	}
-      s->main = op;
     }
 
   for (i = 0; i < row->nops; i++)
@@ -493,6 +505,38 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	{
 	  *why = "this operand is not modelled by the encoder";
 	  return false;
+	}
+      if (src->kind == CUDA_OP_DESC)
+	{
+	  /* The descriptor of a global address: the index register, the
+	     descriptor register and the offset are one operand of the
+	     text and three fields of the row.  */
+	  if (want != CUDA_OP_GPR || s->desc == NULL || s->off == NULL)
+	    {
+	      *why = "this descriptor operand does not fit the fields the "
+		     "row has for it";
+	      return false;
+	    }
+	  bw_put_field (s->main, w,
+			(src->flags & CUDA_OPF_ZERO)
+			? bw_mask (s->main->width) : src->reg);
+	  bw_put_field (s->desc, w,
+			(src->flags & CUDA_OPF_ZERO)
+			? bw_mask (s->desc->width) : src->ureg);
+	  if (s->off->width < 64
+	      && (src->imm < -((int64_t) 1 << (s->off->width - 1))
+		  || src->imm >= ((int64_t) 1 << (s->off->width - 1))))
+	    {
+	      snprintf (bw_err, sizeof bw_err,
+			"the offset 0x%llx of `%s' does not fit the %u-bit "
+			"field of this encoding",
+			(unsigned long long) src->imm, req->mnemonic,
+			s->off->width);
+	      *why = bw_err;
+	      return false;
+	    }
+	  bw_put_field (s->off, w, (uint64_t) src->imm);
+	  continue;
 	}
       /* A uniform predicate ("UP0") is the same field as a predicate
 	 one: the disassembler prints the predicate of a uniform
