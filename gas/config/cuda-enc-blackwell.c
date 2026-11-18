@@ -79,6 +79,10 @@ struct bw_slot
   /* The constant bank of an address ("c[0x0][0x37c]"): the composite
      field of the token that holds the bank and the offset.  */
   const struct cuda_enc_bw_op *cbank;
+  /* The two fields of a branch displacement: the low 8 bits of the
+     count at the bits 16..23 and the high 48 bits at the bits 34..81.  */
+  const struct cuda_enc_bw_op *branch_lo;
+  const struct cuda_enc_bw_op *branch_hi;
   const struct cuda_enc_bw_op *mods[4];
   unsigned int nmods;
 };
@@ -117,24 +121,59 @@ bw_mask (unsigned int width)
   return width >= 64 ? ~(uint64_t) 0 : (((uint64_t) 1 << width) - 1);
 }
 
-/* The bits of OP, in the half it lives in.  A field that crosses the
-   boundary of the two halves is not modelled: the tables do not have
-   one, and the encoder refuses a row that has.  */
-static uint64_t
-bw_op_mask (const struct cuda_enc_bw_op *op)
+/* The bits of OP, as a mask in the two halves of the word.  A field may
+   cross the boundary of the halves: the 48-bit field of a branch
+   displacement sits at the bits 34..81.  */
+static void
+bw_op_bits (const struct cuda_enc_bw_op *op, uint64_t *mlo, uint64_t *mhi)
 {
-  return bw_mask (op->width) << (op->hi < 64 ? op->lo : op->lo - 64);
+  uint64_t m = bw_mask (op->width);
+  unsigned int lo = op->lo, hi = op->hi;
+
+  *mlo = 0;
+  *mhi = 0;
+  if (hi < 64)
+    *mlo = m << lo;
+  else if (lo >= 64)
+    *mhi = m << (lo - 64);
+  else
+    {
+      unsigned int n = 64 - lo;	/* the bits in the low half */
+
+      *mlo = (m & (((uint64_t) 1 << n) - 1)) << lo;
+      *mhi = m >> n;
+    }
 }
 
 static void
 bw_put_field (const struct cuda_enc_bw_op *op, struct bw_word *w, uint64_t v)
 {
   uint64_t m = bw_mask (op->width);
+  unsigned int lo = op->lo, hi = op->hi;
 
-  if (op->hi < 64)
-    w->lo = (w->lo & ~(m << op->lo)) | ((v & m) << op->lo);
-  else
-    w->hi = (w->hi & ~(m << (op->lo - 64))) | ((v & m) << (op->lo - 64));
+  if (hi < 64)
+    {
+      unsigned int n = hi - lo + 1;
+
+      w->lo = (w->lo & ~(m << lo)) | ((v & (((uint64_t) 1 << n) - 1)) << lo);
+      return;
+    }
+  if (lo >= 64)
+    {
+      unsigned int n = hi - lo + 1;
+
+      w->hi = (w->hi & ~(m << (lo - 64)))
+	      | ((v & (((uint64_t) 1 << n) - 1)) << (lo - 64));
+      return;
+    }
+  {
+    /* The field crosses the boundary of the two halves.  */
+    unsigned int n = 64 - lo;	/* the bits in the low half */
+
+    w->lo = (w->lo & ~((m & (((uint64_t) 1 << n) - 1)) << lo))
+	    | ((v & (((uint64_t) 1 << n) - 1)) << lo);
+    w->hi = (w->hi & ~(m >> n)) | ((v >> n) & (m >> n));
+  }
 }
 
 /* The bit numbers of a pair of masks, as "63, 66..79".  */
@@ -183,12 +222,11 @@ bw_uncovered (const struct cuda_enc_bw_table *tab,
   for (i = 0; i < row->nops; i++)
     {
       const struct cuda_enc_bw_op *op = &tab->ops[row->first_op + i];
-      uint64_t m = bw_op_mask (op);
+      uint64_t mlo, mhi;
 
-      if (op->hi < 64)
-	*lo &= ~m;
-      else
-	*hi &= ~m;
+      bw_op_bits (op, &mlo, &mhi);
+      *lo &= ~mlo;
+      *hi &= ~mhi;
     }
   /* The control word is not part of the instruction.  */
   *hi &= ~BW_CONTROL_MASK;
@@ -214,21 +252,10 @@ bw_build_slots (const struct cuda_enc_bw_table *tab,
     {
       const struct cuda_enc_bw_op *op = &tab->ops[row->first_op + i];
 
-      if (op->hi < 64)
+      if (op->lo + op->width - 1 != op->hi)
 	{
-	  if (op->lo + op->width - 1 != op->hi)
-	    {
-	      *why = "a field of this encoding crosses the boundary of "
-		     "the two halves of the instruction word, which the "
-		     "encoder does not model";
-	      return false;
-	    }
-	}
-      else if (op->lo - 64 + op->width - 1 != op->hi - 64)
-	{
-	  *why = "a field of this encoding crosses the boundary of the "
-		 "two halves of the instruction word, which the encoder "
-		 "does not model";
+	  *why = "the extent of a field of this encoding is not what the "
+		 "table says";
 	  return false;
 	}
       if (op->kind == CUDA_ENC_BW_GUARD)
@@ -245,6 +272,56 @@ bw_build_slots (const struct cuda_enc_bw_table *tab,
 	continue;			/* the guard.  */
       if (op->kind == CUDA_ENC_BW_IMPLICIT)
 	continue;			/* not an operand.  */
+      /* The two fields of a branch displacement are one operand: the
+	 target the source spells.  */
+      if (op->name != NULL
+	  && (strcmp (op->name, "imm_shr2") == 0
+	      || strcmp (op->name, "imm_shr10") == 0))
+	{
+	  for (j = 0; j < *nslots; j++)
+	    if (slots[j].token == token)
+	      {
+		s = &slots[j];
+		break;
+	      }
+	  if (s == NULL)
+	    {
+	      if (*nslots >= BW_MAX_SLOTS)
+		{
+		  *why = "this encoding has more operands than the "
+			 "encoder models";
+		  return false;
+		}
+	      s = &slots[(*nslots)++];
+	      s->token = token;
+	      s->main = NULL;
+	      s->desc = NULL;
+	      s->off = NULL;
+	      s->cbank = NULL;
+	      s->branch_lo = NULL;
+	      s->branch_hi = NULL;
+	      s->nmods = 0;
+	    }
+	  if (strcmp (op->name, "imm_shr2") == 0)
+	    {
+	      if (s->branch_lo != NULL)
+		{
+		  *why = "this encoding has two branch displacements";
+		  return false;
+		}
+	      s->branch_lo = op;
+	    }
+	  else
+	    {
+	      if (s->branch_hi != NULL)
+		{
+		  *why = "this encoding has two branch displacements";
+		  return false;
+		}
+	      s->branch_hi = op;
+	    }
+	  continue;
+	}
       /* The constant bank of an address is a field of its own, not a
 	 suffix of the token.  */
       if (op->name != NULL
@@ -271,6 +348,8 @@ bw_build_slots (const struct cuda_enc_bw_table *tab,
 	      s->desc = NULL;
 	      s->off = NULL;
 	      s->cbank = NULL;
+	      s->branch_lo = NULL;
+	      s->branch_hi = NULL;
 	      s->nmods = 0;
 	    }
 	  if (s->cbank != NULL)
@@ -306,6 +385,8 @@ bw_build_slots (const struct cuda_enc_bw_table *tab,
 	  s->desc = NULL;
 	  s->off = NULL;
 	  s->cbank = NULL;
+	  s->branch_lo = NULL;
+	  s->branch_hi = NULL;
 	  s->nmods = 0;
 	}
       if (s->main == NULL)
@@ -550,6 +631,47 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	  return false;
 	}
       want = bw_field_kind (main);
+      if (s->branch_lo != NULL && s->branch_hi != NULL)
+	{
+	  /* A branch: the source spells the target, and the encoding
+	     holds a count of 4-byte units: the target is the pc of the
+	     instruction plus 16 plus four times the count.  The count
+	     is a signed 56-bit number whose low 8 bits sit at the bits
+	     16..23 and whose high 48 bits sit at the bits 34..81
+	     (opcodes/cuda-dis.c: cuda_split_count, the reading the
+	     decoder prints the target with).  */
+	  int64_t target = src->imm;
+	  int64_t delta, count;
+
+	  if (src->kind != CUDA_OP_IMM)
+	    {
+	      *why = "the target of a branch is not an immediate";
+	      return false;
+	    }
+	  delta = target - (int64_t) (req->pc + 16);
+	  if (delta % 4 != 0)
+	    {
+	      snprintf (bw_err, sizeof bw_err,
+			"the branch target 0x%llx is not 4-byte aligned "
+			"relative to pc + 16 (0x%llx)", (unsigned long long) target,
+			(unsigned long long) (req->pc + 16));
+	      *why = bw_err;
+	      return false;
+	    }
+	  count = delta / 4;
+	  if (count < -((int64_t) 1 << 55) || count > ((int64_t) 1 << 55) - 1)
+	    {
+	      snprintf (bw_err, sizeof bw_err,
+			"the branch target 0x%llx is out of range for a 56-bit "
+			"count of 4-byte units", (unsigned long long) target);
+	      *why = bw_err;
+	      return false;
+	    }
+	  bw_put_field (s->branch_lo, w, (uint64_t) count & 0xff);
+	  bw_put_field (s->branch_hi, w,
+			((uint64_t) count >> 8) & 0xffffffffffffULL);
+	  continue;
+	}
       if (src->kind == CUDA_OP_CBANK)
 	{
 	  /* The constant bank of an address: "c[0x0][0x37c]" names the
@@ -598,8 +720,12 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	    }
 	  /* The bits of the field the encoding fixes (the two high bits
 	     of the composite field) come from the row.  */
-	  v = (f->hi < 64 ? row->value_lo : row->value_hi)
-	      & bw_op_mask (f);
+	  {
+	    uint64_t mlo, mhi;
+
+	    bw_op_bits (f, &mlo, &mhi);
+	    v = (row->value_lo & mlo) | (row->value_hi & mhi);
+	  }
 	  v &= ~(((uint64_t) ((1 << offw) - 1) << 2)
 		  | (((uint64_t) 0x1f) << (2 + offw)));
 	  v |= off << 2;
@@ -878,8 +1004,11 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	/* The value of the guard field, where the row fixes it.  */
 	if (op->kind == CUDA_ENC_BW_GUARD)
 	  {
-	    uint64_t m = bw_op_mask (op);
-	    uint64_t fixed = row->match_lo & m;
+	    uint64_t mlo, mhi;
+	    uint64_t fixed;
+
+	    bw_op_bits (op, &mlo, &mhi);
+	    fixed = row->match_lo & mlo;
 
 	    if (fixed != 0
 		&& ((row->value_lo ^ (uint64_t) req->guard) & fixed) != 0)
@@ -920,20 +1049,28 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
   for (i = 0; i < row->nops; i++)
     {
       const struct cuda_enc_bw_op *op = &tab->ops[row->first_op + i];
-      uint64_t m = bw_op_mask (op);
+      uint64_t mlo, mhi;
       uint64_t fixed, value, got;
 
+      bw_op_bits (op, &mlo, &mhi);
       if (op->hi < 64)
 	{
-	  fixed = row->match_lo & m;
-	  value = row->value_lo & m;
-	  got = w->lo & m;
+	  fixed = row->match_lo & mlo;
+	  value = row->value_lo & mlo;
+	  got = w->lo & mlo;
+	}
+      else if (op->lo >= 64)
+	{
+	  fixed = row->match_hi & mhi;
+	  value = row->value_hi & mhi;
+	  got = w->hi & mhi;
 	}
       else
 	{
-	  fixed = row->match_hi & m;
-	  value = row->value_hi & m;
-	  got = w->hi & m;
+	  /* The field crosses the boundary of the two halves.  */
+	  fixed = (row->match_lo & mlo) | (row->match_hi & mhi);
+	  value = (row->value_lo & mlo) | (row->value_hi & mhi);
+	  got = (w->lo & mlo) | (w->hi & mhi);
 	}
       if (fixed == 0)
 	continue;
