@@ -783,7 +783,10 @@ cuda_encode_insn_blackwell (const struct cuda_insn_request *req,
 	{
 	  if (row_why != NULL && row_stage >= best_stage)
 	    {
-	      why = row_why;
+	      /* The message is copied: the buffer the row wrote it in is
+		 used by the next row.  */
+	      snprintf (bw_msg, sizeof bw_msg, "%s", row_why);
+	      why = bw_msg;
 	      best_stage = row_stage;
 	    }
 	  continue;
@@ -807,8 +810,6 @@ cuda_encode_insn_blackwell (const struct cuda_insn_request *req,
 	snprintf (bw_msg, sizeof bw_msg,
 		  "no encoding for `%s' with %u operand(s) on sm_%u",
 		  req->mnemonic, req->nops, req->mach);
-      else
-	snprintf (bw_msg, sizeof bw_msg, "%s", why);
       *err = bw_msg;
       return false;
     }
