@@ -126,6 +126,12 @@ enum cuda_operand_kind
    X8 = 2, X16 = 3).  */
 #define CUDA_OPF_SCALE_X8   0x800
 #define CUDA_OPF_SCALE_X16  0x1000
+/* The operand is the zero register of its file ("RZ", "URZ").  The
+   number of the zero register depends on the width of the field it goes
+   into: the all-ones value of an eight-bit field is 0xff, so "URZ" is
+   not the register 63 there.  The flag says which of the two the
+   source named.  */
+#define CUDA_OPF_ZERO        0x2000
 
 /* One parsed operand.  Only the fields relevant to KIND are meaningful;
    REG is ~0U when a memory-like operand has no base register.  */

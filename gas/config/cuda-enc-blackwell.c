@@ -412,18 +412,29 @@ bw_immediate_value (const struct cuda_enc_bw_op *op,
 
 /* Fill the word of one row from the source.  Returns false and sets
    *WHY to the reason the row does not fit the source.  */
+/* How far the encoder got with a row.  The refusal that is reported is
+   the one of the row that got the furthest: the diagnostic of the last
+   row tried is often the least informative one.  */
+#define BW_STAGE_LAYOUT	1	/* the operand layout is not modelled */
+#define BW_STAGE_COUNT		2	/* the text names other operands */
+#define BW_STAGE_KIND		3	/* an operand does not fit its field */
+#define BW_STAGE_VALUE		4	/* a value is not modelled */
+#define BW_STAGE_BITS		5	/* the bits are not determined */
+
 static bool
 bw_fill_row (const struct cuda_enc_bw_table *tab,
 	     const struct cuda_enc_bw_insn *row,
 	     const struct cuda_insn_request *req, struct bw_word *w,
-	     const char **why)
+	     const char **why, int *stage)
 {
   struct bw_slot slots[BW_MAX_SLOTS];
   unsigned int nslots = 0, i, j;
   uint64_t ulo, uhi;
 
+  *stage = BW_STAGE_LAYOUT;
   if (!bw_build_slots (tab, row, slots, &nslots, why))
     return false;
+  *stage = BW_STAGE_COUNT;
   if (nslots != req->nops)
     {
       if (nslots > req->nops)
@@ -460,12 +471,9 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 
       if (op->kind != CUDA_ENC_BW_GUARD)
 	continue;
-      if (req->guard_uniform)
-	{
-	  *why = "a uniform predicate guard is not modelled for this "
-		 "architecture";
-	  return false;
-	}
+      /* A uniform predicate guard is the same field as a predicate one:
+	 the disassembler prints the guard of a uniform instruction as
+	 "@UPn", so the text says which value the field holds.  */
       bw_put_field (op, w, req->guard);
     }
 
@@ -478,6 +486,7 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
       int want = bw_field_kind (main);
       uint64_t value = 0;
 
+      *stage = BW_STAGE_KIND;
       if (want < 0)
 	{
 	  *why = "this operand is not modelled by the encoder";
@@ -497,6 +506,14 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	{
 	case CUDA_OP_GPR:
 	case CUDA_OP_UGPR:
+	  /* The zero register of the file is the all-ones value of the
+	     field it goes into: "URZ" is 0xff in an eight-bit field and
+	     0x3f in a six-bit one.  */
+	  if (src->flags & CUDA_OPF_ZERO)
+	    value = bw_mask (main->width);
+	  else
+	    value = src->reg;
+	  break;
 	case CUDA_OP_PRED:
 	  value = src->reg;
 	  break;
@@ -514,6 +531,7 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	  }
 	  break;
 	case CUDA_OP_IMM:
+	  *stage = BW_STAGE_VALUE;
 	  if (!bw_immediate_value (main, src, req->mnemonic, req->mach,
 				   &value))
 	    {
@@ -535,6 +553,7 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 
       /* The modifiers of the token: the ".reuse", the "-R" and the "!"
 	 the printed form spells on the operand.  */
+      *stage = BW_STAGE_VALUE;
       for (j = 0; j < s->nmods; j++)
 	{
 	  const struct cuda_enc_bw_op *mod = s->mods[j];
@@ -596,6 +615,7 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
     }
 
   /* The bits the printed form does not name.  */
+  *stage = BW_STAGE_BITS;
   bw_uncovered (tab, row, &ulo, &uhi);
   switch (row->modstate)
     {
@@ -637,8 +657,8 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
       }
     }
 
-  /* The guard's negation: the printed form says it, and the bit is not
-     part of any field of the row.  */
+  /* The guard: the source names it, and the fixed bits of the row have
+     to agree with it.  */
   {
     bool covered = false;
 
@@ -649,6 +669,29 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	if (op->hi < 64 && op->lo <= BW_GUARD_NEG_BIT
 	    && BW_GUARD_NEG_BIT < op->lo + op->width)
 	  covered = true;
+	/* The value of the guard field, where the row fixes it.  */
+	if (op->kind == CUDA_ENC_BW_GUARD)
+	  {
+	    uint64_t m = bw_op_mask (op);
+	    uint64_t fixed = row->match_lo & m;
+
+	    if (fixed != 0
+		&& ((row->value_lo ^ (uint64_t) req->guard) & fixed) != 0)
+	      {
+		*why = "this encoding fixes the predicate guard to a value "
+		       "the source does not name";
+		return false;
+	      }
+	  }
+      }
+    /* The negation of the guard, where the row fixes it.  */
+    if ((row->match_lo & ((uint64_t) 1 << BW_GUARD_NEG_BIT)) != 0
+	&& (((row->value_lo >> BW_GUARD_NEG_BIT) & 1)
+	    != (req->guard_neg ? 1u : 0u)))
+      {
+	*why = "this encoding fixes the negation of the predicate guard, "
+	       "which the source names differently";
+	return false;
       }
     if (covered)
       {
@@ -664,6 +707,37 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
     else
       w->lo &= ~((uint64_t) 1 << BW_GUARD_NEG_BIT);
   }
+
+  /* The fixed bits of the row and the fields the source filled have to
+     agree: a row whose fixed bits contradict an operand of the source
+     is a different instruction.  */
+  for (i = 0; i < row->nops; i++)
+    {
+      const struct cuda_enc_bw_op *op = &tab->ops[row->first_op + i];
+      uint64_t m = bw_op_mask (op);
+      uint64_t fixed, value, got;
+
+      if (op->hi < 64)
+	{
+	  fixed = row->match_lo & m;
+	  value = row->value_lo & m;
+	  got = w->lo & m;
+	}
+      else
+	{
+	  fixed = row->match_hi & m;
+	  value = row->value_hi & m;
+	  got = w->hi & m;
+	}
+      if (fixed == 0)
+	continue;
+      if (got != value)
+	{
+	  *why = "this encoding fixes bits that the source names "
+		 "differently";
+	  return false;
+	}
+    }
 
   /* The fixed bits of the row: the discriminator of the decoder.  */
   w->lo = (w->lo & ~row->match_lo) | row->value_lo;
@@ -681,6 +755,7 @@ cuda_encode_insn_blackwell (const struct cuda_insn_request *req,
   struct bw_word best, cur;
   const struct cuda_enc_bw_insn *best_row = NULL, *tie_row = NULL;
   const char *why = NULL;
+  int best_stage = 0;
   bool found = false, ambiguous = false;
   unsigned int i;
 
@@ -700,13 +775,17 @@ cuda_encode_insn_blackwell (const struct cuda_insn_request *req,
       const struct cuda_enc_bw_insn *row = &tab->insns[i];
       const char *name = tab->strings + row->moff;
       const char *row_why = NULL;
+      int row_stage = 0;
 
       if (strcasecmp (name, req->mnemonic) != 0)
 	continue;
-      if (!bw_fill_row (tab, row, req, &cur, &row_why))
+      if (!bw_fill_row (tab, row, req, &cur, &row_why, &row_stage))
 	{
-	  if (row_why != NULL)
-	    why = row_why;
+	  if (row_why != NULL && row_stage >= best_stage)
+	    {
+	      why = row_why;
+	      best_stage = row_stage;
+	    }
 	  continue;
 	}
       if (found)

@@ -731,13 +731,14 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
     {
       op->kind = CUDA_OP_GPR;
       op->reg = 255;
+      op->flags |= CUDA_OPF_ZERO;
       return true;
     }
   if (strcasecmp (s, "URZ") == 0)
     {
       op->kind = CUDA_OP_UGPR;
       op->reg = 63;
-      op->flags |= CUDA_OPF_UNIFORM;
+      op->flags |= CUDA_OPF_UNIFORM | CUDA_OPF_ZERO;
       return true;
     }
   if (strcasecmp (s, "PT") == 0)
@@ -1693,7 +1694,10 @@ md_assemble (char *str)
 	       req.mnemonic);
     }
 
-  if (req.guard_uniform)
+  /* A uniform predicate guard is the same field as a predicate one.  The
+     Blackwell encoder fills it; the other encoders do not model it.  */
+  if (req.guard_uniform
+      && !(req.mach >= 100 && req.mach <= 121))
     {
       as_bad (_("uniform predicate guards are not supported by the SASS "
 		"encoder yet"));
