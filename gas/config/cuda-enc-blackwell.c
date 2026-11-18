@@ -359,16 +359,31 @@ bw_field_kind (const struct cuda_enc_bw_op *op)
     }
 }
 
-/* The value of an immediate field.  Only the plain immediate field is
-   modelled: a scaled one, a sub-immediate and a floating-point constant
-   are not.  */
+/* The value of an immediate field.  The plain immediate field holds an
+   integer, the "f32" and "f16" fields a floating-point constant; a
+   scaled one and a sub-immediate are not modelled.  */
 static bool
 bw_immediate_value (const struct cuda_enc_bw_op *op,
-		    const struct cuda_operand *src, uint64_t *value)
+		    const struct cuda_operand *src, const char *mnemonic,
+		    unsigned int mach, uint64_t *value)
 {
   int64_t minv, maxv;
 
-  if (op->name == NULL || strcmp (op->name, "imm") != 0)
+  if (op->name == NULL)
+    return false;
+  if (strcmp (op->name, "f32") == 0 || strcmp (op->name, "f16") == 0)
+    {
+      unsigned int bits = 0;
+      unsigned int kind = (op->name[1] == '3') ? K_F32 : K_F16;
+
+      if (src->flags & CUDA_OPF_FLOAT)
+	return false;
+      if (!cuda_float_bits (kind, src, op->width, mnemonic, mach, &bits))
+	return false;
+      *value = bits;
+      return true;
+    }
+  if (strcmp (op->name, "imm") != 0)
     return false;
   if (src->flags & CUDA_OPF_FLOAT)
     return false;		/* a floating-point constant.  */
@@ -376,6 +391,13 @@ bw_immediate_value (const struct cuda_enc_bw_op *op,
     {
       minv = INT64_MIN;
       maxv = INT64_MAX;
+    }
+  else if (src->flags & CUDA_OPF_HEX)
+    {
+      /* The disassembler prints the field as an unsigned hexadecimal
+	 number, so that is what the source spells.  */
+      minv = 0;
+      maxv = (int64_t) bw_mask (op->width);
     }
   else
     {
@@ -492,7 +514,8 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	  }
 	  break;
 	case CUDA_OP_IMM:
-	  if (!bw_immediate_value (main, src, &value))
+	  if (!bw_immediate_value (main, src, req->mnemonic, req->mach,
+				   &value))
 	    {
 	      *why = "this immediate is not modelled by the encoder";
 	      return false;
@@ -531,6 +554,8 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	    bit = (src->flags & CUDA_OPF_REUSE) ? 1 : 0;
 	  else if (strcmp (mod->name, "inv") == 0)
 	    bit = (src->flags & CUDA_OPF_COMPLEMENT) ? 1 : 0;
+	  else if (strcmp (mod->name, "abs") == 0)
+	    bit = (src->flags & CUDA_OPF_ABSOLUTE) ? 1 : 0;
 	  else
 	    {
 	      *why = "a modifier of this operand is not modelled by the "
