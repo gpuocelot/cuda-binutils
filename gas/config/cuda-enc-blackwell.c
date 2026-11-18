@@ -492,6 +492,13 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	  *why = "this operand is not modelled by the encoder";
 	  return false;
 	}
+      /* A uniform predicate ("UP0") is the same field as a predicate
+	 one: the disassembler prints the predicate of a uniform
+	 instruction as "UPn", so the text says which value the field
+	 holds.  */
+      if ((int) src->kind == CUDA_OP_UPRED && want == CUDA_OP_PRED
+	  && tolower ((unsigned char) req->mnemonic[0]) == 'u')
+	want = CUDA_OP_UPRED;
       if ((int) src->kind != want)
 	{
 	  snprintf (bw_err, sizeof bw_err,
@@ -515,6 +522,7 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	    value = src->reg;
 	  break;
 	case CUDA_OP_PRED:
+	case CUDA_OP_UPRED:
 	  value = src->reg;
 	  break;
 	case CUDA_OP_SYSREG:
