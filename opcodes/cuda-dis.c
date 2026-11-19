@@ -1104,7 +1104,15 @@ enum cuda_hidden_field
      text does not say what those bits are and the assembler cannot
      build the word back from it.  Lossless prints them, after the
      barrier id: "BAR.SYNC.DEFER_BLOCKING 0x0, 0x0".  */
-  CUDA_HIDDEN_BAR_SYNC_IMM
+  CUDA_HIDDEN_BAR_SYNC_IMM,
+  /* The half-select of the sources of a Blackwell HFMA2 (the two bits
+     at 74..75 and the two bits at 81..82) and the "h0 or not h1" bit
+     (the bit at 86): the fields of the row of the ISA that NVIDIA's
+     text leaves out.  The text does not say what they are, so the
+     assembler cannot build the word back from it.  Lossless prints
+     them, in the place their token gives: "HFMA2 R4, -RZ, 0x0, RZ,
+     0x0, 0x0, 1.9375, 0".  */
+  CUDA_HIDDEN_BW_HFMA2
 };
 
 static bool
@@ -4009,6 +4017,14 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
     bool bar_sync_imm = (info->mach >= 100 && insn->mnemonic != NULL
 			 && strcmp (insn->mnemonic,
 				    "BAR.SYNC.DEFER_BLOCKING") == 0);
+    /* The Blackwell HFMA2 names three fields that NVIDIA's text leaves
+       out: the half-select of the two sources (the two bits at 74..75
+       and the two bits at 81..82) and the "h0 or not h1" bit (the bit
+       at 86).  They are fields of the row of the ISA, so the text has
+       to say what they hold for the assembler to build the word back;
+       -M lossless prints them, in the place their token gives.  */
+    bool hfma2_hidden = (info->mach >= 100 && insn->mnemonic != NULL
+			 && strcmp (insn->mnemonic, "HFMA2") == 0);
     /* BAR.SCAN prints its barrier and its count, then the predicate Pp
        (89..87, negated by bit 90): BAR_SCAN_{RI,IR,II} in the gv10x,
        tu10x and ga10x headers.  "BAR.SCAN 0x0, 0x420, PT" (sm_80
@@ -4239,6 +4255,24 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       if (imad_x && op->kind == CUDA_SASS_OP_PRED)
 	{
 	  imad_x_carry = (int) i;
+	  continue;
+	}
+      /* The immediate fields a Blackwell HFMA2 carries for its sources
+	 and that NVIDIA's text leaves out: the half-select of the two
+	 sources and the "h0 or not h1" bit.  They are fields of the row
+	 of the ISA, so the text has to say what they hold for the
+	 assembler to build the word back; -M lossless prints them, in
+	 the place their token gives.  */
+      if (hfma2_hidden
+	  && op->kind == CUDA_SASS_OP_IMM
+	  && op->token != CUDA_SASS_TOKEN_NONE
+	  && !cuda_token_first (insn, table->ops + insn->first_op, i)
+	  && cuda_print_hidden (info, CUDA_HIDDEN_BW_HFMA2))
+	{
+	  (*info->fprintf_func) (info->stream, "%s", printed ? ", " : " ");
+	  (*info->fprintf_func) (info->stream, "0x%x",
+				  (unsigned int) cuda_field_value (op, lw, hw));
+	  printed = 1;
 	  continue;
 	}
       if (op->token != CUDA_SASS_TOKEN_NONE && !cuda_token_first (insn, table->ops + insn->first_op, i))

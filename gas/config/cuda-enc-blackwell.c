@@ -550,10 +550,13 @@ bw_field_kind (const struct cuda_enc_bw_op *op)
 
 /* The value of an immediate field.  The plain immediate field holds an
    integer, the "f32" and "f16" fields a floating-point constant; a
-   scaled one and a sub-immediate are not modelled.  A value that does
-   not fit the field of the row is reported with the width of the
-   field: the text says what the value is, the field says how many bits
-   of the word it can hold.  */
+   scaled one and a sub-immediate are not modelled.  The "hsel" and
+   "h0nh1" fields of a Blackwell HFMA2 (the half-select of a source and
+   the "h0 or not h1" bit) hold an integer too: NVIDIA's text leaves
+   them out, so the lossless text names them and the encoder reads them
+   from it.  A value that does not fit the field of the row is reported
+   with the width of the field: the text says what the value is, the
+   field says how many bits of the word it can hold.  */
 static bool
 bw_immediate_value (const struct cuda_enc_bw_op *op,
 		    const struct cuda_operand *src, const char *mnemonic,
@@ -563,19 +566,22 @@ bw_immediate_value (const struct cuda_enc_bw_op *op,
 
   if (op->name == NULL)
     return false;
-  if (strcmp (op->name, "f32") == 0 || strcmp (op->name, "f16") == 0)
+  if (strncmp (op->name, "f32", 3) == 0 || strncmp (op->name, "f16", 3) == 0)
     {
       unsigned int bits = 0;
       unsigned int kind = (op->name[1] == '3') ? K_F32 : K_F16;
 
-      if (src->flags & CUDA_OPF_FLOAT)
-	return false;
+      /* A floating-point constant is what this field holds: the
+	 disassembler prints it as its decimal value ("1.9375"), and the
+	 source spells that value.  */
       if (!cuda_float_bits (kind, src, op->width, mnemonic, mach, &bits))
 	return false;
       *value = bits;
       return true;
     }
-  if (strcmp (op->name, "imm") != 0)
+  if (strcmp (op->name, "imm") != 0
+      && strcmp (op->name, "hsel") != 0
+      && strcmp (op->name, "h0nh1") != 0)
     return false;
   if (src->flags & CUDA_OPF_FLOAT)
     return false;		/* a floating-point constant.  */
