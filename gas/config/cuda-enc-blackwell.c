@@ -717,6 +717,49 @@ bw_fill_modifiers (const struct bw_slot *s, const struct cuda_operand *src,
   return true;
 }
 
+/* True when one of the slots of the row is a predicate, that is when the
+   encoding has a predicate of its own that the printed form can name.  */
+
+static bool
+bw_row_has_pred (const struct bw_slot *slots, unsigned int nslots)
+{
+  unsigned int i;
+
+  for (i = 0; i < nslots; i++)
+    if (slots[i].main != NULL
+	&& slots[i].main->kind == CUDA_ENC_BW_PRED)
+      return true;
+  return false;
+}
+
+/* True when the printed form names one predicate more than the row has
+   operands, and that predicate is the predicate of the instruction and
+   not an operand of the encoding.
+
+   The decoder prints the predicate of an instruction whose row has no
+   predicate field as a constant: the printed form of a Blackwell
+   LOP3.LUT ends in "!PT" and the row of that encoding has no predicate
+   operand (opcodes/cuda-dis.c prints ", !PT" when the row it selected
+   has none), so the printed form names an operand the encoding does
+   not have.  The encoding fixes the predicate: the fixed bits of the
+   row carry its value, so the row fills the word without it.
+
+   The predicate has to be PT, the value the decoder prints: a predicate
+   that is not PT is a value the encoding does not have, and the row
+   cannot fill it.  */
+
+static bool
+bw_text_pred_is_fixed (const struct bw_slot *slots, unsigned int nslots,
+		       const struct cuda_insn_request *req)
+{
+  if (req->nops == 0 || nslots + 1 != req->nops)
+    return false;
+  if (req->ops[req->nops - 1].kind != CUDA_OP_PRED
+      || req->ops[req->nops - 1].reg != 7)
+    return false;
+  return !bw_row_has_pred (slots, nslots);
+}
+
 /* Fill the word of one row from the source.  Returns false and sets
    *WHY to the reason the row does not fit the source.  */
 /* How far the encoder got with a row.  The refusal that is reported is
@@ -742,7 +785,8 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
   if (!bw_build_slots (tab, row, slots, &nslots, why))
     return false;
   *stage = BW_STAGE_COUNT;
-  if (nslots != req->nops)
+  if (nslots != req->nops
+      && !bw_text_pred_is_fixed (slots, nslots, req))
     {
       if (nslots > req->nops)
 	{
