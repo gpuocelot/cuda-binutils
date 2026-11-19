@@ -1095,7 +1095,16 @@ enum cuda_hidden_field
      them: the offset next to the register it belongs to ("[R4+UR4+
      0x0]") and the scale as the stride NVIDIA prints on the other
      architectures ("[R4.X8+UR4+0x0]").  */
-  CUDA_HIDDEN_BW_MEM
+  CUDA_HIDDEN_BW_MEM,
+  /* The second immediate of a Blackwell BAR.SYNC.DEFER_BLOCKING: the
+     IMM field at the bits 42..53 that the row of the ISA names as the
+     field of the token of the second operand (the imm of the shift 42
+     of BAR.SYNC.DEFER_BLOCKING_II_II in the sm_121a data).  NVIDIA
+     prints only the barrier id ("BAR.SYNC.DEFER_BLOCKING 0x0"), so the
+     text does not say what those bits are and the assembler cannot
+     build the word back from it.  Lossless prints them, after the
+     barrier id: "BAR.SYNC.DEFER_BLOCKING 0x0, 0x0".  */
+  CUDA_HIDDEN_BAR_SYNC_IMM
 };
 
 static bool
@@ -3991,6 +4000,15 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 
   {
     bool bar_imm = false;
+    /* The Blackwell BAR.SYNC.DEFER_BLOCKING has two immediates: the
+       barrier id, which NVIDIA prints, and the field at the bits
+       42..53, which NVIDIA leaves out ("BAR.SYNC.DEFER_BLOCKING 0x0").
+       The second one is a field of the row of the ISA, so the text has
+       to say what it holds for the assembler to build the word back;
+       -M lossless prints it.  */
+    bool bar_sync_imm = (info->mach >= 100 && insn->mnemonic != NULL
+			 && strcmp (insn->mnemonic,
+				    "BAR.SYNC.DEFER_BLOCKING") == 0);
     /* BAR.SCAN prints its barrier and its count, then the predicate Pp
        (89..87, negated by bit 90): BAR_SCAN_{RI,IR,II} in the gv10x,
        tu10x and ga10x headers.  "BAR.SCAN 0x0, 0x420, PT" (sm_80
@@ -4183,7 +4201,24 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  && !bar_scan)
 	{
 	  if (bar_imm)
-	    continue;
+	    {
+	      /* The second immediate of a BAR.SYNC.DEFER_BLOCKING is a
+		 field NVIDIA's text leaves out: the row of the ISA names
+		 it (the bits 42..53), and the text does not say what
+		 they are, so the assembler cannot build the word back
+		 from the text.  The lossless text prints the field, in
+		 the place its token gives.  */
+	      if (bar_sync_imm
+		  && cuda_print_hidden (info, CUDA_HIDDEN_BAR_SYNC_IMM))
+		{
+		  (*info->fprintf_func) (info->stream, "%s",
+					  printed ? ", " : " ");
+		  (*info->fprintf_func) (info->stream, "0x%x",
+					  (unsigned int) cuda_field_value (op, lw, hw));
+		  printed = 1;
+		}
+	      continue;
+	    }
 	  bar_imm = true;
 	}
       /* VOTE drops a destination register that is RZ: "VOTE.ANY P0, P3"

@@ -209,6 +209,40 @@ bw_format_bits (char *buf, size_t size, uint64_t lo, uint64_t hi)
     }
 }
 
+/* The bits of the fields of one operand: the bits the printed form
+   does not say what they are when it does not name that operand.  */
+static void
+bw_slot_bits (const struct bw_slot *s, uint64_t *lo, uint64_t *hi)
+{
+  const struct cuda_enc_bw_op *fields[12];
+  unsigned int n = 0, i, j;
+
+  if (s->main != NULL)
+    fields[n++] = s->main;
+  if (s->desc != NULL)
+    fields[n++] = s->desc;
+  if (s->off != NULL)
+    fields[n++] = s->off;
+  if (s->cbank != NULL)
+    fields[n++] = s->cbank;
+  if (s->branch_lo != NULL)
+    fields[n++] = s->branch_lo;
+  if (s->branch_hi != NULL)
+    fields[n++] = s->branch_hi;
+  for (j = 0; j < s->nmods && n < 12; j++)
+    fields[n++] = s->mods[j];
+  *lo = 0;
+  *hi = 0;
+  for (i = 0; i < n; i++)
+    {
+      uint64_t mlo, mhi;
+
+      bw_op_bits (fields[i], &mlo, &mhi);
+      *lo |= mlo;
+      *hi |= mhi;
+    }
+}
+
 /* The bits of the word that neither the fixed bits nor a field of the
    row describes.  These are the bits the printed form does not name.  */
 static void
@@ -516,11 +550,14 @@ bw_field_kind (const struct cuda_enc_bw_op *op)
 
 /* The value of an immediate field.  The plain immediate field holds an
    integer, the "f32" and "f16" fields a floating-point constant; a
-   scaled one and a sub-immediate are not modelled.  */
+   scaled one and a sub-immediate are not modelled.  A value that does
+   not fit the field of the row is reported with the width of the
+   field: the text says what the value is, the field says how many bits
+   of the word it can hold.  */
 static bool
 bw_immediate_value (const struct cuda_enc_bw_op *op,
 		    const struct cuda_operand *src, const char *mnemonic,
-		    unsigned int mach, uint64_t *value)
+		    unsigned int mach, uint64_t *value, const char **why)
 {
   int64_t minv, maxv;
 
@@ -560,7 +597,14 @@ bw_immediate_value (const struct cuda_enc_bw_op *op,
       maxv = ((int64_t) 1 << (op->width - 1)) - 1;
     }
   if (src->imm < minv || src->imm > maxv)
-    return false;
+    {
+      snprintf (bw_err, sizeof bw_err,
+		"the value 0x%llx of the immediate of `%s' does not fit the "
+		"%u-bit field of this encoding",
+		(unsigned long long) src->imm, mnemonic, op->width);
+      *why = bw_err;
+      return false;
+    }
   *value = (uint64_t) src->imm;
   return true;
 }
@@ -695,10 +739,36 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
   if (nslots != req->nops)
     {
       if (nslots > req->nops)
-	snprintf (bw_err, sizeof bw_err,
-		  "the printed form of `%s' does not name the operand %u of "
-		  "this encoding: the text does not say what its bits are; "
-		  "refusing to guess", req->mnemonic, req->nops + 1);
+	{
+	  /* The text names fewer operands than the row has: the bits
+	     of the operands it does not name are the ones the text
+	     does not say what they are.  The diagnostic names them.  */
+	  char bits[256];
+	  uint64_t blo = 0, bhi = 0;
+
+	  for (i = req->nops; i < nslots; i++)
+	    {
+	      uint64_t slo, shi;
+
+	      bw_slot_bits (&slots[i], &slo, &shi);
+	      blo |= slo;
+	      bhi |= shi;
+	    }
+	  if (blo == 0 && bhi == 0)
+	    snprintf (bw_err, sizeof bw_err,
+		      "the printed form of `%s' does not name the operand %u "
+		      "of this encoding: the text does not say what its bits "
+		      "are; refusing to guess", req->mnemonic, req->nops + 1);
+	  else
+	    {
+	      bw_format_bits (bits, sizeof bits, blo, bhi);
+	      snprintf (bw_err, sizeof bw_err,
+			"the printed form of `%s' does not name the operand %u "
+			"of this encoding: the text does not say what the bits "
+			"%s are; refusing to guess", req->mnemonic,
+			req->nops + 1, bits);
+	    }
+	}
       else
 	snprintf (bw_err, sizeof bw_err,
 		  "the printed form of `%s' names %u operand(s) but this "
@@ -1138,10 +1208,12 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	      value = sr;
 	      break;
 	    }
+	  *why = NULL;
 	  if (!bw_immediate_value (main, src, req->mnemonic, req->mach,
-				   &value))
+				   &value, why))
 	    {
-	      *why = "this immediate is not modelled by the encoder";
+	      if (*why == NULL)
+		*why = "this immediate is not modelled by the encoder";
 	      return false;
 	    }
 	  break;
