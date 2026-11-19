@@ -3514,6 +3514,13 @@ const struct cuda_enc_bw_op cuda_enc_bw_sm100a_ops[] = {
   { 8, 71, 64, 3, 6, 0, 255, "Rb" },
   { 1, 75, 75, 8, 6, 1, 255, "neg" },
   { 1, 124, 124, 8, 6, 2, 255, "reuse" },
+  { 3, 14, 12, 1, 0, 0, 255, "Pp" },
+  { 8, 23, 16, 4, 1, 0, 255, "URd" },
+  { 8, 31, 24, 4, 2, 0, 255, "URa" },
+  { 1, 72, 72, 8, 2, 1, 255, "neg" },
+  { 8, 39, 32, 4, 3, 0, 255, "URa" },
+  { 1, 63, 63, 8, 3, 1, 255, "neg" },
+  { 5, 79, 75, 5, 4, 0, 255, "imm" },
 };
 
 static const char cuda_enc_bw_sm100a_strings[] =
@@ -23200,6 +23207,7 @@ const struct cuda_enc_bw_insn cuda_enc_bw_sm100a_insns[] = {
   { 0xfae, 1, 7, 3453, 3, 166797, 0x7faeULL, 0x7faeULL, 0x181000ULL, 0x181000ULL },
   { 0x210, 0, 13, 3485, 1, 1214, 0x210ULL, 0x210ULL, 0x781e000ULL, 0x781e000ULL },
   { 0x810, 0, 11, 3498, 1, 1214, 0x810ULL, 0x810ULL, 0x781e000ULL, 0x781e000ULL },
+  { 0x291, 1, 7, 3509, 1, 2730, 0x291ULL, 0x291ULL, 0x78e00ffULL, 0x78e00ffULL },
 };
 
 const struct cuda_enc_bw_mod cuda_enc_bw_sm100a_mods[] = {
@@ -23265,6 +23273,7 @@ const struct cuda_enc_bw_mod cuda_enc_bw_sm100a_mods[] = {
   { 18772, 0x0ULL, 0x0ULL },
   { 18879, 0x0ULL, 0x0ULL },
   { 18880, 0x0ULL, 0x0ULL },
+  { 18881, 0x8000ULL, 0x10000ULL },
 };
 
 const struct cuda_enc_bw_table cuda_enc_bw_sm100a = {
@@ -26780,6 +26789,13 @@ const struct cuda_enc_bw_op cuda_enc_bw_sm103a_ops[] = {
   { 8, 71, 64, 3, 6, 0, 255, "Rb" },
   { 1, 75, 75, 8, 6, 1, 255, "neg" },
   { 1, 124, 124, 8, 6, 2, 255, "reuse" },
+  { 3, 14, 12, 1, 0, 0, 255, "Pp" },
+  { 8, 23, 16, 4, 1, 0, 255, "URd" },
+  { 8, 31, 24, 4, 2, 0, 255, "URa" },
+  { 1, 72, 72, 8, 2, 1, 255, "neg" },
+  { 8, 39, 32, 4, 3, 0, 255, "URa" },
+  { 1, 63, 63, 8, 3, 1, 255, "neg" },
+  { 5, 79, 75, 5, 4, 0, 255, "imm" },
 };
 
 static const char cuda_enc_bw_sm103a_strings[] =
@@ -46473,6 +46489,7 @@ const struct cuda_enc_bw_insn cuda_enc_bw_sm103a_insns[] = {
   { 0xfae, 1, 7, 3447, 3, 166797, 0x7faeULL, 0x7faeULL, 0x181000ULL, 0x181000ULL },
   { 0x210, 0, 13, 3479, 1, 1214, 0x210ULL, 0x210ULL, 0x781e000ULL, 0x781e000ULL },
   { 0x810, 0, 11, 3492, 1, 1214, 0x810ULL, 0x810ULL, 0x781e000ULL, 0x781e000ULL },
+  { 0x291, 1, 7, 3503, 1, 2730, 0x291ULL, 0x291ULL, 0x78e00ffULL, 0x78e00ffULL },
 };
 
 const struct cuda_enc_bw_mod cuda_enc_bw_sm103a_mods[] = {
@@ -46538,6 +46555,7 @@ const struct cuda_enc_bw_mod cuda_enc_bw_sm103a_mods[] = {
   { 18779, 0x0ULL, 0x0ULL },
   { 18886, 0x0ULL, 0x0ULL },
   { 18887, 0x0ULL, 0x0ULL },
+  { 18888, 0x8000ULL, 0x10000ULL },
 };
 
 const struct cuda_enc_bw_table cuda_enc_bw_sm103a = {
@@ -50042,6 +50060,13 @@ const struct cuda_enc_bw_op cuda_enc_bw_sm120_ops[] = {
   { 32, 63, 32, 5, 3, 0, 255, "imm" },
   { 8, 71, 64, 3, 4, 0, 255, "Rb" },
   { 1, 124, 124, 8, 4, 1, 255, "reuse" },
+  { 3, 14, 12, 1, 0, 0, 255, "Pp" },
+  { 8, 23, 16, 4, 1, 0, 255, "URd" },
+  { 8, 31, 24, 4, 2, 0, 255, "URa" },
+  { 1, 72, 72, 8, 2, 1, 255, "neg" },
+  { 8, 39, 32, 4, 3, 0, 255, "URa" },
+  { 1, 63, 63, 8, 3, 1, 255, "neg" },
+  { 5, 79, 75, 5, 4, 0, 255, "imm" },
 };
 
 static const char cuda_enc_bw_sm120_strings[] =
@@ -77673,6 +77698,7 @@ const struct cuda_enc_bw_insn cuda_enc_bw_sm120_insns[] = {
   { 0x810, 0, 12, 3461, 1, 3997, 0x810ULL, 0x810ULL, 0x7f1e000ULL, 0x7f1e000ULL },
   { 0x810, 0, 12, 3473, 1, 3997, 0x810ULL, 0x810ULL, 0x781e000ULL, 0x781e000ULL },
   { 0x824, 0, 7, 3485, 1, 179977, 0x824ULL, 0x824ULL, 0x78e0000ULL, 0x78e0000ULL },
+  { 0x291, 1, 7, 3492, 1, 13338, 0x291ULL, 0x291ULL, 0x78e00ffULL, 0x78e00ffULL },
 };
 
 const struct cuda_enc_bw_mod cuda_enc_bw_sm120_mods[] = {
@@ -77759,6 +77785,7 @@ const struct cuda_enc_bw_mod cuda_enc_bw_sm120_mods[] = {
   { 26756, 0x0ULL, 0x0ULL },
   { 26757, 0x0ULL, 0x0ULL },
   { 26758, 0x0ULL, 0x0ULL },
+  { 26759, 0x8000ULL, 0x10000ULL },
 };
 
 const struct cuda_enc_bw_table cuda_enc_bw_sm120 = {
