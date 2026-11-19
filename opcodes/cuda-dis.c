@@ -1076,7 +1076,16 @@ enum cuda_hidden_field
   CUDA_HIDDEN_BW_PRED,
   /* MOV_INDEXEDRF_RD (0xc78), printed as a plain MOV.  Lossless:
      MOV.INDEXEDRF.  */
-  CUDA_HIDDEN_MOV_INDEXEDRF
+  CUDA_HIDDEN_MOV_INDEXEDRF,
+  /* The descriptor register of the address of a Blackwell LDCU: the
+     DESCRIPTOR field at the bits 24..31 of the row ("sub_ur1" in the
+     ISA data).  NVIDIA prints neither the register nor the bits it
+     holds ("LDCU.64 UR4, c[0x0][0x358]" for a word whose bits 24..31
+     hold the zero uniform register), so the text does not say what
+     those bits are and the assembler cannot build the word back from
+     it.  Lossless prints the register of the row, before the address
+     it belongs to: "LDCU.64 UR4, URZ, c[0x0][0x358]".  */
+  CUDA_HIDDEN_LDCU_UR
 };
 
 static bool
@@ -2074,6 +2083,34 @@ cuda_print_const_form (disassemble_info *info,
 	    }
       if (have)
 	(*info->fprintf_func) (info->stream, " UR%u, ", urd);
+      /* The descriptor register of the address.  NVIDIA's text leaves it
+	 out ("LDCU.64 UR4, c[0x0][0x358]" for a word whose bits 24..31
+	 hold the zero uniform register), so the text does not say what
+	 those bits are and the assembler cannot build the word back from
+	 it.  The register is the field the row names (the DESCRIPTOR
+	 field at the bits 24..31 of the LDCU rows), so the value is the
+	 one of the row the decoder selected, and it is printed only
+	 under -M lossless: the default text is NVIDIA's text.  */
+      if (strcmp (m, "LDCU") == 0
+	  && cuda_print_hidden (info, CUDA_HIDDEN_LDCU_UR))
+	for (k = 0; k < insn->nops; k++)
+	  if (ops[k].kind == CUDA_SASS_OP_DESCRIPTOR)
+	    {
+	      unsigned int v
+		= (unsigned int) cuda_field_value (&ops[k], lw, hw);
+	      /* The separator of the first operand of the text.  */
+	      const char *sep = have ? "" : " ";
+
+	      /* The zero uniform register is the all-ones value of the
+		 field, the way the printer of a uniform register spells
+		 it.  */
+	      if (ops[k].width < 32
+		  && v == (1U << ops[k].width) - 1)
+		(*info->fprintf_func) (info->stream, "%sURZ, ", sep);
+	      else
+		(*info->fprintf_func) (info->stream, "%sUR%u, ", sep, v);
+	      break;
+	    }
       cuda_print_cbank (info, bank, offset, -1);
       return true;
     }
