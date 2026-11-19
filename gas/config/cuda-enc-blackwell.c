@@ -565,6 +565,108 @@ bw_immediate_value (const struct cuda_enc_bw_op *op,
   return true;
 }
 
+/* The modifiers of the token: the ".reuse", the "-R", the "!" and the
+   scale of an address, the four things the printed form spells on an
+   operand.  They are the fields of the modifier of the token, and the
+   value of each one comes from the source.  Returns false and sets WHY
+   when a modifier is not modelled, or when the source spells one the row
+   has no field for.  */
+
+static bool
+bw_fill_modifiers (const struct bw_slot *s, const struct cuda_operand *src,
+		   int want, uint64_t sr_hi, struct bw_word *w,
+		   const char **why)
+{
+  unsigned int j;
+
+  for (j = 0; j < s->nmods; j++)
+    {
+      const struct cuda_enc_bw_op *mod = s->mods[j];
+      uint64_t bit = 0;
+
+      if (mod->name == NULL)
+	{
+	  *why = "a modifier of this operand is not modelled by the "
+		 "encoder";
+	  return false;
+	}
+      if (strcmp (mod->name, "neg") == 0)
+	bit = (want == CUDA_OP_PRED)
+	      ? ((src->flags & CUDA_OPF_COMPLEMENT) ? 1 : 0)
+	      : ((src->flags & CUDA_OPF_NEGATE) ? 1 : 0);
+      else if (strcmp (mod->name, "reuse") == 0)
+	bit = (src->flags & CUDA_OPF_REUSE) ? 1 : 0;
+      else if (strcmp (mod->name, "inv") == 0)
+	bit = (src->flags & CUDA_OPF_COMPLEMENT) ? 1 : 0;
+      else if (strcmp (mod->name, "abs") == 0)
+	bit = (src->flags & CUDA_OPF_ABSOLUTE) ? 1 : 0;
+      else if (strcmp (mod->name, "sysreg_hi1") == 0)
+	/* The high bit of the special register number, which the
+	   field of the token does not hold.  */
+	bit = sr_hi;
+      else if (strcmp (mod->name, "addr_scale") == 0)
+	/* The scale of a shared-memory address: the source spells it
+	   ("[R4.X8]"), the field holds the stride of NVIDIA's header
+	   (X1 0, X4 1, X8 2, X16 3).  */
+	bit = (src->flags & CUDA_OPF_SCALE_X4) ? 1
+	      : (src->flags & CUDA_OPF_SCALE_X8) ? 2
+	      : (src->flags & CUDA_OPF_SCALE_X16) ? 3 : 0;
+      else
+	{
+	  *why = "a modifier of this operand is not modelled by the "
+		 "encoder";
+	  return false;
+	}
+      bw_put_field (mod, w, bit);
+    }
+  /* A modifier the source spells but the row has no field for.  */
+  if (src->flags & CUDA_OPF_REUSE)
+    {
+      bool have = false;
+
+      for (j = 0; j < s->nmods; j++)
+	if (s->mods[j]->name != NULL
+	    && strcmp (s->mods[j]->name, "reuse") == 0)
+	  have = true;
+      if (!have)
+	{
+	  *why = "the `.reuse' of this operand has no field in this row";
+	  return false;
+	}
+    }
+  if ((src->flags & CUDA_OPF_NEGATE) && want != CUDA_OP_PRED)
+    {
+      bool have = false;
+
+      for (j = 0; j < s->nmods; j++)
+	if (s->mods[j]->name != NULL
+	    && strcmp (s->mods[j]->name, "neg") == 0)
+	  have = true;
+      if (!have)
+	{
+	  *why = "the negation of this operand has no field in this row";
+	  return false;
+	}
+    }
+  /* The scale of an address: the source spells it, the row has to have
+     a field for it.  */
+  if (src->flags & (CUDA_OPF_SCALE_X4 | CUDA_OPF_SCALE_X8 | CUDA_OPF_SCALE_X16))
+    {
+      bool have = false;
+
+      for (j = 0; j < s->nmods; j++)
+	if (s->mods[j]->name != NULL
+	    && strcmp (s->mods[j]->name, "addr_scale") == 0)
+	  have = true;
+      if (!have)
+	{
+	  *why = "the scale of this operand has no field in this row";
+	  return false;
+	}
+    }
+  return true;
+}
+
 /* Fill the word of one row from the source.  Returns false and sets
    *WHY to the reason the row does not fit the source.  */
 /* How far the encoder got with a row.  The refusal that is reported is
@@ -583,7 +685,7 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	     const char **why, int *stage)
 {
   struct bw_slot slots[BW_MAX_SLOTS];
-  unsigned int nslots = 0, i, j;
+  unsigned int nslots = 0, i;
   uint64_t ulo, uhi;
 
   *stage = BW_STAGE_LAYOUT;
@@ -809,6 +911,144 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	  bw_put_field (s->off, w, (uint64_t) src->imm);
 	  continue;
 	}
+      if (src->kind == CUDA_OP_MEM)
+	{
+	  /* The address of a Blackwell shared-memory instruction (an LDS or
+	     an STS): the base register, the offset register (the uniform
+	     register of the address), the offset immediate and the address
+	     scale.  The row names the fields; the text names the values.
+	     The value of a field comes from the printed operand or from
+	     the fixed bits of this row, never from the field of another
+	     row: a field this row does not have is not invented, and a
+	     value the text does not name is not guessed.  */
+	  const struct cuda_enc_bw_op *base = NULL, *ureg = NULL;
+	  const struct cuda_enc_bw_op *scale = NULL;
+	  unsigned int k;
+
+	  for (k = 0; k < s->nmods; k++)
+	    if (s->mods[k]->name != NULL
+		&& strcmp (s->mods[k]->name, "addr_scale") == 0)
+	      {
+		scale = s->mods[k];
+		break;
+	      }
+	  /* The address of a Blackwell instruction is the only operand that
+	     has a descriptor register or an address scale.  */
+	  if (s->desc == NULL && scale == NULL)
+	    {
+	      *why = "this operand is not the address of this encoding";
+	      return false;
+	    }
+	  if (s->main != NULL && s->main->kind == CUDA_ENC_BW_GPR)
+	    base = s->main;
+	  else if (s->main != NULL && s->main->kind == CUDA_ENC_BW_DESCRIPTOR)
+	    ureg = s->main;
+	  else if (s->main != NULL)
+	    {
+	      *why = "this encoding has a field of the address that the "
+		     "encoder does not fill";
+	      return false;
+	    }
+	  if (s->desc != NULL)
+	    {
+	      if (ureg != NULL)
+		{
+		  *why = "this encoding has two offset registers";
+		  return false;
+		}
+	      ureg = s->desc;
+	    }
+	  /* What the source names.  */
+	  {
+	    bool text_base = !(src->flags & CUDA_OPF_UNIFORM)
+			     && src->reg != ~0U;
+	    bool text_ur = (src->flags & CUDA_OPF_UREG_INDEX) != 0;
+	    bool text_ur_base = (src->flags & CUDA_OPF_UNIFORM) != 0;
+
+	    if (base != NULL)
+	      {
+		if (!text_base)
+		  {
+		    *why = "the address of this encoding has a base register "
+			   "that the source does not name";
+		    return false;
+		  }
+		if (src->reg & ~bw_mask (base->width))
+		  {
+		    *why = "the base register does not fit the field the row "
+			   "has for it";
+		    return false;
+		  }
+		bw_put_field (base, w,
+			      (src->flags & CUDA_OPF_ZERO)
+			      ? bw_mask (base->width) : src->reg);
+	      }
+	    else if (text_base)
+	      {
+		*why = "the source names a base register that this encoding "
+		       "does not have";
+		return false;
+	      }
+	    if (ureg != NULL)
+	      {
+		unsigned int v;
+
+		if (base != NULL)
+		  {
+		    /* The address is a base register and an offset
+		       register: "[R4+UR4]".  */
+		    if (!text_ur)
+		      {
+			*why = "the address of this encoding has an offset "
+			       "register that the source does not name";
+			return false;
+		      }
+		    v = src->ureg;
+		  }
+		else
+		  {
+		    /* The address is the offset register alone: "[UR4]".  */
+		    if (!text_ur_base)
+		      {
+			*why = "the address of this encoding is an offset "
+			       "register that the source does not name";
+			return false;
+		      }
+		    v = src->reg;
+		  }
+		if (v > bw_mask (ureg->width))
+		  {
+		    *why = "the offset register does not fit the field the "
+			   "row has for it";
+		    return false;
+		  }
+		bw_put_field (ureg, w, v);
+	      }
+	    else if (text_ur || text_ur_base)
+	      {
+		*why = "the source names an offset register that this encoding "
+		       "does not have";
+		return false;
+	      }
+	  }
+	  /* The offset immediate: the field of the row, and the value the
+	     text spells.  A text that spells no offset means the offset
+	     is zero, and the zero is the value of the field.  */
+	  if (s->off != NULL)
+	    bw_put_field (s->off, w,
+			  (uint64_t) src->imm & bw_mask (s->off->width));
+	  else if (src->imm != 0)
+	    {
+	      *why = "the offset of this address has no field in this row";
+	      return false;
+	    }
+	  /* The scale of the address and the other modifiers of the
+	     token.  */
+	  *stage = BW_STAGE_VALUE;
+	  if (!bw_fill_modifiers (s, src, CUDA_OP_GPR, 0, w, why))
+	    return false;
+	  continue;
+	}
       /* A uniform predicate ("UP0") is the same field as a predicate
 	 one: the disassembler prints the predicate of a uniform
 	 instruction as "UPn", so the text says which value the field
@@ -914,68 +1154,8 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
       /* The modifiers of the token: the ".reuse", the "-R" and the "!"
 	 the printed form spells on the operand.  */
       *stage = BW_STAGE_VALUE;
-      for (j = 0; j < s->nmods; j++)
-	{
-	  const struct cuda_enc_bw_op *mod = s->mods[j];
-	  uint64_t bit = 0;
-
-	  if (mod->name == NULL)
-	    {
-	      *why = "a modifier of this operand is not modelled by the "
-		     "encoder";
-	      return false;
-	    }
-	  if (strcmp (mod->name, "neg") == 0)
-	    bit = (want == CUDA_OP_PRED)
-		  ? ((src->flags & CUDA_OPF_COMPLEMENT) ? 1 : 0)
-		  : ((src->flags & CUDA_OPF_NEGATE) ? 1 : 0);
-	  else if (strcmp (mod->name, "reuse") == 0)
-	    bit = (src->flags & CUDA_OPF_REUSE) ? 1 : 0;
-	  else if (strcmp (mod->name, "inv") == 0)
-	    bit = (src->flags & CUDA_OPF_COMPLEMENT) ? 1 : 0;
-	  else if (strcmp (mod->name, "abs") == 0)
-	    bit = (src->flags & CUDA_OPF_ABSOLUTE) ? 1 : 0;
-	  else if (strcmp (mod->name, "sysreg_hi1") == 0)
-	    /* The high bit of the special register number, which the
-	       field of the token does not hold.  */
-	    bit = sr_hi;
-	  else
-	    {
-	      *why = "a modifier of this operand is not modelled by the "
-		     "encoder";
-	      return false;
-	    }
-	  bw_put_field (mod, w, bit);
-	}
-      /* A modifier the source spells but the row has no field for.  */
-      if (src->flags & CUDA_OPF_REUSE)
-	{
-	  bool have = false;
-
-	  for (j = 0; j < s->nmods; j++)
-	    if (s->mods[j]->name != NULL
-		&& strcmp (s->mods[j]->name, "reuse") == 0)
-	      have = true;
-	  if (!have)
-	    {
-	      *why = "the `.reuse' of this operand has no field in this row";
-	      return false;
-	    }
-	}
-      if ((src->flags & CUDA_OPF_NEGATE) && want != CUDA_OP_PRED)
-	{
-	  bool have = false;
-
-	  for (j = 0; j < s->nmods; j++)
-	    if (s->mods[j]->name != NULL
-		&& strcmp (s->mods[j]->name, "neg") == 0)
-	      have = true;
-	  if (!have)
-	    {
-	      *why = "the negation of this operand has no field in this row";
-	      return false;
-	    }
-	}
+      if (!bw_fill_modifiers (s, src, want, sr_hi, w, why))
+	return false;
     }
 
   /* The bits the printed form does not name.  */

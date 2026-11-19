@@ -1085,7 +1085,17 @@ enum cuda_hidden_field
      those bits are and the assembler cannot build the word back from
      it.  Lossless prints the register of the row, before the address
      it belongs to: "LDCU.64 UR4, URZ, c[0x0][0x358]".  */
-  CUDA_HIDDEN_LDCU_UR
+  CUDA_HIDDEN_LDCU_UR,
+  /* The offset immediate and the address scale of the address of a
+     Blackwell LDS or STS: the IMM field at the bits 40..63 and the
+     MODIFIER field at the bits 78..79 that the rows name "addr_scale".
+     NVIDIA prints neither of them ("LDS R4, [R4+UR4]"), and neither
+     does the decoder, so the text does not say what those bits are and
+     the assembler cannot build the word back from it.  Lossless prints
+     them: the offset next to the register it belongs to ("[R4+UR4+
+     0x0]") and the scale as the stride NVIDIA prints on the other
+     architectures ("[R4.X8+UR4+0x0]").  */
+  CUDA_HIDDEN_BW_MEM
 };
 
 static bool
@@ -1147,6 +1157,31 @@ cuda_mem_stride_suffix (const struct cuda_sass_insn *insn,
   return "";
 }
 
+/* The address scale of a Blackwell shared-memory address: the field the
+   rows name "addr_scale" (the bits 78..79, the stride of NVIDIA's
+   header: X1 0, X4 1, X8 2, X16 3).  The rows of the other
+   architectures name the same field "stride", and the printer of the
+   stride prints it; the Blackwell rows hide it, and the lossless text
+   prints it.  Returns false when the row has no such field.  */
+
+static bool
+cuda_bw_addr_scale (const struct cuda_sass_insn *insn,
+		    const struct cuda_sass_operand *ops,
+		    unsigned long long lw, unsigned long long hw,
+		    unsigned int *value)
+{
+  unsigned int j;
+
+  for (j = 0; j < insn->nops; j++)
+    if (ops[j].kind == CUDA_SASS_OP_MODIFIER
+	&& cuda_name_is (&ops[j], "addr_scale"))
+      {
+	*value = (unsigned int) cuda_field_value (&ops[j], lw, hw) & 3;
+	return true;
+      }
+  return false;
+}
+
 /* A composite memory operand is a single token holding the descriptor
    register selector, the base register and the offset: NVIDIA prints it as
    desc[URn][Rk.64+off].  */
@@ -1206,20 +1241,39 @@ cuda_print_descriptor_token (disassemble_info *info,
       || strncmp (insn->mnemonic, "LDL", 3) == 0
       || strncmp (insn->mnemonic, "STL", 3) == 0)
     {
+      /* The offset immediate and the address scale of a Blackwell
+	 address are hidden: the row names them (the IMM field at the bits
+	 40..63 and the MODIFIER field at the bits 78..79 that the rows
+	 name "addr_scale"), NVIDIA's text does not print them, and the
+	 decoder does not either.  The text therefore says nothing about
+	 those bits, and the assembler cannot build the word back from
+	 it.  The lossless text prints them: the offset next to the
+	 register it belongs to and the scale as the stride the other
+	 architectures print.  The default text is NVIDIA's text and does
+	 not change.  */
+      unsigned int scale = 0;
+      bool have_scale = cuda_bw_addr_scale (insn, ops, lw, hw, &scale);
+      bool lossless = have_scale
+		      && cuda_print_hidden (info, CUDA_HIDDEN_BW_MEM);
+      const char *suffix = "";
+
+      if (lossless && scale != 0)
+	suffix = (scale == 1) ? ".X4" : (scale == 2) ? ".X8" : ".X16";
       /* A URZ part is not printed, nor is a zero offset.  */
       if (have_ur && ur_is_z)
 	have_ur = false;
       if (!have_reg)
 	{
 	  /* An address without a base register is the offset alone.  */
-	  if (have_off && off != 0)
+	  if (have_off && (off != 0 || lossless))
 	    (*info->fprintf_func) (info->stream, "[0x%x]", off);
 	  return;
 	}
       (*info->fprintf_func) (info->stream, "[");
       if (reg != 0xff)
 	(*info->fprintf_func) (info->stream, "R%u%s", reg,
-			       cuda_mem_stride_suffix (insn, ops, lw, hw));
+			       lossless ? suffix
+					: cuda_mem_stride_suffix (insn, ops, lw, hw));
       else if (!have_ur)
 	/* Without a uniform register the zero base register is part of
 	   the address ("LDS R2, [RZ]"); with one the address is the
@@ -1233,7 +1287,7 @@ cuda_print_descriptor_token (disassemble_info *info,
 	 corpus, and no offset with the sign bit set is printed unsigned
 	 next to a base register); an absolute address is not
 	 ("LDL.128 R4, [0xffffc0]", 14860 LDL/STL words).  */
-      if (have_off && off != 0)
+      if (have_off && (off != 0 || lossless))
 	{
 	  if ((reg != 0xff || have_ur)
 	      && (off & cuda_offset_sign_bit (off_width)) != 0)
