@@ -269,7 +269,19 @@ bw_build_slots (const struct cuda_enc_bw_table *tab,
       unsigned int token = op->token;
 
       if (guard_token >= 0 && token == (unsigned int) guard_token)
-	continue;			/* the guard.  */
+	{
+	  /* The token of the guard is the token of the guard: a field
+	     that shares it is not an operand of the row, and the row
+	     would drop it silently.  The row is not one this encoder
+	     can fill from the text, so it is not usable.  */
+	  if (op->kind != CUDA_ENC_BW_GUARD)
+	    {
+	      *why = "this encoding puts a field in the token of the "
+		     "guard, so the encoder cannot fill it from the text";
+	      return false;
+	    }
+	  continue;			/* the guard.  */
+	}
       if (op->kind == CUDA_ENC_BW_IMPLICIT)
 	continue;			/* not an operand.  */
       /* The two fields of a branch displacement are one operand: the
@@ -559,7 +571,7 @@ bw_immediate_value (const struct cuda_enc_bw_op *op,
 
 static bool
 bw_fill_row (const struct cuda_enc_bw_table *tab,
-	     const struct cuda_enc_bw_insn *row, const char *mnemonic,
+	     const struct cuda_enc_bw_insn *row,
 	     const struct cuda_insn_request *req, struct bw_word *w,
 	     const char **why, int *stage)
 {
@@ -691,16 +703,20 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 		     "has for it";
 	      return false;
 	    }
-	  /* The offset is 15 bits wide for an LDCU and 14 bits wide
-	     otherwise (opcodes/cuda-dis.c: cuda_cbank_offset and
-	     cuda_cbank_offset_ldcu).  */
-	  offw = (strcmp (mnemonic, "LDCU") == 0) ? 15 : 14;
-	  if (f->width != offw + 7)
+	  /* The offset is as wide as the field of the row leaves room
+	     for: the field holds the offset in 4-byte units and the
+	     bank above it (opcodes/cuda-dis.c: cuda_cbank_offset and
+	     cuda_cbank_offset_ldcu).  The width comes from the row, not
+	     from the mnemonic: two encodings of the same mnemonic have
+	     fields of different widths, and the width of the field is
+	     what says which one this is.  */
+	  if (f->width < 7)
 	    {
 	      *why = "the constant bank of this encoding has a layout the "
 		     "encoder does not model";
 	      return false;
 	    }
+	  offw = f->width - 7;
 	  if (src->imm < 0 || (src->imm & 3) != 0)
 	    {
 	      snprintf (bw_err, sizeof bw_err,
@@ -733,7 +749,16 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	  /* The index register, when the encoding has one.  The
 	     disassembler prints the offset alone when the index
 	     register is the zero one, so an address without a register
-	     means the zero register.  */
+	     means the zero register.  A slot whose main field is
+	     something else is a field this branch does not fill, and a
+	     row with a field the encoder does not fill is not one it
+	     can build from the text.  */
+	  if (s->main != NULL && s->main->kind != CUDA_ENC_BW_GPR)
+	    {
+	      *why = "this encoding has a field of the address that the "
+		     "encoder does not fill";
+	      return false;
+	    }
 	  if (s->main != NULL && s->main->kind == CUDA_ENC_BW_GPR)
 	    {
 	      unsigned int reg = (src->reg == ~0U) ? 0xff : src->reg;
@@ -1131,7 +1156,7 @@ cuda_encode_insn_blackwell (const struct cuda_insn_request *req,
 
       if (strcasecmp (name, req->mnemonic) != 0)
 	continue;
-      if (!bw_fill_row (tab, row, name, req, &cur, &row_why, &row_stage))
+      if (!bw_fill_row (tab, row, req, &cur, &row_why, &row_stage))
 	{
 	  if (row_why != NULL && row_stage >= best_stage)
 	    {
