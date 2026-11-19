@@ -764,6 +764,12 @@ bw_fill_row (const struct cuda_enc_bw_table *tab,
 	  int64_t target = src->imm;
 	  int64_t delta, count;
 
+	  /* The value of the target is what the row cannot take: the
+	     diagnostic of a target the encoding does not hold says more
+	     about the text than the diagnostic of a row whose field the
+	     encoder does not read at all, and it has to be the one that
+	     is reported.  */
+	  *stage = BW_STAGE_VALUE;
 	  if (src->kind != CUDA_OP_IMM)
 	    {
 	      *why = "the target of a branch is not an immediate";
