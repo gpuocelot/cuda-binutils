@@ -496,6 +496,13 @@ bw_field_kind (const struct cuda_enc_bw_op *op)
       return CUDA_OP_GPR;
     case CUDA_ENC_BW_UGPR:
       return CUDA_OP_UGPR;
+    /* The descriptor register of an address is a uniform register: the
+       row of an LDCU names it as a field of its own (the generator
+       gives the field a token of its own, see
+       nvbinutils/tools/gen_cuda_enc_blackwell.py), and the printed form
+       names it as an operand of its own.  */
+    case CUDA_ENC_BW_DESCRIPTOR:
+      return CUDA_OP_UGPR;
     case CUDA_ENC_BW_IMM:
       return CUDA_OP_IMM;
     case CUDA_ENC_BW_PRED:
