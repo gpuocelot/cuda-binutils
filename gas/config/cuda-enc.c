@@ -1827,9 +1827,14 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	  cbank_hi |= m_hi;
 	  continue;
 	}
+      /* A barrier name the printer writes as a number ("B2R R4, 0x0",
+	 "R2B 0xf, RZ") is an ordinary immediate operand in the source,
+	 and the row's field is that name.  Every Volta+ architecture
+	 prints it that way (the corpus of sm_70..sm_90 shows the number
+	 on every B2R and R2B), so the row's field takes it on every
+	 architecture, not only on sm_90.  */
       if (!operand_matches (grp->kind, op)
 	  && !(grp->kind == K_BAR && op->kind == CUDA_OP_IMM
-	       && req->mach == 90
 	       && cuda_bar_is_name (insn, fields, grp))
 	  && !(grp->kind == K_IMM && op->kind == CUDA_OP_SYMBOL
 	       && (insn->flags & CUDA_ENC_F_BRANCH)))
