@@ -1884,16 +1884,33 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	{
 	  /* A field the header names UP* holds a uniform predicate: a
 	     "P1" is not one (BRA_UNIFORM_PRED's UPq took "BRA P1, ...").  */
-	  for (i = 0; i < grp->nf; i++)
-	    {
-	      const struct cuda_enc_field *f
-		= &fields[insn->first_field + grp->fidx[i]];
+	  {
+	    bool uniform_field = false;
 
-	      if (f->kind == K_PRED && f->name != NULL
-		  && strncmp (f->name, "UP", 2) == 0
-		  && op->kind != CUDA_OP_UPRED)
-		return false;
-	    }
+	    for (i = 0; i < grp->nf; i++)
+	      {
+		const struct cuda_enc_field *f
+		  = &fields[insn->first_field + grp->fidx[i]];
+
+		if (f->kind == K_PRED && f->name != NULL
+		    && strncmp (f->name, "UP", 2) == 0)
+		  {
+		    if (op->kind != CUDA_OP_UPRED)
+		      return false;
+		    uniform_field = true;
+		  }
+	      }
+	    /* A uniform predicate ("UP1") fits a predicate field only when the
+	       field holds one: the field the header names UP*, or any
+	       predicate of a uniform-datapath encoding (the header names those
+	       U*: UPLOP3_LUT_2OUT, UISETP...).  The predicate field of an
+	       ordinary encoding holds a P: PLOP3.LUT prints its Pr as "UP1"
+	       only when bit 67 selects the uniform file, a bit this row does
+	       not carry, so writing the number alone would encode P1.  */
+	    if (op->kind == CUDA_OP_UPRED && !uniform_field
+		&& (insn->name == NULL || insn->name[0] != 'U'))
+	      return false;
+	  }
 	  for (i = 0; i < grp->nf; i++)
 	    {
 	      const struct cuda_enc_field *f
@@ -2157,45 +2174,46 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		return false;
 	      }
 	  }
-	  /* For split immediates (uimm8), extract and validate across parts */
-	  int has_part = 0;
-	  for (i = 0; i < grp->nf; i++)
-	    has_part |= (fields[insn->first_field + grp->fidx[i]].name != NULL &&
-	                  strstr(fields[insn->first_field + grp->fidx[i]].name, "uimm8") != NULL);
+	  /* A group whose fields all carry one name is ONE immediate split
+	     across them (the uimm8 truth table of PLOP3.LUT: 76..72 and
+	     66..64).  The table lists the parts in the decoder's order, the
+	     most significant first: the decoder prints (76..72 << 3) |
+	     66..64.  Fill them from the least significant part upwards.  A
+	     group whose fields carry different names holds the same value in
+	     each of them.  The range of the whole value was checked above.  */
+	  {
+	    bool split = grp->nf > 1;
 
-	  if (has_part && grp->nf > 1)
-	    {
-	      /* Split immediate: low part (bits 0..2), high part (bits 3..7) */
-	      unsigned int low_width = fields[insn->first_field + grp->fidx[0]].width;
-	      unsigned int high_width = fields[insn->first_field + grp->fidx[1]].width;
-	      uint64_t total_width = low_width + high_width;
-	      uint64_t low_mask = (1ULL << low_width) - 1;
+	    for (i = 1; i < grp->nf && split; i++)
+	      {
+		const char *a = fields[insn->first_field + grp->fidx[0]].name;
+		const char *b = fields[insn->first_field + grp->fidx[i]].name;
 
-	      if (v > ((1ULL << total_width) - 1))
-	        {
-	          snprintf (enc_err, sizeof (enc_err),
-	                    "split immediate 0x%llx does not fit %u-bit total field",
-	                    (unsigned long long) v, (unsigned int) total_width);
-	          enc_err_fatal = true;
-	          return false;
-	        }
-	      uint64_t low_val = v & low_mask;
-	      uint64_t high_val = (v >> low_width) & ((1ULL << high_width) - 1);
+		split = a != NULL && b != NULL && strcmp (a, b) == 0;
+	      }
+	    if (split)
+	      {
+		uint64_t rest = v;
 
-	      put_bits (&lo, &hi, fields[insn->first_field + grp->fidx[0]].lo,
-	                low_width, low_val);
-	      put_bits (&lo, &hi, fields[insn->first_field + grp->fidx[1]].lo,
-	                high_width, high_val);
-	    }
-	  else
-	    {
+		for (i = grp->nf; i-- > 0;)
+		  {
+		    const struct cuda_enc_field *f
+		      = &fields[insn->first_field + grp->fidx[i]];
+
+		    put_bits (&lo, &hi, f->lo, f->width,
+			      rest & (((uint64_t) 1 << f->width) - 1));
+		    rest >>= f->width;
+		  }
+	      }
+	    else
 	      for (i = 0; i < grp->nf; i++)
-	        {
-	          const struct cuda_enc_field *f
-	            = &fields[insn->first_field + grp->fidx[i]];
-	          put_bits (&lo, &hi, f->lo, f->width, v);
-	        }
-	    }
+		{
+		  const struct cuda_enc_field *f
+		    = &fields[insn->first_field + grp->fidx[i]];
+
+		  put_bits (&lo, &hi, f->lo, f->width, v);
+		}
+	  }
 	}
       else if (grp->kind == K_BAR)
 	{
