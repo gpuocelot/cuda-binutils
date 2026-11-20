@@ -361,6 +361,29 @@ operand_matches (unsigned int tkind, const struct cuda_operand *op)
     }
 }
 
+/* True when the group holds the barrier name of a barrier instruction:
+   the field the printer writes as a number ("B2R R4, 0x0", "R2B 0xf,
+   RZ"; opcodes/cuda-dis.c prints the barname of B2R and of opcode 0x31e
+   as a number, the barReg slot of BMOV/BREAK/BSSY/BSYNC as a "B<n>").  */
+
+static bool
+cuda_bar_is_name (const struct cuda_enc_insn *insn,
+		  const struct cuda_enc_field *fields,
+		  const struct cuda_enc_group *grp)
+{
+  unsigned int i;
+
+  for (i = 0; i < grp->nf; i++)
+    {
+      const struct cuda_enc_field *f
+	= &fields[insn->first_field + grp->fidx[i]];
+
+      if (f->name != NULL && strncmp (f->name, "barname", 7) == 0)
+	return true;
+    }
+  return false;
+}
+
 /* The IEEE binary16 bits of a value, rounded to nearest (ties to even).
 
    False when the value does not fit the format: it would become an
@@ -1173,6 +1196,66 @@ cuda_varying_mods (const struct cuda_enc_insn *insn,
   return buf[0] != '\0';
 }
 
+/* The bits of VAR as a list of ranges: "79", "64..79, 90".  A refusal
+   has to name the bits it does not determine, and the bits a printed
+   form does not carry are not always the modifier bits of the row: the
+   barrier name of an R2B, for instance, is no field of the row at all.
+   */
+
+static void
+cuda_bit_ranges (uint64_t var_lo, uint64_t var_hi, char *buf, size_t size)
+{
+  size_t used = 0;
+  unsigned int b, first = 0;
+  bool open = false;
+
+  buf[0] = '\0';
+  for (b = 0; b <= 128; b++)
+    {
+      bool set = b < 128 && (b < 64 ? ((var_lo >> b) & 1)
+				    : ((var_hi >> (b - 64)) & 1));
+
+      if (set && !open)
+	{
+	  first = b;
+	  open = true;
+	}
+      else if (!set && open)
+	{
+	  open = false;
+	  if (used + 1 < size)
+	    used += (size_t) snprintf (buf + used, size - used, "%s%u",
+				       used ? "," : "", first);
+	  if (b - 1 > first && used + 1 < size)
+	    used += (size_t) snprintf (buf + used, size - used, "..%u", b - 1);
+	  if (used >= size)
+	    used = size - 1;
+	}
+    }
+}
+
+/* What a refusal names: the modifier fields of the row the bits touch,
+   or the bits themselves when no field of the row covers them.  */
+
+static void
+cuda_undetermined (const struct cuda_enc_insn *insn,
+		   const struct cuda_enc_field *fields,
+		   uint64_t var_lo, uint64_t var_hi,
+		   char *buf, size_t size)
+{
+  char mods[128];
+
+  if (cuda_varying_mods (insn, fields, var_lo, var_hi, mods, sizeof mods))
+    snprintf (buf, size, "modifier '%s'", mods);
+  else
+    {
+      char bits[128];
+
+      cuda_bit_ranges (var_lo, var_hi, bits, sizeof bits);
+      snprintf (buf, size, "bits %s", bits);
+    }
+}
+
 /* Parse the modifier suffixes of a mnemonic.  PREFIX is the mnemonic of
    the row the suffixes belong to (the part of the source mnemonic before
    them); TOKENS[0..NTOK-1] are the suffixes themselves.  Returns false
@@ -1590,6 +1673,23 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		}
 	      continue;
 	    }
+	  /* The barrier name the printer leaves out: the B2R.WARP and
+	     B2R.RESULT forms of sm_90 print only the destination register
+	     (opcodes/cuda-dis.c leaves the barname out when the mode
+	     bits 79..78 are not zero), and the name is zero in every
+	     corpus word of the two forms (28 and 24 words of
+	     samples/sm_90).  */
+	  if (grp->kind == K_BAR && req->mach == 90
+	      && cuda_bar_is_name (insn, fields, grp))
+	    {
+	      for (i = 0; i < grp->nf; i++)
+		{
+		  const struct cuda_enc_field *f
+		    = &fields[insn->first_field + grp->fidx[i]];
+		  put_bits (&lo, &hi, f->lo, f->width, 0);
+		}
+	      continue;
+	    }
 	  /* An immediate the header's short encoder fixes to zero is left
 	     out when it is zero (binutils bcad2a8ad): "BPT.DRAIN",
 	     "BRX R2", the count of "BAR.SYNC R2".  */
@@ -1728,6 +1828,9 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	  continue;
 	}
       if (!operand_matches (grp->kind, op)
+	  && !(grp->kind == K_BAR && op->kind == CUDA_OP_IMM
+	       && req->mach == 90
+	       && cuda_bar_is_name (insn, fields, grp))
 	  && !(grp->kind == K_IMM && op->kind == CUDA_OP_SYMBOL
 	       && (insn->flags & CUDA_ENC_F_BRANCH)))
 	return false;
@@ -2059,18 +2162,36 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       else if (grp->kind == K_BAR)
 	{
 	  unsigned int total = 0;
+	  unsigned int v;
 
 	  /* A named convergence-barrier state (16..31) only fits the
 	     cbu_state field; the barReg slot of BSSY/BSYNC is 4 bits.  */
 	  for (i = 0; i < grp->nf; i++)
 	    total += fields[insn->first_field + grp->fidx[i]].width;
-	  if (total < 32 && op->reg >= (1u << total))
-	    return false;
+	  if (op->kind == CUDA_OP_IMM)
+	    {
+	      /* The printer writes the barrier name of a barrier
+		 instruction as a number ("B2R R4, 0x0", "R2B 0xf, RZ"),
+		 not as the "B<n>" slot of the other barrier fields, so
+		 the source spells it as a plain number, and that number
+		 is the field the row names.  Only the sm_90 barrier
+		 instructions are taken this way: their corpus is the
+		 evidence that the printed number is that field.  */
+	      if (op->imm < 0 || (total < 32 && op->imm >= (1LL << total)))
+		return false;
+	      v = (unsigned int) op->imm;
+	    }
+	  else
+	    {
+	      if (total < 32 && op->reg >= (1u << total))
+		return false;
+	      v = op->reg;
+	    }
 	  for (i = 0; i < grp->nf; i++)
 	    {
 	      const struct cuda_enc_field *f
 		= &fields[insn->first_field + grp->fidx[i]];
-	      put_bits (&lo, &hi, f->lo, f->width, op->reg);
+	      put_bits (&lo, &hi, f->lo, f->width, v);
 	    }
 	}
       else
@@ -2315,31 +2436,29 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	     under -M lossless if NVIDIA does not).  */
 	  if ((hv_lo | hv_hi) != 0)
 	    {
-	      char mods[128];
+	      char what[160];
 
-	      if (!cuda_varying_mods (insn, fields, hv_lo, hv_hi, mods,
-				      sizeof mods))
-		strcpy (mods, insn->mods != NULL ? insn->mods : "?");
+	      cuda_undetermined (insn, fields, hv_lo, hv_hi, what,
+				 sizeof what);
 	      snprintf (enc_err, sizeof (enc_err),
-			"modifier '%s' of `%s' is not carried by the printed "
-			"text on sm_%u (corpus words with this very text "
-			"differ in it); refusing to guess",
-			mods, req->mnemonic, req->mach);
+			"the printed text of `%s' does not carry the %s "
+			"on sm_%u (corpus words with this very text differ "
+			"in it); refusing to guess",
+			req->mnemonic, what, req->mach);
 	      enc_err_fatal = true;
 	      return false;
 	    }
 	  if ((mv_lo | mv_hi) != 0
 	      && (((f->value_lo & mv_lo) | (f->value_hi & mv_hi)) != 0))
 	    {
-	      char mods[128];
+	      char what[160];
 
-	      if (!cuda_varying_mods (insn, fields, mv_lo, mv_hi, mods,
-				      sizeof mods))
-		strcpy (mods, insn->mods != NULL ? insn->mods : "?");
+	      cuda_undetermined (insn, fields, mv_lo, mv_hi, what,
+				 sizeof what);
 	      snprintf (enc_err, sizeof (enc_err),
-			"modifier '%s' is not modelled for `%s' on sm_%u; "
+			"the %s of `%s' cannot be modelled on sm_%u; "
 			"refusing to emit a different instruction",
-			mods, req->mnemonic, req->mach);
+			what, req->mnemonic, req->mach);
 	      enc_err_fatal = true;
 	      return false;
 	    }
@@ -2415,17 +2534,14 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		    if (insn->nforms == 0
 			|| ((rv_lo & mv_lo) | (rv_hi & mv_hi)) != 0)
 		      {
-			char mods[128];
+			char what[160];
 
-			if (!cuda_varying_mods (insn, fields, mv_lo, mv_hi,
-						mods, sizeof mods))
-			  strcpy (mods,
-				  insn->mods != NULL ? insn->mods : "?");
+			cuda_undetermined (insn, fields, mv_lo, mv_hi, what,
+					   sizeof what);
 			snprintf (enc_err, sizeof (enc_err),
-				  "modifier '%s' of `%s' varies in the corpus "
-				  "and the printer does not spell it on sm_%u; "
-				  "refusing to guess", mods, req->mnemonic,
-				  req->mach);
+				  "%s of `%s': the printer does not spell "
+				  "it and the corpus varies on it; refusing "
+				  "to guess", what, req->mnemonic);
 			enc_err_fatal = true;
 			return false;
 		      }
