@@ -82,6 +82,15 @@ struct cuda_enc_form
      one value in every corpus word of this form, and that value.  A
      predicate the text leaves out is filled from here, never assumed.  */
   uint64_t predfix_lo, predfix_hi, predval_lo, predval_hi;
+  /* The number of distinct words of this form (of the bits MASK covers)
+     in the corpus.  One means that every corpus word of the form agrees
+     on every bit the encoder fills from it: the printed form determines
+     them all, and a source that leaves one of them out (the uniform
+     register of a RED row) can be encoded from the form.  More than one
+     means that the corpus words of the form disagree somewhere in the
+     mask: the bits that disagree are the ones the source has to state,
+     and the encoder refuses the ones it cannot.  */
+  uint32_t variants;
 };
 
 struct cuda_enc_default
