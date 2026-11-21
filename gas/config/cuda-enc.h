@@ -91,6 +91,16 @@ struct cuda_enc_form
      mask: the bits that disagree are the ones the source has to state,
      and the encoder refuses the ones it cannot.  */
   uint32_t variants;
+  /* The architecture the facts are from: 0 for the facts of the family
+     (the corpus of every architecture the family covers), and the
+     architecture itself for the facts of one architecture only.  An
+     architecture the family covers prints forms the others do not
+     (LDG.E.128 on sm_90), and a form means different bits on two
+     architectures, so the facts of one architecture are kept apart from
+     the facts of the family.  The encoder takes the facts of its own
+     architecture when it has them, and the facts of the family
+     otherwise.  */
+  uint32_t mach;
 };
 
 struct cuda_enc_default

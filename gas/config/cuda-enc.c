@@ -1109,25 +1109,66 @@ cuda_suffix_tokens (const char *row_mnemonic, char *tokens[], unsigned int ntok)
 /* What the corpus says about the printed form of this row, if it says
    anything at all.  */
 static const struct cuda_enc_form *
-cuda_find_form (const struct cuda_enc_insn *insn, const char *form)
+cuda_find_form (const struct cuda_enc_insn *insn, const char *form,
+		 unsigned int mach)
 {
   unsigned int i;
+  const struct cuda_enc_form *fam = NULL;
 
   for (i = 0; i < insn->nforms; i++)
     {
       const struct cuda_enc_form *f = &cuda_enc_forms[insn->first_form + i];
 
-      if (strcmp (f->form, form) == 0)
-	return f;
+      if (strcmp (f->form, form) != 0)
+	continue;
+      if (f->mach == mach)
+	return f;		/* the facts of this architecture */
+      if (f->mach == 0 && fam == NULL)
+	fam = f;		/* the facts of the family */
     }
-  return NULL;
+  return fam;
+}
+
+/* The forms of a row that are the evidence of one architecture: the
+   facts of the architecture itself, or the facts of the family when the
+   architecture has none of its own.  The facts of another architecture
+   are not evidence here: a form means different bits on two
+   architectures, and the bits that vary on one of them may be pinned on
+   the other.  RV_LO and RV_HI get the modifier bits that differ
+   between the instances of those forms.  Returns how many forms are the
+   evidence.  */
+static unsigned int
+cuda_forms_here (const struct cuda_enc_insn *insn, unsigned int mach,
+		 uint64_t *rv_lo, uint64_t *rv_hi)
+{
+  unsigned int i, n = 0;
+  uint64_t l = 0, h = 0;
+  bool own = false;
+
+  for (i = 0; i < insn->nforms; i++)
+    if (cuda_enc_forms[insn->first_form + i].mach == mach)
+      own = true;
+  for (i = 0; i < insn->nforms; i++)
+    {
+      const struct cuda_enc_form *cf = &cuda_enc_forms[insn->first_form + i];
+
+      if (cf->mach != mach && !(cf->mach == 0 && !own))
+	continue;
+      n++;
+      l |= cf->modvar_lo;
+      h |= cf->modvar_hi;
+    }
+  *rv_lo = l;
+  *rv_hi = h;
+  return n;
 }
 
 /* True when the corpus has this row in this printed form.  */
 static bool
-cuda_form_known (const struct cuda_enc_insn *insn, const char *form)
+cuda_form_known (const struct cuda_enc_insn *insn, const char *form,
+		 unsigned int mach)
 {
-  return cuda_find_form (insn, form) != NULL;
+  return cuda_find_form (insn, form, mach) != NULL;
 }
 
 /* A suffix the suffix table does not know is still a printed form the
@@ -1137,9 +1178,9 @@ cuda_form_known (const struct cuda_enc_insn *insn, const char *form)
    suffixes"; the form facts do the work.  */
 static bool
 cuda_form_suffixes (const struct cuda_enc_insn *insn, const char *formkey,
-		    struct cuda_suffixes *suf)
+		    struct cuda_suffixes *suf, unsigned int mach)
 {
-  if (!cuda_form_known (insn, formkey))
+  if (!cuda_form_known (insn, formkey, mach))
     return false;
   memset (suf, 0, sizeof *suf);
   return true;
@@ -1340,9 +1381,10 @@ cuda_hidden_values (const struct cuda_enc_insn *insn,
    know, or one whose words disagree on one of them, leaves the register
    unknown: the row is not this source's row.  */
 static bool
-cuda_form_uniform_known (const struct cuda_enc_insn *insn, const char *formkey)
+cuda_form_uniform_known (const struct cuda_enc_insn *insn, const char *formkey,
+			  unsigned int mach)
 {
-  const struct cuda_enc_form *f = cuda_find_form (insn, formkey);
+  const struct cuda_enc_form *f = cuda_find_form (insn, formkey, mach);
 
   return f != NULL && f->variants == 1;
 }
@@ -1630,7 +1672,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
   /* BAR.SYNCALL spells no operand, so every BAR row would take it; its
      mode and predicate are modifier bits the corpus facts of the form
      fill.  Only a row the corpus prints as this form is one.  */
-  if (suf->syncall && !cuda_form_known (insn, form))
+  if (suf->syncall && !cuda_form_known (insn, form, req->mach))
     return false;
 
   *nrelout = 0;
@@ -1810,7 +1852,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	  if (grp->kind == K_PRED && opidx == req->nops
 	      && g == insn->nops - 1)
 	    {
-	      const struct cuda_enc_form *pf = cuda_find_form (insn, form);
+	      const struct cuda_enc_form *pf = cuda_find_form (insn, form, req->mach);
 	      bool pinned = pf != NULL;
 
 	      for (i = 0; i < grp->nf && pinned; i++)
@@ -2558,7 +2600,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 
     /* What the corpus says about the bits the macros do not describe.  */
     {
-      const struct cuda_enc_form *f = cuda_find_form (insn, form);
+      const struct cuda_enc_form *f = cuda_find_form (insn, form, req->mach);
 
       if (f != NULL)
 	{
@@ -2673,14 +2715,10 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		       of whose forms leaves the field varying, does not
 		       spell it (gv10x ISETP's icmp/bop): refuse.  */
 		    uint64_t rv_lo = 0, rv_hi = 0;
-		    unsigned int fi;
+		    unsigned int nforms;
 
-		    for (fi = 0; fi < insn->nforms; fi++)
-		      {
-			rv_lo |= cuda_enc_forms[insn->first_form + fi].modvar_lo;
-			rv_hi |= cuda_enc_forms[insn->first_form + fi].modvar_hi;
-		      }
-		    if (insn->nforms == 0
+		    nforms = cuda_forms_here (insn, req->mach, &rv_lo, &rv_hi);
+		    if (nforms == 0
 			|| ((rv_lo & mv_lo) | (rv_hi & mv_hi)) != 0)
 		      {
 			char what[160];
@@ -3269,14 +3307,14 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
 			   | CUDA_OPF_UNIFORM))))
 	      has_desc = true;
 	  if (!has_desc
-	      && !(cur_pass > 0 && cuda_form_uniform_known (insn, formkey)))
+	      && !(cur_pass > 0 && cuda_form_uniform_known (insn, formkey, req->mach)))
 	    continue;
 	}
       memset (&suf, 0, sizeof suf);
       if (!parse_suffixes (insn->mnemonic, suf_tokens,
 			   (unsigned int) (tokens + ntok - suf_tokens), &suf,
 			   &suf_err)
-	  && !cuda_form_suffixes (insn, formkey, &suf))
+	  && !cuda_form_suffixes (insn, formkey, &suf, req->mach))
 	{
 	  /* A suffix the encoder cannot model: fail closed instead of
 	     dropping it.  */
@@ -3295,7 +3333,7 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
       if (!encode_one (req, family, fields, groups, insn, &suf, formkey, cond,
 		       &lo, &hi, &cost, &crel, &cnrel)
 	  && !(!enc_err_fatal && (suf.n != 0 || suf.strong_gpu)
-	       && cuda_form_known (insn, formkey)
+	       && cuda_form_known (insn, formkey, req->mach)
 	       && (suf.n = 0, suf.strong_gpu = false, suf.strong_scope = -1,
 		   encode_one (req, family, fields, groups, insn, &suf,
 			       formkey, cond, &lo, &hi, &cost, &crel,
@@ -3317,7 +3355,7 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
       /* The corpus knows this row in this printed form.  A row it does
 	 not know is never preferred over one it does: the printed form is
 	 what tells the two apart, not the individual suffixes.  */
-      confirmed = cuda_form_known (insn, formkey);
+      confirmed = cuda_form_known (insn, formkey, req->mach);
       if (found)
 	{
 	  if (confirmed != best_confirmed)
