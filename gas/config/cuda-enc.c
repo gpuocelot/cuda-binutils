@@ -50,6 +50,12 @@
 
 static char enc_err[512];
 static bool enc_err_fatal;
+/* Set when the fatal error is about the TEXT and not about the row: the
+   printed form does not determine the word, so no row of the instruction
+   can encode it.  A fatal error about a row alone (the row's corpus
+   facts vary, the row has no field for the source) does not stop
+   another row of the same instruction from encoding the source.  */
+static bool enc_err_text;
 
 /* Set by encode_one when a `.reuse' operand landed on a field that has no
    reuse slot, so that the final diagnostic can say so.  */
@@ -2637,6 +2643,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 			"%s there; refusing to guess",
 			req->mnemonic, what, req->mach, vals);
 	      enc_err_fatal = true;
+	      enc_err_text = true;
 	      return false;
 	    }
 	  if ((mv_lo | mv_hi) != 0
@@ -2651,6 +2658,7 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 			"refusing to emit a different instruction",
 			what, req->mnemonic, req->mach);
 	      enc_err_fatal = true;
+	      enc_err_text = true;
 	      return false;
 	    }
 	  lo = (lo & ~mm_lo) | (f->value_lo & mm_lo & ~mv_lo);
@@ -3114,6 +3122,10 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
   char tied_key[CUDA_MAX_FORM], best_key[CUDA_MAX_FORM];
   struct cuda_suffixes suf;
   char mbuf[64], form[CUDA_MAX_FORM], formkey[CUDA_MAX_FORM];
+  /* The diagnostic of a row that could not encode the source, kept
+     while another row is tried.  */
+  char row_err[512];
+  bool saw_row_fatal = false;
   char *tokens[CUDA_MAX_TOKEN];
   unsigned int ntok;
   int cond;
@@ -3330,6 +3342,9 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
 	  continue;
 	}
       saw_suffix_parsed = true;
+      enc_err[0] = '\0';
+      enc_err_fatal = false;
+      enc_err_text = false;
       if (!encode_one (req, family, fields, groups, insn, &suf, formkey, cond,
 		       &lo, &hi, &cost, &crel, &cnrel)
 	  && !(!enc_err_fatal && (suf.n != 0 || suf.strong_gpu)
@@ -3343,10 +3358,19 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
 	     icmp_HI, not dstfmt_HI -- is still the printed form the corpus
 	     knows for the row: its facts pin the modifier bits, so the
 	     row is retried without the suffix table.)  */
-	  if (enc_err_fatal)
+	  if (enc_err_fatal && enc_err_text)
 	    {
+	      /* The printed form does not determine the word: no row of
+		 this instruction can encode it.  */
 	      *err = enc_err;
 	      return false;
+	    }
+	  if (enc_err_fatal && !saw_row_fatal)
+	    {
+	      /* This row cannot encode the source.  Another row of the
+		 same instruction may: keep the diagnostic and go on.  */
+	      saw_row_fatal = true;
+	      snprintf (row_err, sizeof row_err, "%s", enc_err);
 	    }
 	  if (suf.n != 0 || suf.strong_gpu)
 	    saw_suffix_unfit = true;
@@ -3397,6 +3421,11 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
 
   if (!found)
     {
+      if (saw_row_fatal)
+	{
+	  *err = row_err;
+	  return false;
+	}
       {
 	unsigned int si;
 	for (si = 0; si < req->nops; si++)
