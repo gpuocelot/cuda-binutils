@@ -1256,6 +1256,97 @@ cuda_undetermined (const struct cuda_enc_insn *insn,
     }
 }
 
+/* The value of a field of the instruction word, as the corpus has it:
+   the bits LO..LO+WIDTH-1 of the word (LO, HI).  */
+static uint64_t
+cuda_word_field (unsigned int lo, unsigned int width, uint64_t w_lo,
+		 uint64_t w_hi)
+{
+  uint64_t v = 0;
+  unsigned int b;
+
+  for (b = 0; b < width; b++)
+    {
+      unsigned int pos = lo + b;
+      uint64_t bit = (pos < 64 ? (w_lo >> pos) : (w_hi >> (pos - 64))) & 1;
+
+      v |= bit << b;
+    }
+  return v;
+}
+
+/* The two values the corpus words of one printed text hold in the bits
+   that differ: the value the form's facts record, and that value with
+   the difference applied.  "0x5 and 0x6 (bits 87..89)".  A refusal has
+   to name the words that differ, not only the bits: the reader has to
+   see which values of the field the corpus holds (the reduction
+   operations of RED.E.SM, 5 and 6, are one text on sm_70).  */
+
+static void
+cuda_hidden_values (const struct cuda_enc_insn *insn,
+		    const struct cuda_enc_field *fields,
+		    uint64_t var_lo, uint64_t var_hi,
+		    uint64_t value_lo, uint64_t value_hi,
+		    char *buf, size_t size)
+{
+  unsigned int i;
+
+  buf[0] = '\0';
+  for (i = 0; i < insn->nfields; i++)
+    {
+      const struct cuda_enc_field *f = &fields[insn->first_field + i];
+      uint64_t v, w;
+      char bits[64];
+
+      if (f->kind != K_MODIFIER || f->name == NULL)
+	continue;
+      {
+	uint64_t m_lo = 0, m_hi = 0;
+	unsigned int b;
+
+	for (b = 0; b < f->width; b++)
+	  {
+	    unsigned int pos = f->lo + b;
+
+	    if (pos < 64)
+	      m_lo |= (uint64_t) 1 << pos;
+	    else
+	      m_hi |= (uint64_t) 1 << (pos - 64);
+	  }
+	if (((var_lo & m_lo) | (var_hi & m_hi)) == 0)
+	  continue;
+      }
+      v = cuda_word_field (f->lo, f->width, value_lo, value_hi);
+      w = cuda_word_field (f->lo, f->width, value_lo ^ var_lo,
+			   value_hi ^ var_hi);
+      cuda_bit_ranges (f->lo < 64
+		       ? (((uint64_t) 1 << f->width) - 1) << f->lo : 0,
+		       f->lo < 64
+		       ? 0
+		       : (((uint64_t) 1 << f->width) - 1) << (f->lo - 64),
+		       bits, sizeof bits);
+      snprintf (buf, size, "0x%llx and 0x%llx (bits %s)",
+		(unsigned long long) v, (unsigned long long) w, bits);
+      return;
+    }
+  snprintf (buf, size, "two values");
+}
+
+/* A uniform global row whose source does not name the uniform register:
+   the corpus may still say which register the printed form uses.  It
+   does when every corpus word of the form agrees on every bit the row
+   fills (the form's VARIANTS is 1): the printed form then determines
+   them all, and the form's facts fill them.  A form the corpus does not
+   know, or one whose words disagree on one of them, leaves the register
+   unknown: the row is not this source's row.  */
+static bool
+cuda_form_uniform_known (const struct cuda_enc_insn *insn, const char *formkey)
+{
+  const struct cuda_enc_form *f = cuda_find_form (insn, formkey);
+
+  return f != NULL && f->variants == 1;
+}
+
 /* Parse the modifier suffixes of a mnemonic.  PREFIX is the mnemonic of
    the row the suffixes belong to (the part of the source mnemonic before
    them); TOKENS[0..NTOK-1] are the suffixes themselves.  Returns false
@@ -2492,15 +2583,17 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	     under -M lossless if NVIDIA does not).  */
 	  if ((hv_lo | hv_hi) != 0)
 	    {
-	      char what[160];
+	      char what[160], vals[128];
 
 	      cuda_undetermined (insn, fields, hv_lo, hv_hi, what,
 				 sizeof what);
+	      cuda_hidden_values (insn, fields, hv_lo, hv_hi, f->value_lo,
+				  f->value_hi, vals, sizeof vals);
 	      snprintf (enc_err, sizeof (enc_err),
 			"the printed text of `%s' does not carry the %s "
-			"on sm_%u (corpus words with this very text differ "
-			"in it); refusing to guess",
-			req->mnemonic, what, req->mach);
+			"on sm_%u: the corpus words with this very text hold "
+			"%s there; refusing to guess",
+			req->mnemonic, what, req->mach, vals);
 	      enc_err_fatal = true;
 	      return false;
 	    }
@@ -2975,6 +3068,7 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
   unsigned int best_cost = 0;
   const struct cuda_enc_insn *chosen = NULL;
   bool found = false, ambiguous = false, best_confirmed = false;
+  unsigned int cur_pass;
   /* A candidate whose source slot did not hold: a row that may leave a
      predicate out shifts the operands of the operand list.  */
   bool best_weak = false;
@@ -3040,13 +3134,39 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
 	cond = 3;
     }
 
-  for (i = 0; i < count; i++)
+  /* The rows are tried twice at most.  The first pass takes a source
+     literally: a row whose address takes a uniform register is only
+     tried when the source names that register.  The second pass allows
+     those rows to stand in for a source that does not name it, when the
+     corpus says which register the printed form uses (the plain RED
+     forms of the corpus use URZ).  The second pass runs only when the
+     first one found no row at all, so a source that a plain row can
+     encode is never encoded by a uniform row instead.  */
+  cur_pass = 0;
+  for (i = 0; i < count * 2; i++)
     {
-      const struct cuda_enc_insn *insn = &insns[i];
+      const struct cuda_enc_insn *insn = &insns[i % count];
       char **suf_tokens;
       unsigned int cost;
       bool confirmed;
       bool weak = false;
+
+      if ((unsigned int) (i / count) != cur_pass)
+	{
+	  if (found)
+	    break;
+	  found = false;
+	  ambiguous = false;
+	  tied = NULL;
+	  best_cost = 0;
+	  best_confirmed = false;
+	  best_weak = false;
+	  saw_suffix_error = false;
+	  saw_suffix_parsed = false;
+	  saw_suffix_unfit = false;
+	  enc_err[0] = '\0';
+	  cur_pass = (unsigned int) (i / count);
+	}
 
       /* The row's mnemonic may name the instruction outright ("LOP3.LUT",
 	 "ATOM.CAS"); what is left of the source mnemonic are the modifier
@@ -3148,7 +3268,8 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
 			& (CUDA_OPF_U32 | CUDA_OPF_UREG_INDEX
 			   | CUDA_OPF_UNIFORM))))
 	      has_desc = true;
-	  if (!has_desc)
+	  if (!has_desc
+	      && !(cur_pass > 0 && cuda_form_uniform_known (insn, formkey)))
 	    continue;
 	}
       memset (&suf, 0, sizeof suf);
