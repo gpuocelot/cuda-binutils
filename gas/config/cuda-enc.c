@@ -3302,6 +3302,15 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
       suf_tokens = cuda_suffix_tokens (insn->mnemonic, tokens, ntok);
       if (suf_tokens == NULL)
 	continue;
+      /* A row of its own carries one printed name and the corpus facts
+	 of that name (the modifier bits of the name are in them), so the
+	 source has to spell that name: a source that spells a longer one
+	 (LDG.E.128 for the row of LDG.E) would be encoded with the
+	 modifier bits of the shorter name, which is another
+	 instruction.  */
+      if ((insn->flags & CUDA_ENC_F_EXACT_NAME) != 0
+	  && strcasecmp (insn->mnemonic, req->mnemonic) != 0)
+	continue;
       /* The key the corpus facts of this row are grouped by: the printed
 	 form of the instruction and the shape of the row's operand list.
 	 Two rows can print the same form, and the shape of their operand
