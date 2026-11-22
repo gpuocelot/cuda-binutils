@@ -161,5 +161,13 @@ extern const unsigned int cuda_enc_forms_count;
 /* The row's last operand group is a predicate the header's short encoder
    fixes to PT: a source that leaves it out means PT.  */
 #define CUDA_ENC_F_SHORT_PT_LAST 16
+/* The row is a row of its own: it carries one printed name and the
+   corpus facts of that name, and the source has to spell that name.
+   The rows of the header table carry a mnemonic that names the leading
+   parts of the names they print (LDG prints LDG.E, LDG.E.128 and
+   LDG.E.U8), but a row of its own carries the modifier bits of ONE
+   name, and a source that spells a longer name would be encoded with
+   the modifier bits of the shorter one.  */
+#define CUDA_ENC_F_EXACT_NAME 32
 
 #endif
