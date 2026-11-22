@@ -390,6 +390,33 @@ cuda_bar_is_name (const struct cuda_enc_insn *insn,
   return false;
 }
 
+/* True when the group holds the PC register of an RPCMOV: the field the
+   printer writes as "Rpc.LO" or "Rpc.HI" (opcodes/cuda-dis.c writes the
+   RpcN field that way, and the header names its two values
+   KEYWORD_PC_REG_RPC_LO 0 and KEYWORD_PC_REG_RPC_HI 1; ga10x_sass.h and
+   its siblings).  No other field takes that name, and this one takes
+   nothing else: a source that names the PC register where the row has no
+   such field is refused, and so is a source that fills the RpcN field
+   with another spelling.  */
+
+static bool
+cuda_bar_is_rpcn (const struct cuda_enc_insn *insn,
+		  const struct cuda_enc_field *fields,
+		  const struct cuda_enc_group *grp)
+{
+  unsigned int i;
+
+  for (i = 0; i < grp->nf; i++)
+    {
+      const struct cuda_enc_field *f
+	= &fields[insn->first_field + grp->fidx[i]];
+
+      if (f->name != NULL && strncmp (f->name, "RpcN", 4) == 0)
+	return true;
+    }
+  return false;
+}
+
 /* The IEEE binary16 bits of a value, rounded to nearest (ties to even).
 
    False when the value does not fit the format: it would become an
@@ -1978,6 +2005,15 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	  && !(grp->kind == K_IMM && op->kind == CUDA_OP_SYMBOL
 	       && (insn->flags & CUDA_ENC_F_BRANCH)))
 	return false;
+      /* The PC register ("Rpc.LO" or "Rpc.HI") fills the RpcN field and
+	 nothing else, and the RpcN field takes nothing else: a source
+	 that names the PC register where the row has no such field, or
+	 that fills that field with another spelling, is refused rather
+	 than encoded into some other field.  */
+      if (grp->kind == K_BAR
+	  && ((op->flags & CUDA_OPF_PCREG) != 0)
+	      != cuda_bar_is_rpcn (insn, fields, grp))
+	return false;
 
       if (grp->kind == K_MEM)
 	{
@@ -3031,6 +3067,48 @@ cuda_encode_insn_0 (const struct cuda_insn_request *req,
   struct cuda_insn_request swapped;
   unsigned int i;
   bool ok;
+
+  /* "WARPGROUPSET.SB UR7, gsb0": a Hopper word that no Volta+ header
+     names, so no ga10x row carries it and the row lookup cannot find
+     one.  The disassembler prints the word from its own table of the
+     Hopper words (opcodes/cuda-dis.c, cuda_hopper_words): the word is
+     0x0000000700007d5e with the bits 64..104 of the high word equal to
+     0x08008000, and the text it prints names the uniform register and
+     the group selector the word holds.  The corpus has one word of this
+     form (two instances in the sm_90 corpus, differing only in the
+     control word the source states), and the decoder prints this text
+     for exactly that word, so the printed text and the fixed bits of
+     the row agree.  A uniform register other than the one the word
+     holds is refused: the decoder prints another text for that word.  */
+  if (req->mach == 90 && strcasecmp (req->mnemonic, "warpgroupset.sb") == 0
+      && req->nops == 2 && req->ops[0].kind == CUDA_OP_UGPR
+      && req->ops[1].kind == CUDA_OP_SYMBOL
+      && strcmp (req->ops[1].name, "gsb0") == 0)
+    {
+      uint64_t lo = 0x0000000700007d5eULL, hi = 0x0000000008008000ULL;
+
+      if (req->ops[0].reg != 7)
+	{
+	  snprintf (enc_err, sizeof (enc_err),
+		    "`%s' on sm_90: the word of this form holds the uniform "
+		    "register 7, and the decoder prints another text for any "
+		    "other one", req->mnemonic);
+	  *err = enc_err;
+	  res->len = 0;
+	  res->nrelocs = 0;
+	  return false;
+	}
+      if (req->has_control)
+	hi |= (req->control & (((uint64_t) 1 << 23) - 1)) << (105 - 64);
+      for (i = 0; i < 8; i++)
+	{
+	  res->bytes[i] = (unsigned char) (lo >> (8 * i));
+	  res->bytes[8 + i] = (unsigned char) (hi >> (8 * i));
+	}
+      res->len = 16;
+      res->nrelocs = 0;
+      return true;
+    }
 
   if (strncasecmp (req->mnemonic, "bra", 3) == 0
       && (req->mnemonic[3] == '\0' || req->mnemonic[3] == '.')
