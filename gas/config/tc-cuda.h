@@ -132,6 +132,12 @@ enum cuda_operand_kind
    not the register 63 there.  The flag says which of the two the
    source named.  */
 #define CUDA_OPF_ZERO        0x2000
+/* The operand names the PC register of an RPCMOV ("Rpc.LO" or
+   "Rpc.HI"): the RpcN field of the encoding, whose two values the
+   header names KEYWORD_PC_REG_RPC_LO (0) and KEYWORD_PC_REG_RPC_HI (1).
+   The flag says the operand fills that field and no other one, so a
+   source cannot spell it where the row has no such field.  */
+#define CUDA_OPF_PCREG       0x4000
 
 /* One parsed operand.  Only the fields relevant to KIND are meaningful;
    REG is ~0U when a memory-like operand has no base register.  */

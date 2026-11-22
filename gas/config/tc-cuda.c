@@ -766,6 +766,29 @@ cuda_parse_operand (char *tok, struct cuda_operand *op)
 	  op->reg = CUDA_CBU_STATE_NAMED + k;
 	  return true;
 	}
+    /* MCOLLECTIVE, the convergence-barrier unit state 32, is named by
+       the disassembler on sm_90 alone (opcodes/cuda-dis.c prints the
+       value 0x20 of the cbu_state field that way, and prints the number
+       on every other architecture), so the name is a name of that
+       architecture only.  */
+    if (cuda_mach == 90 && strcmp (s, "MCOLLECTIVE") == 0)
+      {
+	op->kind = CUDA_OP_BARRIER;
+	op->reg = CUDA_CBU_STATE_NAMED + 16;
+	return true;
+      }
+    /* The PC register an RPCMOV reads or writes: the printer writes the
+       RpcN field as "Rpc.LO" or "Rpc.HI" (opcodes/cuda-dis.c), and the
+       header names the two values of that field (KEYWORD_PC_REG_RPC_LO
+       0 and KEYWORD_PC_REG_RPC_HI 1; ga10x_sass.h and its siblings).
+       The flag says the operand names that field and no other one.  */
+    if (strcasecmp (s, "Rpc.LO") == 0 || strcasecmp (s, "Rpc.HI") == 0)
+      {
+	op->kind = CUDA_OP_BARRIER;
+	op->reg = strcasecmp (s, "Rpc.HI") == 0 ? 1 : 0;
+	op->flags |= CUDA_OPF_PCREG;
+	return true;
+      }
     /* A special register whose name depends on the architecture
        (cuda_sr_arch_names); the encoder checks the architecture.  */
     for (k = 0;
@@ -1785,15 +1808,41 @@ md_assemble (char *str)
 	  req.nops--;
 	}
     }
+  /* "BMOV.64 ATEXIT_PC, <src>" and "RPCMOV.64 Rpc, <src>": the 64-bit
+     moves to the convergence unit and to the return PC have a fixed
+     destination that no field of the encoding names (the header's
+     BMOV_DST64_* and RPCMOV_DSTPC64_* rows carry the source only), and
+     NVIDIA prints that destination on every such word (opcodes/cuda-dis.c
+     prints "ATEXIT_PC" and "Rpc").  The operand is not a choice, so it
+     is dropped: the row that encodes the source is the row the printed
+     form names, and a source that spells another destination is refused
+     by the encoder because its operand list does not fit any row.  */
+  if (req.nops >= 1 && req.ops[0].kind == CUDA_OP_SYMBOL
+      && req.ops[0].flags == 0
+      && ((strcmp (req.mnemonic, "bmov.64") == 0
+	   && strcmp (req.ops[0].name, "ATEXIT_PC") == 0)
+	  || (strcmp (req.mnemonic, "rpcmov.64") == 0
+	      && strcmp (req.ops[0].name, "Rpc") == 0)))
+    {
+      memmove (&req.ops[0], &req.ops[1],
+	       (req.nops - 1) * sizeof (req.ops[0]));
+      req.nops--;
+    }
   for (i = 0; i < req.nops; i++)
     {
       /* A symbolic branch target is encoded as a CUDA relocation.  On the
 	 Maxwell and Pascal targets a symbol that names a special register
 	 is one too; the gm10x encoder resolves it.  Every other symbolic
-	 operand still has no encoding.  */
+	 operand still has no encoding.  The group selector of a
+	 WARPGROUPSET.SB is the one exception: it names no field of the
+	 encoding (the Hopper word holds it in its fixed bits), so the
+	 encoder, not the parser, decides whether it can be encoded.  */
       if (req.ops[i].kind == CUDA_OP_SYMBOL
 	  && !cuda_mnemonic_is_branch (req.mnemonic)
-	  && !(req.mach >= 50 && req.mach <= 62))
+	  && !(req.mach >= 50 && req.mach <= 62)
+	  && !(req.mach == 90
+	       && strcmp (req.mnemonic, "warpgroupset.sb") == 0
+	       && strcmp (req.ops[i].name, "gsb0") == 0))
 	{
 	  as_bad (_("symbolic operand `%s' is not supported by the SASS "
 		    "encoder yet at column %u"), req.ops[i].name,
