@@ -1839,6 +1839,38 @@ apply_suffixes (unsigned int mach, const struct cuda_enc_field *fields,
   return true;
 }
 
+/* The bit that selects the uniform predicate file (the header's UP field
+   at bit 67: TU10X_FIELD_BITS_1_67_67_UP_HI and
+   GA10X_FIELD_BITS_1_67_67_UP_HI).  The printer prints the fifth
+   operand of a PLOP3.LUT as a uniform predicate ("UP0") when the bit is
+   set and as an ordinary one ("P0") when it is not (opcodes/cuda-dis.c),
+   and the corpus agrees over every architecture: of the 309 PLOP3.LUT
+   words of the sm_70..sm_90 corpus, every word that prints "UPn" has
+   the bit set and every word that prints "Pn" has it clear.  The
+   number of the predicate is in the Pr field (68..70) either way.  */
+#define CUDA_UNIFORM_FILE_BIT 67
+
+/* True when the group's predicate field is the one the printer prints as
+   a uniform predicate when the uniform file bit is set: the fifth
+   operand of a PLOP3.LUT ("PLOP3.LUT P0, PT, PT, PT, UP0, 0x80, 0x0").
+   The number goes into the field as it does for an ordinary predicate;
+   the bit says which file it is read from.  */
+static bool
+cuda_uniform_file_group (const struct cuda_enc_insn *insn,
+			 const struct cuda_enc_group *grp,
+			 const struct cuda_enc_field *fields)
+{
+  const struct cuda_enc_field *f;
+
+  if (insn->name == NULL || strcmp (insn->name, "PLOP3_LUT_2OUT") != 0)
+    return false;
+  if (grp->nf != 1)
+    return false;
+  f = &fields[insn->first_field + grp->fidx[0]];
+  return f->kind == K_PRED && f->name != NULL
+	 && strcmp (f->name, "Pr_HI") == 0;
+}
+
 static bool
 encode_one (const struct cuda_insn_request *req, const char *family,
 	    const struct cuda_enc_field *fields,
@@ -1868,6 +1900,11 @@ encode_one (const struct cuda_insn_request *req, const char *family,
      fill them, the source does.  */
   uint64_t neg_lo = 0, neg_hi = 0;
   bool next_is_pred;
+  /* The source spells a predicate of the uniform file ("UP0" as the fifth
+     operand of a PLOP3.LUT): the bit that selects the file is filled
+     from the source, after the corpus facts, which hold the value of
+     the ordinary shape.  */
+  bool uniform_file = false;
   /* The source leaves out the row's predicate pair, which the printer does
      when both are PT (CUDA_ENC_F_OMIT_PT_PAIR): the source has exactly two
      operands fewer than the row has groups.  A constant-bank source is
@@ -2308,8 +2345,17 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		     && fields[insn->first_field
 			      + grp->fidx[0]].name != NULL
 		     && strncmp (fields[insn->first_field
-				 + grp->fidx[0]].name, "Pu", 2) == 0))
+				 + grp->fidx[0]].name, "Pu", 2) == 0)
+		     /* The fifth operand of a PLOP3.LUT is the exception too:
+			     the printer prints it as a uniform predicate when bit 67
+			     selects the uniform file, and the corpus holds that bit
+			     in every word that prints "UPn" and in no other
+			     (CUDA_UNIFORM_FILE_BIT).  */
+		     && !cuda_uniform_file_group (insn, grp, fields))
 	      return false;
+	    if (op->kind == CUDA_OP_UPRED
+		&& cuda_uniform_file_group (insn, grp, fields))
+	      uniform_file = true;
 	  }
 	  for (i = 0; i < grp->nf; i++)
 	    {
@@ -3009,6 +3055,14 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	}
     }
   }
+
+  /* The uniform predicate file: the source states it (the fifth
+     operand of a PLOP3.LUT is a uniform predicate when it is spelled
+     "UPn"), so the bit that selects the file is filled from the
+     source and not from the corpus facts, which hold the value of
+     the ordinary shape.  */
+  if (uniform_file)
+    put_bits (&lo, &hi, CUDA_UNIFORM_FILE_BIT, 1, 1);
 
   /* A predicate field the printed form does not spell out at all: the
      assembler has no source syntax for it, so the corpus says what it is
