@@ -3293,6 +3293,42 @@ cuda_encode_insn_0 (const struct cuda_insn_request *req,
   unsigned int i;
   bool ok;
 
+  /* "ENDCOLLECTIVE": a Hopper instruction the Ampere table does not
+     contain, so no ga10x row carries it.  The disassembler prints it
+     from its own table of the Hopper instructions (opcodes/cuda-dis.c,
+     cuda_hopper_table), whose row (0x91b) carries the guard and
+     nothing else: the printed form names no operand.  Every word of
+     the corpus that prints it holds the same bits (the sm_90 corpus has
+     ten of them: the opcode, the guard and the bits 87..89, which hold
+     PT; the rest of the word is the scheduling word, which the source
+     states).  So the source -- the guard and the control word -- builds
+     the word.  A guard other than the one the corpus holds would be
+     another instruction, but the corpus does not show one.  */
+  if (req->mach == 90 && strcasecmp (req->mnemonic, "endcollective") == 0
+      && req->nops == 0)
+    {
+      uint64_t lo = 0x791bULL, hi = 0x03800000ULL;
+
+      put_bits (&lo, &hi, 12, 3, (uint64_t) req->guard);
+      if (req->guard_neg)
+	lo |= (uint64_t) 1 << 15;
+      else
+	lo &= ~((uint64_t) 1 << 15);
+      if (req->has_control)
+	{
+	  hi &= ~((((uint64_t) 1 << 23) - 1) << (105 - 64));
+	  hi |= (req->control & (((uint64_t) 1 << 23) - 1)) << (105 - 64);
+	}
+      for (i = 0; i < 8; i++)
+	{
+	  res->bytes[i] = (unsigned char) (lo >> (8 * i));
+	  res->bytes[8 + i] = (unsigned char) (hi >> (8 * i));
+	}
+      res->len = 16;
+      res->nrelocs = 0;
+      return true;
+    }
+
   /* "WARPGROUPSET.SB UR7, gsb0": a Hopper word that no Volta+ header
      names, so no ga10x row carries it and the row lookup cannot find
      one.  The disassembler prints the word from its own table of the
