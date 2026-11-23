@@ -999,6 +999,116 @@ cuda_hidden_desc (const struct cuda_insn_request *req,
   return true;
 }
 
+/* True for the rows whose address is indexed by a uniform register that
+   the source names: the header's Ra_URc (bits 64..69).  The shared-memory
+   rows (STS_UNIFORM, STL_UNIFORM) print it inside the brackets ("[R8+UR4]",
+   "[UR4+0x8]"), and so does the uniform window of an LDGSTS ("[R0.U32+UR0+
+   0x200]").  The global rows with a uniform address write the uniform
+   register of their descriptor in cuda_put_memdesc, and the LDS/LDL rows
+   write it in cuda_put_ur_address; those never come here.  */
+static bool
+cuda_row_has_ur_index (const struct cuda_enc_insn *insn)
+{
+  if (insn->name == NULL)
+    return false;
+  return strncmp (insn->name, "LDGSTS", 6) == 0
+	 || strncmp (insn->name, "STS_UNIFORM", 11) == 0
+	 || strncmp (insn->name, "STL_UNIFORM", 11) == 0;
+}
+
+/* The uniform register of an address that is indexed by a uniform
+   register: the header's Ra_URc (bits 64..69).  The encoder's row does
+   not carry the field, so the bits are written here, from the source:
+   the printed form names the register ("[R8+UR4]", "[UR4+0x8]",
+   "[R0.U32+UR0+0x200]") and the printer writes it inside the brackets
+   (opcodes/cuda-dis.c).  The uniform register of a text that leaves it
+   out is URZ (63): the printer leaves a URZ out (the same file).
+
+   The row's own fields take the address register and the offset; the
+   uniform register is at 64..69 in every row that has one (the header
+   names the field Ra_URc_HI there).
+
+   The width of the address of an LDGSTS is the header's
+   input_reg_sz_32_dist (bit 70): the printer writes ".U32" when it is
+   clear and the 64-bit descriptor when it is set.  A source that names
+   ".U32" says the bit is clear; any other spelling is refused, because
+   the row does not carry the field and the corpus proves only the
+   uniform window for this printed form.  */
+static bool
+cuda_put_ur_index (const struct cuda_insn_request *req,
+		   const struct cuda_enc_insn *insn,
+		   const struct cuda_enc_field *fields,
+		   const struct cuda_enc_group *grp,
+		   const struct cuda_operand *op,
+		   uint64_t *lo, uint64_t *hi, uint64_t *mask_lo,
+		   uint64_t *mask_hi)
+{
+  unsigned int i;
+  unsigned int base, ureg;
+  bool has_base = false;
+  bool ldgsts = strncmp (insn->name, "LDGSTS", 6) == 0;
+
+  if (op->kind != CUDA_OP_MEM)
+    return false;
+  if (op->flags & CUDA_OPF_UREG_INDEX)
+    {
+      /* "[Rk+URn+off]": the address register and the uniform index.  */
+      if (op->reg == ~0U)
+	return false;
+      base = op->reg;
+      ureg = op->ureg;
+    }
+  else if (op->flags & CUDA_OPF_UNIFORM)
+    {
+      /* "[URn+off]": the address register is RZ, which the printer
+	 leaves out when a uniform register is there.  */
+      base = 0xff;
+      ureg = op->reg;
+    }
+  else
+    return false;
+  if (ureg > 63)
+    return false;
+  if (ldgsts && !(op->flags & CUDA_OPF_U32))
+    {
+      snprintf (enc_err, sizeof (enc_err),
+		"the width of the address of `%s' on sm_%u is not modelled: "
+		"write the uniform window as `[Rk.U32+URn+off]'", req->mnemonic,
+		req->mach);
+      enc_err_fatal = true;
+      return false;
+    }
+  for (i = 0; i < grp->nf; i++)
+    {
+      const struct cuda_enc_field *f
+	= &fields[insn->first_field + grp->fidx[i]];
+
+      if (f->kind == K_GPR)
+	{
+	  put_bits (lo, hi, f->lo, f->width, base);
+	  has_base = true;
+	}
+      else if (f->kind == K_MEM || f->kind == K_IMM)
+	put_bits (lo, hi, f->lo, f->width, (uint64_t) op->imm);
+      else
+	return false;
+    }
+  if (!has_base)
+    return false;
+  put_bits (lo, hi, 64, 6, ureg);
+  /* The bits of the uniform register are the source's, not the
+     corpus's: they are kept out of the facts that fill the rest.  */
+  *mask_hi |= (uint64_t) 0x3f;
+  if (ldgsts)
+    {
+      /* Bit 70 (the input_reg_sz_32_dist) is clear in the uniform
+	 window; the source says so with the ".U32" of the address.  */
+      put_bits (lo, hi, 70, 1, 0);
+      *mask_hi |= (uint64_t) 1 << 6;
+    }
+  return true;
+}
+
 static bool
 cuda_put_ur_address (const struct cuda_insn_request *req,
 		     const struct cuda_enc_insn *insn,
@@ -2063,6 +2173,24 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 		    (op->flags & CUDA_OPF_SCALE_X4) ? 1
 		    : (op->flags & CUDA_OPF_SCALE_X8) ? 2 : 3);
 	  cbank_hi |= (uint64_t) 3 << 14;
+	}
+      /* An address indexed by a uniform register ("[R8+UR4]",
+	 "[UR4+0x8]", "[R0.U32+UR0+0x200]"): the row's uniform register
+	 of the address (the header's Ra_URc, 64..69) is the source's,
+	 and the row's own fields take the address register and the
+	 offset.  */
+      if (grp->kind == K_MEM && op->kind == CUDA_OP_MEM
+	  && (op->flags & (CUDA_OPF_UREG_INDEX | CUDA_OPF_UNIFORM))
+	  && cuda_row_has_ur_index (insn))
+	{
+	  uint64_t m_lo, m_hi;
+
+	  if (!cuda_put_ur_index (req, insn, fields, grp, op, &lo, &hi,
+				   &m_lo, &m_hi))
+	    return false;
+	  cbank_lo |= m_lo;
+	  cbank_hi |= m_hi;
+	  continue;
 	}
       if (grp->kind == K_MEM
 	  && (op->kind == CUDA_OP_DESC
