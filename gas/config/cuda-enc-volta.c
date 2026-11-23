@@ -13472,6 +13472,33 @@ const struct cuda_enc_field cuda_enc_ga10x_fields[] = {
   { 40, 63, 24, 6, -1, "Ra_offset_LO" },
   { 32, 39, 8, 3, -1, "Rb_LO" },
   { 72, 72, 1, 8, -1, "e_HI" },
+  { 87, 89, 3, 8, -1, "Pp_HI" },
+  { 84, 86, 3, 8, -1, "cop_HI" },
+  { 73, 76, 4, 8, -1, "sz_HI" },
+  { 79, 80, 2, 8, -1, "sem_HI" },
+  { 12, 14, 3, 1, -1, "Pg_LO" },
+  { 24, 31, 8, 3, -1, "Ra_LO" },
+  { 40, 63, 24, 6, -1, "Ra_offset_LO" },
+  { 32, 39, 8, 3, -1, "Rb_LO" },
+  { 72, 72, 1, 8, -1, "e_HI" },
+  { 87, 89, 3, 8, -1, "Pp_HI" },
+  { 84, 86, 3, 8, -1, "cop_HI" },
+  { 73, 76, 4, 8, -1, "sz_HI" },
+  { 79, 80, 2, 8, -1, "sem_HI" },
+  { 12, 14, 3, 1, -1, "Pg_LO" },
+  { 24, 31, 8, 3, -1, "Ra_LO" },
+  { 40, 63, 24, 6, -1, "Ra_offset_LO" },
+  { 32, 39, 8, 3, -1, "Rb_LO" },
+  { 72, 72, 1, 8, -1, "e_HI" },
+  { 87, 89, 3, 8, -1, "Pp_HI" },
+  { 84, 86, 3, 8, -1, "cop_HI" },
+  { 73, 76, 4, 8, -1, "sz_HI" },
+  { 79, 80, 2, 8, -1, "sem_HI" },
+  { 12, 14, 3, 1, -1, "Pg_LO" },
+  { 24, 31, 8, 3, -1, "Ra_LO" },
+  { 40, 63, 24, 6, -1, "Ra_offset_LO" },
+  { 32, 39, 8, 3, -1, "Rb_LO" },
+  { 72, 72, 1, 8, -1, "e_HI" },
   { 84, 86, 3, 8, -1, "cop_HI" },
   { 73, 75, 3, 8, -1, "sz_HI" },
   { 79, 80, 2, 8, -1, "sem_HI" },
@@ -15454,6 +15481,12 @@ const struct cuda_enc_group cuda_enc_ga10x_groups[] = {
   { 3, 1, { 3, 0, 0, 0 } },
   { 6, 2, { 1, 2, 0, 0 } },
   { 3, 1, { 3, 0, 0, 0 } },
+  { 6, 2, { 1, 2, 0, 0 } },
+  { 3, 1, { 3, 0, 0, 0 } },
+  { 6, 2, { 1, 2, 0, 0 } },
+  { 3, 1, { 3, 0, 0, 0 } },
+  { 6, 2, { 1, 2, 0, 0 } },
+  { 3, 1, { 3, 0, 0, 0 } },
 };
 
 const struct cuda_enc_insn cuda_enc_ga10x_insns[] = {
@@ -16037,10 +16070,13 @@ const struct cuda_enc_insn cuda_enc_ga10x_insns[] = {
   { 2433, 3, 1966, 9, 4005, 1476, 1, 48, 0x0ULL, 0x0ULL, "LDG.E", "LDG_MEMDESC__RA64.LDG.E", "e_HI@72,cop_HI@84,sz_HI@73,sem_HI@79", "3:gpr,mem,pred", 0x0ULL, 0x0ULL },
   { 2433, 3, 1969, 9, 4014, 1477, 1, 48, 0x0ULL, 0x0ULL, "LDG.E.STRONG.SM", "LDG_MEMDESC__RA64.LDG.E.STRONG.SM", "e_HI@72,cop_HI@84,sz_HI@73,sem_HI@79", "3:gpr,mem,pred", 0x0ULL, 0x0ULL },
   { 2446, 2, 1972, 9, 4023, 1478, 1, 32, 0x0ULL, 0x0ULL, "REDG.E.ADD.64.STRONG.GPU", "RED_UNIFORM__RA32.REDG.E.ADD.64.STRONG.GPU", "e_HI@72,Pp_HI@87,cop_HI@84,sz_HI@73,sem_HI@79", "2:mem,gpr", 0x0ULL, 0x0ULL },
-  { 2438, 2, 1974, 8, 4032, 1479, 1, 32, 0x0ULL, 0x0ULL, "STG.E.STRONG.SM", "STG_MEMDESC__RA64.STG.E.STRONG.SM", "e_HI@72,cop_HI@84,sz_HI@73,sem_HI@79", "2:mem,gpr", 0x0ULL, 0x0ULL },
+  { 2446, 2, 1974, 9, 4032, 1479, 1, 32, 0x0ULL, 0x0ULL, "REDG.E.ADD.S32", "RED_UNIFORM__RA32.REDG.E.ADD.S32", "e_HI@72,Pp_HI@87,cop_HI@84,sz_HI@73,sem_HI@79", "2:mem,gpr", 0x0ULL, 0x0ULL },
+  { 2446, 2, 1976, 9, 4041, 1480, 1, 32, 0x0ULL, 0x0ULL, "REDG.E.ADD.S32.STRONG.SM", "RED_UNIFORM__RA32.REDG.E.ADD.S32.STRONG.SM", "e_HI@72,Pp_HI@87,cop_HI@84,sz_HI@73,sem_HI@79", "2:mem,gpr", 0x0ULL, 0x0ULL },
+  { 2446, 2, 1978, 9, 4050, 1481, 1, 32, 0x0ULL, 0x0ULL, "REDG.E.MAX.STRONG.SM", "RED_UNIFORM__RA32.REDG.E.MAX.STRONG.SM", "e_HI@72,Pp_HI@87,cop_HI@84,sz_HI@73,sem_HI@79", "2:mem,gpr", 0x0ULL, 0x0ULL },
+  { 2438, 2, 1980, 8, 4059, 1482, 1, 32, 0x0ULL, 0x0ULL, "STG.E.STRONG.SM", "STG_MEMDESC__RA64.STG.E.STRONG.SM", "e_HI@72,cop_HI@84,sz_HI@73,sem_HI@79", "2:mem,gpr", 0x0ULL, 0x0ULL },
 };
 
-const unsigned int cuda_enc_ga10x_count = 581;
+const unsigned int cuda_enc_ga10x_count = 584;
 const unsigned int cuda_enc_ga10x_group_base = 0;
 
 const struct cuda_enc_default cuda_enc_defaults[] = {
@@ -17970,6 +18006,9 @@ const struct cuda_enc_form cuda_enc_forms[] = {
   { "LDG.E{3:gpr,mem,pred}", 0xff00008fffULL, 0x1fffff1ffffULL, 0x400000981ULL, 0x8100900ULL, 0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL, 0x5c10940U, 0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL, 2U, 0U },
   { "LDG.E.STRONG.SM{3:gpr,mem,pred}", 0xff00008fffULL, 0x1fffff1ffffULL, 0x200000981ULL, 0x810a900ULL, 0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL, 0x5c10940U, 0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL, 2U, 0U },
   { "REDG.E.ADD.64.STRONG.GPU{2:mem,gpr}", 0xff8fffULL, 0x1ffffffffffULL, 0x98eULL, 0xc10e584ULL, 0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL, 0x5c10940U, 0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL, 2U, 0U },
+  { "REDG.E.ADD.S32{2:mem,gpr}", 0xff8fffULL, 0x1ffffffffffULL, 0x98eULL, 0x8100302ULL, 0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL, 0x5c10940U, 0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL, 1U, 0U },
+  { "REDG.E.ADD.S32.STRONG.SM{2:mem,gpr}", 0xff8fffULL, 0x1ffffffffffULL, 0x98eULL, 0x810a300ULL, 0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL, 0x5c10940U, 0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL, 1U, 0U },
+  { "REDG.E.MAX.STRONG.SM{2:mem,gpr}", 0xff8fffULL, 0x1ffffffffffULL, 0x98eULL, 0x910a102ULL, 0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL, 0x5c10940U, 0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL, 1U, 0U },
   { "STG.E.STRONG.SM{2:mem,gpr}", 0xff8fffULL, 0x1ffffffffffULL, 0x986ULL, 0x810a902ULL, 0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL, 0x5c10940U, 0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL, 2U, 0U },
 };
 const unsigned int cuda_enc_forms_count = sizeof (cuda_enc_forms) / sizeof (cuda_enc_forms[0]);
