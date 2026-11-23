@@ -1924,10 +1924,29 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	    }
 	  /* An immediate the header's short encoder fixes to zero is left
 	     out when it is zero (binutils bcad2a8ad): "BPT.DRAIN",
-	     "BRX R2", the count of "BAR.SYNC R2".  */
+	     "BRX R2", the count of "BAR.SYNC R2".
+
+	     Two more instructions print an immediate only when it is not
+	     zero, so a text that leaves it out means zero:
+
+	       "JMX Rn" (0x94c): the decode table marks the immediate
+	       (sImm, bits 34..81) PART_OPTIONAL_ZERO, which the header
+	       says of a field its short encoder fixes to 0; the printer
+	       leaves such an immediate out exactly when it holds 0
+	       (nvbinutils/tools/gen_sass_tables.py, SHORT_ZERO).  Every
+	       word of the sm_90 corpus that prints "JMX R10" holds 0
+	       there (6 words).
+
+	       "WARPSYNC.ALL" (0x948): the mask of the instruction (bits
+	       32..63) is printed only when it is not 0 (opcodes/cuda-dis.c
+	       spells it out for the confirmed name WARPSYNC.ALL), and
+	       every word of the sm_90 corpus that prints "WARPSYNC.ALL"
+	       holds 0 there (6 words).  */
 	  if (grp->kind == K_IMM
 	      && (strncasecmp (req->mnemonic, "bpt", 3) == 0
 		  || strncasecmp (req->mnemonic, "brx", 3) == 0
+		  || strcasecmp (req->mnemonic, "jmx") == 0
+		  || strcasecmp (req->mnemonic, "warpsync.all") == 0
 		  || (strncasecmp (req->mnemonic, "bar", 3) == 0
 		      /* The barrier id is always printed.  */
 		      && !(fields[insn->first_field + grp->fidx[0]].name != NULL
@@ -2149,7 +2168,19 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 	       only when bit 67 selects the uniform file, a bit this row does
 	       not carry, so writing the number alone would encode P1.  */
 	    if (op->kind == CUDA_OP_UPRED && !uniform_field
-		&& (insn->name == NULL || insn->name[0] != 'U'))
+		&& (insn->name == NULL || insn->name[0] != 'U')
+		/* The destination predicate of a VOTEU is the exception:
+		   the header's parameter of the Pu field (83..81) is UPu,
+		   a uniform predicate, and the printer writes it as one
+		   ("VOTEU.ALL UR4, UPT, PT"; opcodes/cuda-dis.c has the
+		   same rule for the name it prints).  */
+		&& !(insn->name != NULL
+		     && strcasecmp (insn->name, "VOTEU") == 0
+		     && grp->nf == 1
+		     && fields[insn->first_field
+			      + grp->fidx[0]].name != NULL
+		     && strncmp (fields[insn->first_field
+				 + grp->fidx[0]].name, "Pu", 2) == 0))
 	      return false;
 	  }
 	  for (i = 0; i < grp->nf; i++)
