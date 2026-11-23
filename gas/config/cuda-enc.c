@@ -1450,15 +1450,45 @@ cuda_form_uniform_known (const struct cuda_enc_insn *insn, const char *formkey,
   return f != NULL && f->variants == 1;
 }
 
-/* Parse the modifier suffixes of a mnemonic.  PREFIX is the mnemonic of
-   the row the suffixes belong to (the part of the source mnemonic before
-   them); TOKENS[0..NTOK-1] are the suffixes themselves.  Returns false
-   when a suffix is not one the encoder can model, so the caller can fail
-   closed instead of dropping it.  */
+/* The modifier fields of a row: the fields a modifier suffix could name.
+   The encoding header of the family names them (the cache op, the size,
+   the memory semantics, ...), so a suffix that names none of them is
+   not one the encoder can model, and the refusal says so.  */
+static void
+cuda_modifier_fields (const struct cuda_enc_insn *insn,
+		       const struct cuda_enc_field *fields,
+		       char *buf, size_t size)
+{
+  size_t n = 0;
+  unsigned int i;
+
+  buf[0] = '\0';
+  for (i = 0; i < insn->nfields; i++)
+    {
+      const struct cuda_enc_field *f = &fields[insn->first_field + i];
+
+      if (f->kind != K_MODIFIER || f->name == NULL)
+	continue;
+      n += (size_t) snprintf (buf + n, size - n, "%s%s@%u",
+			      n ? ", " : "", f->name, f->lo);
+      if (n >= size)
+	return;
+    }
+}
+
+/* Parse the modifier suffixes of a mnemonic.  INSN is the row the
+   suffixes belong to (its mnemonic is the part of the source mnemonic
+   before them); TOKENS[0..NTOK-1] are the suffixes themselves.  Returns
+   false when a suffix is not one the encoder can model, so the caller
+   can fail closed instead of dropping it.  */
 static bool
-parse_suffixes (const char *prefix, char *tokens[], unsigned int ntok,
+parse_suffixes (const struct cuda_enc_insn *insn,
+		const struct cuda_enc_field *fields,
+		const char *family,
+		char *tokens[], unsigned int ntok,
 		struct cuda_suffixes *out, const char **err)
 {
+  const char *prefix = insn->mnemonic;
   /* The front end lower-cases the mnemonic, so every classifier here has
      to be case-insensitive.  */
   bool atom = (strncasecmp (prefix, "atom", 4) == 0
@@ -1578,7 +1608,15 @@ parse_suffixes (const char *prefix, char *tokens[], unsigned int ntok,
 	  break;
       if (cuda_suffix_map[i].token == NULL)
 	{
-	  *err = "unrecognised modifier suffix";
+	  static char msg[320];
+	  char mods[192];
+
+	  cuda_modifier_fields (insn, fields, mods, sizeof mods);
+	  snprintf (msg, sizeof msg,
+		    "the encoding header of the %s family names no modifier "
+		    "`%s' for the row `%s' (%s)", family, token, insn->name,
+		    mods[0] ? mods : "the row has no modifier field");
+	  *err = msg;
 	  return false;
 	}
       /* .AND/.OR/.XOR is a boolean-op suffix only on SETP.  */
@@ -3438,7 +3476,7 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
 	    continue;
 	}
       memset (&suf, 0, sizeof suf);
-      if (!parse_suffixes (insn->mnemonic, suf_tokens,
+      if (!parse_suffixes (insn, fields, family, suf_tokens,
 			   (unsigned int) (tokens + ntok - suf_tokens), &suf,
 			   &suf_err)
 	  && !cuda_form_suffixes (insn, formkey, &suf, req->mach))
