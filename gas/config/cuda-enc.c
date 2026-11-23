@@ -193,6 +193,34 @@ mask_width (unsigned int width)
   return width >= 64 ? ~(uint64_t) 0 : (((uint64_t) 1 << width) - 1);
 }
 
+/* True when the printer recognises the instruction only as a whole word.
+   opcodes/cuda-dis.c prints these Hopper instructions from its table of
+   the Hopper words (cuda_hopper_words) because no decode row names
+   them: their field layout is not known.  The encoder cannot assemble
+   them either, and saying that is more useful than the generic "no
+   encoding" refusal: the text names fields the instruction does not
+   have.  */
+static bool
+cuda_whole_word_only (const char *mnemonic)
+{
+  static const char *const names[] = {
+    "elect",
+    "syncs.cctl.ivall",
+    "ucgabar_wait",
+    "usetmaxreg.dealloc.ctapool",
+    "usetmaxreg.try_alloc.ctapool",
+    "usetshmsz",
+    "warpgroupset.ac",
+    "warpgroupset.sb"
+  };
+  unsigned int i;
+
+  for (i = 0; i < sizeof names / sizeof names[0]; i++)
+    if (strcasecmp (mnemonic, names[i]) == 0)
+      return true;
+  return false;
+}
+
 static void
 put_bits (uint64_t *lo, uint64_t *hi, unsigned int pos,
 	  unsigned int width, uint64_t value)
@@ -3565,6 +3593,11 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
 		  "RET is parsed (`RET R12 0x20`) but the encoder table row "
 		  "requires 3 operand groups and no RET encoding is implemented "
 		  "for sm_%u", req->mach);
+      else if (req->mach == 90 && cuda_whole_word_only (req->mnemonic))
+	snprintf (enc_err, sizeof (enc_err),
+		  "the layout of `%s' is not known: on sm_90 the printer "
+		  "recognises this instruction only as a whole word, so its "
+		  "fields cannot be assembled", req->mnemonic);
       else
 	{
 	  /* A complemented operand is only meaningful where the row has a
