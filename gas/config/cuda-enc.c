@@ -3319,11 +3319,20 @@ cuda_sm90_fixup (const struct cuda_insn_request *req,
     return sm90_refuse (res, err, "bits 64..71 of ATOMS are not given by "
 			"the text", req);
 
-  /* BRA with a uniform predicate (0x547): the sm_90 words set bit 91 and
-     the ga10x row loses the negation; refused.  */
-  if (opc == 0x547)
-    return sm90_refuse (res, err, "BRA with a uniform predicate is not "
-			"encoded", req);
+  /* A uniform predicate of a branch: the ga10x row BRA_UNIFORM_PRED
+     carries the fields Pg_LO, UPq_LO, sImm_LO and Pp_HI, but no field for
+     bit 91, which is what tells the uniform predicate file of UPq_LO from
+     the ordinary one -- ga10x_sass.h publishes no field there, and the
+     printed form ("BRA.U 0x750") names no predicate at all, so the word
+     is not determined by the text or by the data.  The predicate operand
+     the source spelled is the evidence: refuse when the source names a
+     uniform predicate that the row cannot pin.  */
+  if (opc == 0x547 && req->nops > 0
+      && (req->ops[0].flags & CUDA_OPF_UNIFORM) != 0)
+    return sm90_refuse (res, err, "the row BRA_UNIFORM_PRED has no field "
+			"for the uniform predicate's bit (91), and the "
+			"printed form names no predicate; refusing to "
+			"guess", req);
 
   return true;
 }
