@@ -1566,11 +1566,14 @@ cuda_print_descriptor_token (disassemble_info *info,
      the encoding.  */
   /* LDGSTS below sm_90 is not a descriptor access: its Ra_URc (64..69)
      is a uniform index, and the corpus word holds URZ there ("[R2.64]",
-     sm_80..sm_88).  On sm_90 NVIDIA prints that same URZ as a descriptor
-     ("desc[UR63][R2.64]", cilp_traphandler restore+04f0/+0690).  Dropping
-     it leaves bits 64..70 out of the text.  */
+     sm_80..sm_88).  On sm_90 nvdisasm prints that URZ the same way
+     ("[R2.64]", cilp restore+04f0).  The bits are still the source's:
+     lossless spells the descriptor ("desc[UR63][R2.64]") so the assembler
+     can fill 64..70 instead of guessing.  */
   bool ur_index = (have_ur && strncmp (insn->mnemonic, "LDGSTS", 6) == 0
-		   && info->mach < 90);
+		   && (info->mach < 90
+		       || ((ur == 0x3f || ur_is_z)
+			   && !cuda_print_hidden (info, CUDA_HIDDEN_DESC_UR))));
 
   if (have_ur && !ur_index
       && (info->mach >= 90
