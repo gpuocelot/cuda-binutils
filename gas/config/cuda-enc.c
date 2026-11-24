@@ -3480,16 +3480,35 @@ cuda_sm90_fixup (const struct cuda_insn_request *req,
 
   /* WARPSYNC Rn (0x348) has its register at 24..31 on sm_90, at 32..39
      on sm_80..sm_88: "WARPSYNC R20" is 0x0000000014007348 (114 corpus
-     words).  The forms with a mode (85..86) are refused: the ga10x rows
-     do not encode WARPSYNC.COLLECTIVE's target.  */
+     words).  WARPSYNC.COLLECTIVE stays refused: no *_sass.h names it,
+     and its target is not a field of the ga10x rows.  WARPSYNC.EXCLUSIVE
+     is the header's keyword (GA10X_KEYWORD_EXCLUSIVE_EXCLUSIVE).  The
+     header macro writes ex_HI at bit 86, but the two corpus words
+     NVIDIA prints as WARPSYNC.EXCLUSIVE hold bit 85 and not bit 86
+     (bit 86 is the COLLECTIVE form).  Filling bit 86 would not be those
+     words, so the encoder fills bit 85 from the .EXCLUSIVE suffix.  */
   if (opc == 0x348 && strncasecmp (req->mnemonic, "warpsync", 8) == 0)
     {
-      if (strcasecmp (req->mnemonic, "warpsync") != 0 || req->nops != 1
-	  || ((hi >> 21) & 3) != 0)
+      bool exclusive = strcasecmp (req->mnemonic, "warpsync.exclusive") == 0;
+
+      if (strcasecmp (req->mnemonic, "warpsync.collective") == 0
+	  || (!exclusive && ((hi >> 21) & 3) == 2))
+	return sm90_refuse (res, err, "the ga10x rows do not encode this "
+			    "WARPSYNC form", req);
+      if (!exclusive && (strcasecmp (req->mnemonic, "warpsync") != 0
+			 || ((hi >> 21) & 3) != 0))
+	return sm90_refuse (res, err, "the ga10x rows do not encode this "
+			    "WARPSYNC form", req);
+      if (req->nops != 1)
 	return sm90_refuse (res, err, "the ga10x rows do not encode this "
 			    "WARPSYNC form", req);
       put_bits (&lo, &hi, 24, 8, (lo >> 32) & 0xff);
       put_bits (&lo, &hi, 32, 8, 0);
+      if (exclusive)
+	{
+	  put_bits (&lo, &hi, 85, 1, 1);
+	  put_bits (&lo, &hi, 86, 1, 0);
+	}
       sm90_store (res, lo, hi);
       return true;
     }
