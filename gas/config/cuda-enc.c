@@ -688,6 +688,31 @@ static const struct
   { NULL, 0 }
 };
 
+/* The mode of a breakpoint: the header's cop_HI of the BPT row (the bits
+   86..84) holds it, and the keywords the header publishes are
+   BPTMODE_DRAIN_ILLEGAL 0, _CAL 1, _PAUSE 2, _TRAP 3, _INT 4, _DRAIN 5
+   and _PAUSE_QUIET 6.  -M lossless writes the mode as a suffix of the
+   name ("BPT.PAUSE", "BPT.DRAIN", "BPT.PAUSE_QUIET"), so the source
+   names the value; bare BPT stays ambiguous and is refused by the form
+   facts.  The mode is a suffix of a BPT only: the cop field of the
+   other instructions holds the cache operation (EF, EN, EL, LU, EU, NA)
+   and not the mode of a breakpoint.  */
+static const struct
+{
+  const char *token;
+  unsigned int value;
+} cuda_bpt_mode_map[] =
+{
+  { "DRAIN_ILLEGAL", 0 },
+  { "CAL", 1 },
+  { "PAUSE", 2 },
+  { "TRAP", 3 },
+  { "INT", 4 },
+  { "DRAIN", 5 },
+  { "PAUSE_QUIET", 6 },
+  { NULL, 0 }
+};
+
 /* ------------------------------------------------------------------ */
 /* Constant-bank descriptor.
 
@@ -1813,6 +1838,33 @@ parse_suffixes (const struct cuda_enc_insn *insn,
 	      out->n++;
 	      continue;
 	    }
+	}
+      /* The mode of a breakpoint (the header's cop_HI of the BPT row,
+	 the bits 86..84): -M lossless writes it as a suffix of the name
+	 ("BPT.PAUSE", "BPT.DRAIN", "BPT.PAUSE_QUIET"), so the source
+	 names the value of the field.  The mode is a suffix of a BPT
+	 only: the cop field of the other instructions holds the cache
+	 operation (EF, EN, EL, LU, EU, NA) and not the mode of a
+	 breakpoint.  */
+      for (i = 0; cuda_bpt_mode_map[i].token != NULL; i++)
+	if (strcasecmp (token, cuda_bpt_mode_map[i].token) == 0)
+	  break;
+      if (cuda_bpt_mode_map[i].token != NULL)
+	{
+	  if (strncasecmp (prefix, "bpt", 3) != 0)
+	    {
+	      *err = "the mode of a breakpoint is a suffix of a BPT only";
+	      return false;
+	    }
+	  if (out->n >= CUDA_MAX_SUFFIX)
+	    {
+	      *err = "too many modifier suffixes";
+	      return false;
+	    }
+	  out->item[out->n].field = "cop";
+	  out->item[out->n].value = cuda_bpt_mode_map[i].value;
+	  out->n++;
+	  continue;
 	}
       for (i = 0; cuda_suffix_map[i].token != NULL; i++)
 	if (strcasecmp (token, cuda_suffix_map[i].token) == 0)
