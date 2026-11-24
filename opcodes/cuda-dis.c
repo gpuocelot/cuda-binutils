@@ -956,8 +956,21 @@ cuda_name_spells_cond (const char *name)
   return false;
 }
 
-/* An optional predicate operand (see CUDA_SASS_PART_OPTIONAL_PT).  */
+/* True when a printed name already spells the given dotted suffix, e.g.
+   "BPT.DRAIN" spells ".DRAIN".  */
+static bool
+cuda_name_spells_suffix (const char *name, const char *suffix)
+{
+  size_t len, sl;
 
+  if (name == NULL || suffix == NULL)
+    return false;
+  len = strlen (name);
+  sl = strlen (suffix);
+  return len > sl && strcmp (name + len - sl, suffix) == 0;
+}
+
+/* An optional predicate operand (see CUDA_SASS_PART_OPTIONAL_PT).  */
 static bool
 cuda_pred_optional (const struct cuda_sass_operand *op)
 {
@@ -1156,7 +1169,19 @@ enum cuda_hidden_field
      not determine the word.  Lossless spells the condition the way
      NVIDIA spells it for a BRA: as a suffix of the name ("JMP.U",
      "JMP.DIV", "JMP.CONV"; a NOCOND jump keeps the plain "JMP").  */
-  CUDA_HIDDEN_JMP_COND
+  CUDA_HIDDEN_JMP_COND,
+  /* The mode of a breakpoint (the header's cop_HI of the BPT row of every
+     family, the bits 86..84): the keywords BPTMODE_DRAIN_ILLEGAL 0,
+     _CAL 1, _PAUSE 2, _TRAP 3, _INT 4, _DRAIN 5 and _PAUSE_QUIET 6.
+     NVIDIA prints the mode in the NAME where the corpus confirms that
+     name ("BPT.TRAP", "BPT.INT", "BPT.DRAIN"), but on sm_70 and sm_72 it
+     prints the plain "BPT" for the words whose mode is PAUSE, DRAIN or
+     PAUSE_QUIET, so the corpus words of one text hold three values of
+     the field and the text does not determine the word.  Lossless spells
+     the mode in the keywords the header publishes: "BPT.PAUSE",
+     "BPT.DRAIN" and "BPT.PAUSE_QUIET".  The default text does not
+     change.  */
+  CUDA_HIDDEN_BPT_MODE
 };
 
 static bool
@@ -3294,6 +3319,48 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	(*info->fprintf_func) (info->stream, ".BAR");
       else
 	(*info->fprintf_func) (info->stream, ".INVALID%u", mode);
+    }
+
+  /* The mode of a breakpoint (the header's cop_HI of the BPT row of
+     every family, the bits 86..84): NVIDIA prints the mode in the name
+     where the corpus confirms that name ("BPT.TRAP", "BPT.INT",
+     "BPT.DRAIN"), but on sm_70 and sm_72 it prints the plain "BPT" for
+     the words whose mode is PAUSE, DRAIN or PAUSE_QUIET, so the corpus
+     words of one text hold three values of the field (2, 5 and 6) and
+     the text does not determine the word.  Lossless spells the mode in
+     the keywords the header publishes (BPTMODE_PAUSE is 2, _TRAP 3,
+     _INT 4, _DRAIN 5 and _PAUSE_QUIET 6): "BPT.PAUSE", "BPT.DRAIN" and
+     "BPT.PAUSE_QUIET".  A name that already spells the mode keeps it
+     ("BPT.DRAIN" stays "BPT.DRAIN").  The default text does not
+     change.  */
+  if (insn->mnemonic != NULL && strcmp (insn->mnemonic, "BPT") == 0
+      && cuda_print_hidden (info, CUDA_HIDDEN_BPT_MODE))
+    {
+      static const char *const modes[] = { "DRAIN_ILLEGAL", "CAL",
+					   "PAUSE", "TRAP", "INT",
+					   "DRAIN", "PAUSE_QUIET" };
+      const char *printed = confirmed_name ? confirmed_name : insn->mnemonic;
+      unsigned int mode = 0;
+
+      for (i = 0; i < insn->nops; i++)
+	{
+	  const struct cuda_sass_operand *op =
+	    &table->ops[insn->first_op + i];
+
+	  if (op->kind == CUDA_SASS_OP_MODIFIER && op->name != NULL
+	      && strcmp (op->name, "cop_HI") == 0)
+	    {
+	      mode = (unsigned int) cuda_field_value (op, lw, hw);
+	      break;
+	    }
+	}
+      if (mode < 7 && !cuda_name_spells_suffix (printed, modes[mode]))
+	{
+	  char suf[32];
+
+	  snprintf (suf, sizeof suf, ".%s", modes[mode]);
+	  (*info->fprintf_func) (info->stream, "%s", suf);
+	}
     }
 
   /* MOV 0xc78 is the header's MOV_INDEXEDRF_RD, which the decoder
