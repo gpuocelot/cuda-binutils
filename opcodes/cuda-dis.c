@@ -773,8 +773,16 @@ cuda_print_mod_suffixes (disassemble_info *info,
 	    (*info->fprintf_func) (info->stream, "%s",
 				   setp ? ".EX" : ".E");
 	}
-      else if (op->name != NULL && strncmp (op->name, "op", 2) == 0
-	       && atom && !atom_cas)
+      else if (op->name != NULL
+	       && (strncmp (op->name, "op", 2) == 0
+		   /* RED.E.SM: the printed name hides the reduction's
+		      operation (the row's op_HI, printed as the field
+		      Pp_HI at 89..87; REDOP_AND 5, REDOP_OR 6); the row's
+		      mnemonic is the plain "RED" and the branch runs only
+		      for an unconfirmed name, so the field position is
+		      the datum.  */
+		   || (op->lo == 87 && op->width == 3))
+	       && (atom && !atom_cas || strncmp (m, "RED", 3) == 0))
 	{
 	  const char *s = cuda_atom_suffix (v);
 
