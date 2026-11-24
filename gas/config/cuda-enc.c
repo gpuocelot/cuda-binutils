@@ -1048,6 +1048,10 @@ cuda_put_ur_index (const struct cuda_insn_request *req,
   bool has_base = false;
   bool ldgsts = strncmp (insn->name, "LDGSTS", 6) == 0;
 
+  /* The bits this function fills itself: the corpus facts must not fill
+     them again.  */
+  *mask_lo = 0;
+  *mask_hi = 0;
   if (op->kind != CUDA_OP_MEM)
     return false;
   if (op->flags & CUDA_OPF_UREG_INDEX)
@@ -1106,6 +1110,98 @@ cuda_put_ur_index (const struct cuda_insn_request *req,
       put_bits (lo, hi, 70, 1, 0);
       *mask_hi |= (uint64_t) 1 << 6;
     }
+  return true;
+}
+
+/* The address of an LDGSTS is a descriptor: "desc[URn][Rk.64+off]".
+   The uniform register of the address is the header's Ra_URc (bits
+   64..69) and the width of the address is the header's
+   input_reg_sz_32_dist (bit 70): the descriptor names a 64-bit address
+   and the bit is set, while the uniform window of the same instruction
+   ("[Rk.U32+URn+off]", cuda_put_ur_index) has it clear.  The row's own
+   fields take the base register (Ra_LO, 24..31) and the offset
+   (Ra_offset_LO, 32..43); the row has no field for the uniform
+   register, so those bits are written here.
+
+   The uniform register and the width are the SOURCE's, not the
+   corpus's: the corpus words of the printed form hold the uniform
+   register of the corpus word (UR63 in the word below) and its width,
+   so the mask this function returns keeps those bits out of the fill
+   of the corpus facts and a source that names another uniform register
+   is encoded with that one.
+
+   The word this is measured on is the sm_90 corpus word
+   0xa1e4000b900c7f_02006fae, printed as "@P6 LDGSTS.128 [R0],
+   desc[UR63][R2.64]" (nvbinutils/sass-gen/enc/sm_90_printed.json).  */
+static bool
+cuda_put_ldgsts_desc (const struct cuda_insn_request *req,
+		      const struct cuda_enc_insn *insn,
+		      const struct cuda_enc_field *fields,
+		      const struct cuda_enc_group *grp,
+		      const struct cuda_operand *op,
+		      uint64_t *lo, uint64_t *hi, uint64_t *mask_lo,
+		      uint64_t *mask_hi)
+{
+  unsigned int i;
+  const struct cuda_enc_field *freg = NULL, *foff = NULL;
+  uint64_t wide;
+
+  if (op->kind != CUDA_OP_DESC)
+    return false;
+  if (op->reg == ~0U || op->ureg > 63)
+    return false;
+  if (op->flags & (CUDA_OPF_U32 | CUDA_OPF_UREG_INDEX))
+    return false;
+  /* The width of the address is the source's: a descriptor names a
+     64-bit address (the source says so with the ".64" of the address),
+     and the uniform window of the same instruction names a 32-bit one
+     ("[Rk.U32+URn+off]").  */
+  if (op->width == 64 || op->width == 0)
+    wide = 1;
+  else if (op->width == 32)
+    wide = 0;
+  else
+    {
+      snprintf (enc_err, sizeof (enc_err),
+		"the width of the address of the descriptor of `%s' on sm_%u is "
+		"not modelled: a descriptor names a 64-bit address, so write "
+		"desc[URn][Rk.64]", req->mnemonic, req->mach);
+      enc_err_fatal = true;
+      return false;
+    }
+  /* The group of the descriptor is the one whose register is the base
+     register of the address (Ra_LO, 24..31); the other group of the row
+     holds the shared destination (Rd_LO, 16..23).  */
+  for (i = 0; i < grp->nf; i++)
+    {
+      const struct cuda_enc_field *f
+	= &fields[insn->first_field + grp->fidx[i]];
+
+      if (f->kind == K_GPR && f->lo == 24)
+	freg = f;
+      else if (f->kind == K_MEM)
+	foff = f;
+    }
+  if (freg == NULL || foff == NULL)
+    return false;
+  if (op->imm < -(1LL << (foff->width - 1))
+      || op->imm > (1LL << (foff->width - 1)) - 1)
+    {
+      snprintf (enc_err, sizeof (enc_err),
+		"memory offset 0x%llx for `%s' does not fit the signed %d-bit "
+		"field", (unsigned long long) op->imm, req->mnemonic,
+		foff->width);
+      enc_err_fatal = true;
+      return false;
+    }
+  put_bits (lo, hi, freg->lo, freg->width, op->reg);
+  put_bits (lo, hi, foff->lo, foff->width, (uint64_t) op->imm);
+  put_bits (lo, hi, 64, 6, op->ureg);
+  put_bits (lo, hi, 70, 1, wide);
+  /* The bits of the uniform register and of the width are the source's,
+     so the corpus facts must not fill them.  */
+  *mask_lo = 0;
+  *mask_hi = (uint64_t) 0x3f | ((uint64_t) 1 << 6);
   return true;
 }
 
@@ -2224,6 +2320,23 @@ encode_one (const struct cuda_insn_request *req, const char *family,
 
 	  if (!cuda_put_ur_index (req, insn, fields, grp, op, &lo, &hi,
 				   &m_lo, &m_hi))
+	    return false;
+	  cbank_lo |= m_lo;
+	  cbank_hi |= m_hi;
+	  continue;
+	}
+      /* The address of an LDGSTS is a descriptor: "desc[URn][Rk.64]".
+	 The row's own fields take the base register and the offset, the
+	 uniform register of the address (the header's Ra_URc, 64..69) and
+	 the width of the address (bit 70) are the source's.  */
+      if (grp->kind == K_MEM && op->kind == CUDA_OP_DESC
+	  && insn->name != NULL
+	  && strncmp (insn->name, "LDGSTS", 6) == 0)
+	{
+	  uint64_t m_lo, m_hi;
+
+	  if (!cuda_put_ldgsts_desc (req, insn, fields, grp, op, &lo, &hi,
+				    &m_lo, &m_hi))
 	    return false;
 	  cbank_lo |= m_lo;
 	  cbank_hi |= m_hi;
