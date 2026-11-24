@@ -3493,7 +3493,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   /* NVIDIA prints neither value of IDE's action bit (84), so the default
      text drops it.  Lossless uses the header's keywords; bare IDE stays
      ambiguous and gas refuses it.  */
-  if (info->mach < 90 && strcmp (insn->mnemonic, "IDE") == 0
+  if (strcmp (insn->mnemonic, "IDE") == 0
       && cuda_print_hidden (info, CUDA_HIDDEN_IDE_ACTION))
     (*info->fprintf_func) (info->stream, ((hw >> 20) & 1) ? ".DI" : ".EN");
 
