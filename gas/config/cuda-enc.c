@@ -1783,11 +1783,52 @@ parse_suffixes (const struct cuda_enc_insn *insn,
 	 ".U", ".DIV" and ".CONV" of a BRA are not modifier suffixes of a
 	 field but the value of that field.  They are not suffixes of this
 	 row, so they are not looked up in the suffix table.  */
-      if (strcasecmp (prefix, "bra") == 0
+      if ((strcasecmp (prefix, "bra") == 0
+	   || strcasecmp (prefix, "jmp") == 0)
 	  && (strcasecmp (token, "U") == 0
 	      || strcasecmp (token, "DIV") == 0
 	      || strcasecmp (token, "CONV") == 0))
 	continue;
+
+      /* Variant spellings the printer takes from a header field or an
+	 opcode, not from a modifier the suffix table names.  The bits are
+	 written in encode_one from the mnemonic, and the row is the opcode
+	 the spelling names.  */
+      if (strcasecmp (prefix, "call") == 0 && strcasecmp (token, "ABS") == 0)
+	continue;
+      if (strcasecmp (prefix, "rpcmov") == 0 && strcasecmp (token, "32") == 0)
+	continue;
+      if (strcasecmp (prefix, "bar") == 0 && strcasecmp (token, "SCAN") == 0)
+	continue;
+      if (strcasecmp (prefix, "cctll") == 0 && strcasecmp (token, "IV") == 0)
+	continue;
+      if (strcasecmp (prefix, "cctl") == 0)
+	{
+	  unsigned int k;
+	  bool ivall = false;
+
+	  for (k = 0; k < ntok; k++)
+	    if (strcasecmp (tokens[k], "IVALL") == 0)
+	      ivall = true;
+	  /* Only CCTL.C.IVALL / CCTL.I.IVALL.  Plain CCTL.IVALL stays a
+	     form the corpus already names; swallowing IVALL there would
+	     encode it as a different cache.  */
+	  if (ivall
+	      && (strcasecmp (token, "C") == 0 || strcasecmp (token, "I") == 0))
+	    continue;
+	  if (ivall && strcasecmp (token, "IVALL") == 0)
+	    {
+	      unsigned int j;
+	      bool cache = false;
+
+	      for (j = 0; j < ntok; j++)
+		if (strcasecmp (tokens[j], "C") == 0
+		    || strcasecmp (tokens[j], "I") == 0)
+		  cache = true;
+	      if (cache)
+		continue;
+	    }
+	}
 
       /* IMAD.MOV/.SHL/.IADD are operand-value aliases: the operands
 	 already carry RZ / the constant, so nothing is written here.  */
@@ -3097,6 +3138,27 @@ encode_one (const struct cuda_insn_request *req, const char *family,
       }
     else
       suf_lo = suf_hi = 0;
+    /* Bits the new spelling names and no suffix field of the row holds.
+       Written from the mnemonic and kept out of the corpus fill.  */
+    if (strncasecmp (req->mnemonic, "bar.scan", 8) == 0)
+      {
+	put_bits (&lo, &hi, 77, 3, 3);		/* Pq = BARSCAN_SCAN */
+	suf_hi |= (uint64_t) 7 << (77 - 64);
+      }
+    else if (strcasecmp (req->mnemonic, "cctl.c.ivall") == 0
+	     || strcasecmp (req->mnemonic, "cctl.i.ivall") == 0)
+      {
+	put_bits (&lo, &hi, 78, 3,
+		  strcasecmp (req->mnemonic, "cctl.c.ivall") == 0 ? 2 : 3);
+	put_bits (&lo, &hi, 87, 4, 4);		/* op = IVALL */
+	suf_hi |= (uint64_t) 7 << (78 - 64);
+	suf_hi |= (uint64_t) 0xf << (87 - 64);
+      }
+    else if (strcasecmp (req->mnemonic, "cctll.iv") == 0)
+      {
+	put_bits (&lo, &hi, 87, 4, 3);		/* op = the IV form */
+	suf_hi |= (uint64_t) 0xf << (87 - 64);
+      }
 
     neg = cuda_neg_value (insn, fields, lo, hi);
     d = find_default (family, insn->opcode, insn->name, neg);
@@ -3866,6 +3928,16 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
 	 suffixes of that row.  */
       suf_tokens = cuda_suffix_tokens (insn->mnemonic, tokens, ntok);
       if (suf_tokens == NULL)
+	continue;
+      /* CALL.ABS is the ABS opcode (0x343/0x943/0xb43), not a modifier of
+	 CALL_REL.  RPCMOV.32 is the 32-bit opcode (0x352/0x353/0x952).  */
+      if (strcasecmp (req->mnemonic, "call.abs") == 0
+	  && insn->opcode != 0x343 && insn->opcode != 0x943
+	  && insn->opcode != 0xb43)
+	continue;
+      if (strncasecmp (req->mnemonic, "rpcmov.32", 9) == 0
+	  && insn->opcode != 0x352 && insn->opcode != 0x353
+	  && insn->opcode != 0x952)
 	continue;
       /* A row of its own carries one printed name and the corpus facts
 	 of that name (the modifier bits of the name are in them), so the
