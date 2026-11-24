@@ -760,6 +760,11 @@ cuda_print_mod_suffixes (disassemble_info *info,
 	      if ((atom || strncmp (m, "RED", 3) == 0) && op->width == 3
 		  && info->mach >= 70 && info->mach <= 90)
 		s = (v == 1 ? "S32" : v == 2 ? "64" : v == 5 ? "S64" : NULL);
+		      /* gv10x ATOMS.EXCH sz 0: NVIDIA prints "ATOMS.EXCH", not .U8.  */
+		      if (strncmp (m, "ATOMS", 5) == 0 && v == 0
+			  && ((info->mach >= 70 && info->mach <= 74)
+			      || info->mach == 90))
+			s = NULL;
 
 	      if (s != NULL)
 		(*info->fprintf_func) (info->stream, ".%s", s);
@@ -976,6 +981,75 @@ cuda_name_spells_suffix (const char *name, const char *suffix)
   len = strlen (name);
   sl = strlen (suffix);
   return len > sl && strcmp (name + len - sl, suffix) == 0;
+}
+
+/* A variant the printed-name table does not confirm, spelled from the
+   field the header names.  The gv10x harvest never saw the trap-handler
+   cubins, so those rules are absent; the field still decides the name.
+   Returned only when no confirmed name already spells it.  */
+static const char *
+cuda_unconfirmed_variant (const char *mnemonic, const char *confirmed,
+			  unsigned int opcode, unsigned long long lw,
+			  unsigned long long hw)
+{
+  if (confirmed != NULL || mnemonic == NULL)
+    return NULL;
+  /* CALL_ABS (0x343/0x943/0xb43) versus CALL_REL.  depth=1 is the
+     confirmed CALL.ABS.NOINC; the depth-0 word is CALL.ABS.  */
+  /* cond_LO bits 33:32.  COND_U is 1.  Every sm_70 JMP with that value
+     is printed JMP.U; cond 0 stays JMP.  */
+  if (strcmp (mnemonic, "JMP") == 0 && ((lw >> 32) & 3) == 1)
+    return ".U";
+  /* LDGSTS loc bit 81 is LOC_BYPASS 0 (LOC_ACCESS is 1); cop bits 86:84
+     value 1 is COP_EN, which NVIDIA spells .E.  The size suffix is
+     printed after this, so the name is LDGSTS.E.BYPASS.128.  */
+  if (strcmp (mnemonic, "LDGSTS") == 0 && ((hw >> 17) & 1) == 0)
+    return ((hw >> 20) & 7) == 1 ? ".E.BYPASS" : ".BYPASS";
+  if (strcmp (mnemonic, "CALL") == 0
+      && (opcode == 0x343 || opcode == 0x943 || opcode == 0xb43))
+    return ".ABS";
+  /* RPCMOV_DSTPC / _SRCPC / _DSTPC_IMM, the 32-bit rows.  The 64-bit
+     rows are 0x954/0xb54 and print RPCMOV.64 when confirmed.  */
+  if (strcmp (mnemonic, "RPCMOV") == 0
+      && (opcode == 0x352 || opcode == 0x353 || opcode == 0x952))
+    return ".32";
+  /* rnd_HI bits 79:78.  BARMDRESULT_RESULT is 1, MODE_BAR_WARP_WARP is 2
+     (already confirmed as B2R.WARP where the corpus saw it).  */
+  if (strcmp (mnemonic, "B2R") == 0 && ((hw >> 14) & 3) == 1)
+    return ".RESULT";
+  /* Pq_HI bits 79:77.  BARSCAN_SCAN is 3; SYNC is 0, SYNCALL is 4.  */
+  if (strcmp (mnemonic, "BAR") == 0 && ((hw >> 13) & 7) == 3)
+    return ".SCAN";
+  /* cop_HI bits 86:84.  BPTMODE_PAUSE 2, _TRAP 3, _INT 4, _DRAIN 5,
+     _PAUSE_QUIET 6.  TRAP and INT are confirmed where the corpus saw
+     them; a word the rule misses still takes the header's keyword.  */
+  if (strcmp (mnemonic, "BPT") == 0)
+    {
+      switch ((hw >> 20) & 7)
+	{
+	case 2: return ".PAUSE";
+	case 3: return ".TRAP";
+	case 4: return ".INT";
+	case 5: return ".DRAIN";
+	case 6: return ".PAUSE_QUIET";
+	default: break;
+	}
+    }
+  /* mode_HI bits 80:78 is the cache (CACHE_C 2, CACHE_I 3); op_HI bits
+     90:87 is the operation (COP_IVALL_WBALL_IVALL 4).  CACHE_D is not
+     printed: that word is CCTL.IVALL.  */
+  /* CCTLL's op_HI (bits 90:87) value 3 is the form the tu10x/ga10x
+     harvest prints "CCTLL.IV" (value_hi 0x1800000).  gv10x never saw it.  */
+  if (strcmp (mnemonic, "CCTLL") == 0 && ((hw >> 23) & 0xf) == 3)
+    return ".IV";
+  if (strcmp (mnemonic, "CCTL") == 0 && ((hw >> 23) & 0xf) == 4)
+    {
+      if (((hw >> 14) & 7) == 2)
+	return ".C.IVALL";
+      if (((hw >> 14) & 7) == 3)
+	return ".I.IVALL";
+    }
+  return NULL;
 }
 
 /* An optional predicate operand (see CUDA_SASS_PART_OPTIONAL_PT).  */
@@ -1497,8 +1571,8 @@ cuda_print_descriptor_token (disassemble_info *info,
      inside the brackets ("[R2.64+UR4]"); no corpus word has one, and gas
      refuses that spelling, so such a word fails closed instead of being
      assembled with URZ.  */
-  bool ur_index = (have_ur && info->mach < 90
-		   && strncmp (insn->mnemonic, "LDGSTS", 6) == 0);
+  bool ur_index = (have_ur && strncmp (insn->mnemonic, "LDGSTS", 6) == 0
+		   && (info->mach < 90 || ur == 0x3f || ur_is_z));
 
   if (have_ur && !ur_index
       && (info->mach >= 90
@@ -3288,14 +3362,21 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	   the sized variant of this instruction.  */
 	size = cuda_size_suffix (table, insn, opcode, bit91, lw, hw);
 
-	if (size != NULL)
-	  (*info->fprintf_func) (info->stream, "%s.%s", insn->mnemonic,
-				 size);
-	else
-	  (*info->fprintf_func) (info->stream, "%s",
-				 (strcmp (insn->mnemonic, "ATOM.CAS") == 0
-				  && info->mach >= 70 && info->mach <= 90)
-				 ? "ATOM" : insn->mnemonic);
+		{
+		  const char *base = (strcmp (insn->mnemonic, "ATOM.CAS") == 0
+				      && info->mach >= 70 && info->mach <= 90)
+		    ? "ATOM" : insn->mnemonic;
+		  const char *var = cuda_unconfirmed_variant (base, NULL,
+							       opcode, lw, hw);
+
+		  if (var == NULL)
+		    var = "";
+		  if (size != NULL)
+		    (*info->fprintf_func) (info->stream, "%s%s.%s", base,
+					   var, size);
+		  else
+		    (*info->fprintf_func) (info->stream, "%s%s", base, var);
+		}
       }
     /* sm_90: the size of an atomic (sz, 73..76) when the printed name
        has none.  The samples/sm_90 names were all learned from words
@@ -3310,7 +3391,7 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	  && ((hw >> 9) & 0xf) != 0
 	  && strstr (pn, ".S32") == NULL && strstr (pn, ".64") == NULL
 	  && strstr (pn, ".S64") == NULL
-	  && cuda_print_hidden (info, CUDA_HIDDEN_ATOM_SZ))
+		  && cuda_print_hidden (info, CUDA_HIDDEN_ATOM_SZ))
 	{
 	  unsigned int v = (unsigned int) ((hw >> 9) & 0xf);
 
@@ -3489,6 +3570,14 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       if (order != NULL)
 	(*info->fprintf_func) (info->stream, ".%s", order);
     }
+  /* sm_90 ATOM sz 1 (REDATOMSIZE S32) is printed after the
+     operation: ATOM.E.ADD.S32.  The cilp words were not harvested.  */
+  if (info->mach == 90 && opcode == 0x38a
+      && ((hw >> 9) & 0xf) == 1
+      && !cuda_print_hidden (info, CUDA_HIDDEN_ATOM_SZ)
+      && (confirmed_name == NULL
+	  || strstr (confirmed_name, ".S32") == NULL))
+    (*info->fprintf_func) (info->stream, ".S32");
 
   /* The condition of a jump (the header's cond_LO of every family, the
      bits 33:32): the keywords COND_NOCOND 0, COND_U 1, COND_DIV 2 and
@@ -4268,8 +4357,12 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
        (89..87, negated by bit 90): BAR_SCAN_{RI,IR,II} in the gv10x,
        tu10x and ga10x headers.  "BAR.SCAN 0x0, 0x420, PT" (sm_80
        corpus).  */
-    bool bar_scan = (info->mach <= 90 && confirmed_name != NULL
-		     && strncmp (confirmed_name, "BAR.SCAN", 8) == 0);
+    bool bar_scan = (info->mach <= 90
+		     && ((confirmed_name != NULL
+			  && strncmp (confirmed_name, "BAR.SCAN", 8) == 0)
+			 || (confirmed_name == NULL && insn->mnemonic != NULL
+			     && strcmp (insn->mnemonic, "BAR") == 0
+			     && ((hw >> 13) & 7) == 3)));
     /* UR2UP and UP2UR move the whole uniform predicate file, the
        unencoded keyword UPR (KEYWORD_UPRONLY_UPR in the tu10x/ga10x
        headers).  nvdisasm prints it first for UR2UP ("UR2UP UPR, UR0,
