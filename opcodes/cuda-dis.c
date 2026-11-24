@@ -1564,15 +1564,13 @@ cuda_print_descriptor_token (disassemble_info *info,
      corpus, sm_75..sm_88 never print a descriptor and sm_90 and later
      always do), so the printed form depends on the machine and not on
      the encoding.  */
-  /* LDGSTS is not a descriptor access: its Ra_URc (64..69) is a uniform
-     index register (NVIDIA's LDGSTS_RR32U/RR64U encoders), and the one
-     corpus word holds URZ there ("[R2.64]", sm_80..sm_88, 48 lines), so
-     the default text drops nothing.  Lossless prints any other index
-     inside the brackets ("[R2.64+UR4]"); no corpus word has one, and gas
-     refuses that spelling, so such a word fails closed instead of being
-     assembled with URZ.  */
+  /* LDGSTS below sm_90 is not a descriptor access: its Ra_URc (64..69)
+     is a uniform index, and the corpus word holds URZ there ("[R2.64]",
+     sm_80..sm_88).  On sm_90 NVIDIA prints that same URZ as a descriptor
+     ("desc[UR63][R2.64]", cilp_traphandler restore+04f0/+0690).  Dropping
+     it leaves bits 64..70 out of the text.  */
   bool ur_index = (have_ur && strncmp (insn->mnemonic, "LDGSTS", 6) == 0
-		   && (info->mach < 90 || ur == 0x3f || ur_is_z));
+		   && info->mach < 90);
 
   if (have_ur && !ur_index
       && (info->mach >= 90
