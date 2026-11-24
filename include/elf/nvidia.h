@@ -281,8 +281,9 @@ struct cuda_sr_arch_name
 
 static const struct cuda_sr_arch_name cuda_sr_arch_names[] =
 {
-  { 0x18, 75, 75, "SR_MACHINE_ID_0" },
-  { 0x18, 80, 88, "SR_SW_SCRATCH" },
+  /* GV10X_SR_MACHINE_ID_0 is 24; sm_70/72 print that name too.  */
+  { 0x18, 70, 75, "SR_MACHINE_ID_0" },
+  { 0x18, 80, 90, "SR_SW_SCRATCH" },
   { 133, 75, 88, "__HIR0X000" },
   /* sm_90 only (samples/sm_90, nvdisasm 13.5: S2R of 0x86, 0x87, 0x89
      and 0x8b; no other corpus arch reads them).  */
