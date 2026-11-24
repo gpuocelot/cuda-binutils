@@ -1189,7 +1189,18 @@ enum cuda_hidden_field
      the mode in the keywords the header publishes: "BPT.PAUSE",
      "BPT.DRAIN" and "BPT.PAUSE_QUIET".  The default text does not
      change.  */
-  CUDA_HIDDEN_BPT_MODE
+  CUDA_HIDDEN_BPT_MODE,
+  /* The kind of the address of a shared-memory store or load: the row
+     STS_UNIFORM (the header's Ra_URc, the bits 69..64) addresses the
+     uniform window, the row STS_SIMMOFFSET the plain window.  NVIDIA
+     prints the plain name for both ("STS [UR4], R5" and "STS [R5], R4"),
+     so two rows of the header fit one printed form and the assembler
+     cannot tell them apart ("ambiguous encoding for `sts'").  Lossless
+     names the kind, in the name the header's row has ("STS.UNIFORM", and
+     "STS.U8.UNIFORM" or "STS.64.UNIFORM" for the sized variants), so the
+     two rows have a printed form of their own and each of them
+     determines the word.  The default text does not change.  */
+  CUDA_HIDDEN_SMEM_KIND
 };
 
 static bool
@@ -3304,6 +3315,36 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	}
     }
   }
+
+  /* The kind of the address of a shared-memory store or load: the row
+     STS_UNIFORM (the header's Ra_URc, the bits 69..64) addresses the
+     uniform window, the row STS_SIMMOFFSET the plain window.  NVIDIA
+     prints the plain name for both ("STS [UR4], R5" and "STS [R5], R4"),
+     so two rows of the header fit one printed form and the assembler
+     cannot tell them apart ("ambiguous encoding for `sts'").  Lossless
+     names the kind, in the name the header's row has ("STS.UNIFORM",
+     "STS.U8.UNIFORM", "STS.64.UNIFORM"), so the two rows have a printed
+     form of their own and each of them determines the word.  The
+     default text does not change.  */
+  if (insn->mnemonic != NULL
+      && (strncmp (insn->mnemonic, "STS", 3) == 0
+	  || strncmp (insn->mnemonic, "STL", 3) == 0)
+      && cuda_print_hidden (info, CUDA_HIDDEN_SMEM_KIND))
+    {
+      int k;
+
+      for (k = 0; k < insn->nops; k++)
+	{
+	  const struct cuda_sass_operand *op
+	    = &table->ops[insn->first_op + k];
+
+	  if (op->name != NULL && strcmp (op->name, "Ra_URc_HI") == 0)
+	    {
+	      (*info->fprintf_func) (info->stream, ".UNIFORM");
+	      break;
+	    }
+	}
+    }
 
   /* The mode of a read of a barrier register (the bit 79 of the
      header's rnd_HI / stride_HI, the bits 79..78): NVIDIA prints it

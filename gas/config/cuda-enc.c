@@ -1046,6 +1046,27 @@ cuda_row_has_ur_index (const struct cuda_enc_insn *insn)
 	 || strncmp (insn->name, "STL_UNIFORM", 11) == 0;
 }
 
+/* True for the shared-memory rows whose address is indexed by the
+   uniform register of the uniform window (the header's Ra_URc, the bits
+   69..64): STS_UNIFORM and STL_UNIFORM.  The uniform window is a kind of
+   address of its own, and NVIDIA prints the plain name for it ("STS
+   [UR4], R5"), the same name the plain window prints ("STS [R5], R4"):
+   the two rows of the header fit one printed form, and the assembler
+   cannot tell them apart.  The lossless text names the kind ("STS.
+   UNIFORM"), so the corpus knows the uniform row in that printed form
+   only, and a source in any other spelling is not encoded by it: the
+   facts that would fill the bits the printed form does not name (the
+   size and the stride) are not there, and the row's defaults are the
+   ones of another architecture.  */
+static bool
+cuda_row_has_smem_ur_index (const struct cuda_enc_insn *insn)
+{
+  if (insn->name == NULL)
+    return false;
+  return strncmp (insn->name, "STS_UNIFORM", 11) == 0
+	 || strncmp (insn->name, "STL_UNIFORM", 11) == 0;
+}
+
 /* The uniform register of an address that is indexed by a uniform
    register: the header's Ra_URc (bits 64..69).  The encoder's row does
    not carry the field, so the bits are written here, from the source:
@@ -3842,6 +3863,18 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
 	 lists says which of them the facts belong to.  */
       snprintf (formkey, sizeof formkey, "%s{%s}", form,
 		insn->disc != NULL ? insn->disc : "");
+      /* The shared-memory uniform rows (STS_UNIFORM, STL_UNIFORM) are
+	 known to the corpus in the printed form that names the kind of
+	 the address ("STS.UNIFORM") only, so a source in any other
+	 spelling is not encoded by them: the facts that would fill the
+	 bits the printed form does not name (the size and the stride)
+	 are not there, and the row's defaults are the ones of another
+	 architecture.  A source that names the kind is encoded by the
+	 row, and the two rows of the header no longer fit one printed
+	 form.  */
+      if (cuda_row_has_smem_ur_index (insn)
+	  && !cuda_form_known (insn, formkey, req->mach))
+	continue;
       /* A row may declare more operand groups than the source spells: the
 	 printer folds a trailing implicit PT predicate, and some rows carry
 	 both a guard group and a predicate group.  encode_one fills only a
