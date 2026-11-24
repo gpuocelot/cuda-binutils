@@ -1200,7 +1200,14 @@ enum cuda_hidden_field
      "STS.U8.UNIFORM" or "STS.64.UNIFORM" for the sized variants), so the
      two rows have a printed form of their own and each of them
      determines the word.  The default text does not change.  */
-  CUDA_HIDDEN_SMEM_KIND
+  CUDA_HIDDEN_SMEM_KIND,
+  /* WARPSYNC.EXCLUSIVE: the header publishes GA10X_KEYWORD_EXCLUSIVE_EXCLUSIVE
+     (ga10x_sass.h).  The two sm_90 words NVIDIA prints as
+     WARPSYNC.EXCLUSIVE hold bit 85, not the header macro's ex_HI at bit
+     86 (that bit is the COLLECTIVE form, which no header names).
+     Lossless spells the keyword when bit 85 is set and the confirmed
+     name does not already spell it.  The default text does not change.  */
+  CUDA_HIDDEN_WARPSYNC_EXCLUSIVE
 };
 
 static bool
@@ -3545,6 +3552,17 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   if (strcmp (insn->mnemonic, "IDE") == 0
       && cuda_print_hidden (info, CUDA_HIDDEN_IDE_ACTION))
     (*info->fprintf_func) (info->stream, ((hw >> 20) & 1) ? ".DI" : ".EN");
+
+  /* The header's EXCLUSIVE keyword.  Default text is the confirmed name
+     (already "WARPSYNC.EXCLUSIVE" where the corpus prints that), so this
+     adds the suffix only when that name does not spell it.  Bit 85 is
+     the bit those words hold; bit 86 is COLLECTIVE and is not spelled
+     here.  */
+  if (insn->mnemonic != NULL && strcmp (insn->mnemonic, "WARPSYNC") == 0
+      && cuda_print_hidden (info, CUDA_HIDDEN_WARPSYNC_EXCLUSIVE)
+      && ((hw >> 21) & 1) != 0 && ((hw >> 22) & 1) == 0
+      && !cuda_name_spells_suffix (confirmed_name, ".EXCLUSIVE"))
+    (*info->fprintf_func) (info->stream, ".EXCLUSIVE");
 
   /* Opt-in diagnostic for the 12-bit fallback: -M cuda=bit91.  The default
      output never changes, but a low-confidence match can be observed.  */
