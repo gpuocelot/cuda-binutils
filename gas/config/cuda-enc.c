@@ -668,6 +668,11 @@ static const struct
   { "OR", "iswzA", 1 },
   { "XOR", "iswzA", 2 },
   { "MMIO", "sem", 3 },
+  /* -M lossless writes R2B.WARP when the rnd field (the mode of a read
+     of a barrier register, the header's rnd_HI at 79:78) holds
+     MODE_BAR_WARP_WARP = 2; bare R2B stays ambiguous and is refused by
+     the form facts (sm_75 and sm_90 print "R2B" for both modes).  */
+  { "WARP", "rnd", 2 },
   { NULL, NULL, 0 }
 };
 
