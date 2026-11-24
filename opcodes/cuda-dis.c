@@ -934,6 +934,28 @@ cuda_name_is (const struct cuda_sass_operand *op, const char *name)
 	      || strncmp (op->name + len, "_HI", 3) == 0));
 }
 
+/* True when a printed name already spells the condition of a branch or of
+   a jump: the ".U", ".DIV" and ".CONV" of a BRA or of a JMP.  */
+static bool
+cuda_name_spells_cond (const char *name)
+{
+  static const char *const sufs[] = { ".U", ".DIV", ".CONV" };
+  size_t len;
+  unsigned int i;
+
+  if (name == NULL)
+    return false;
+  len = strlen (name);
+  for (i = 0; i < sizeof sufs / sizeof sufs[0]; i++)
+    {
+      size_t sl = strlen (sufs[i]);
+
+      if (len > sl && strcmp (name + len - sl, sufs[i]) == 0)
+	return true;
+    }
+  return false;
+}
+
 /* An optional predicate operand (see CUDA_SASS_PART_OPTIONAL_PT).  */
 
 static bool
@@ -1123,7 +1145,18 @@ enum cuda_hidden_field
      one text hold two values in that bit and the text does not
      determine the word.  Lossless spells the mode the way NVIDIA
      spells it where the corpus confirms it: "R2B.WARP".  */
-  CUDA_HIDDEN_R2B_MODE
+  CUDA_HIDDEN_R2B_MODE,
+  /* The condition of a jump (the header's cond_LO of every family, the
+     bits 33..32): the keywords COND_NOCOND 0, COND_U 1, COND_DIV 2 and
+     COND_CONV 3.  NVIDIA prints it in the NAME of a BRA ("BRA.U",
+     "BRA.DIV", "BRA.CONV") and of a JMP where the corpus confirms that
+     name ("JMP.U" on sm_75..sm_90), but on sm_70 and sm_72 it prints the
+     plain "JMP" for a jump whose condition is not NOCOND, so the corpus
+     words of one text hold two values in that field and the text does
+     not determine the word.  Lossless spells the condition the way
+     NVIDIA spells it for a BRA: as a suffix of the name ("JMP.U",
+     "JMP.DIV", "JMP.CONV"; a NOCOND jump keeps the plain "JMP").  */
+  CUDA_HIDDEN_JMP_COND
 };
 
 static bool
@@ -3332,6 +3365,43 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
       order = cuda_printed_suffix (info->mach, opcode, bit91, lw, hw);
       if (order != NULL)
 	(*info->fprintf_func) (info->stream, ".%s", order);
+    }
+
+  /* The condition of a jump (the header's cond_LO of every family, the
+     bits 33:32): the keywords COND_NOCOND 0, COND_U 1, COND_DIV 2 and
+     COND_CONV 3.  NVIDIA prints it in the NAME of a jump where the
+     corpus confirms that name ("JMP.U" on sm_75..sm_90), and on sm_70
+     and sm_72 it prints the plain "JMP" for a jump whose condition is
+     not NOCOND: the corpus words of that one text then hold two values
+     of the field, so the text does not determine the word and the
+     assembler cannot build it back.  Lossless spells the condition the
+     way NVIDIA spells it for a BRA ("BRA.U", "BRA.DIV", "BRA.CONV"), as
+     a suffix of the name: "JMP.U", "JMP.DIV", "JMP.CONV".  A jump with
+     no condition (NOCOND) keeps the plain "JMP", so every value of the
+     field has a text of its own and no text is left ambiguous.  The
+     default text does not change.  */
+  if (insn->mnemonic != NULL && strcmp (insn->mnemonic, "JMP") == 0
+      && cuda_print_hidden (info, CUDA_HIDDEN_JMP_COND)
+      && !cuda_name_spells_cond (confirmed_name))
+    {
+      static const char *const cond_names[] = { NULL, "U", "DIV", "CONV" };
+
+      for (i = 0; i < insn->nops; i++)
+	{
+	  const struct cuda_sass_operand *op =
+	    &table->ops[insn->first_op + i];
+
+	  if (op->kind != CUDA_SASS_OP_MODIFIER || op->name == NULL
+	      || strncmp (op->name, "cond", 4) != 0)
+	    continue;
+	  {
+	    unsigned int v = (unsigned int) cuda_field_value (op, lw, hw);
+
+	    if (v < 4 && cond_names[v] != NULL)
+	      (*info->fprintf_func) (info->stream, ".%s", cond_names[v]);
+	  }
+	  break;
+	}
     }
 
   /* NVIDIA prints neither value of TTUOPEN's e_HI field (bit 72), so the

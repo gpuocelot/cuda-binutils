@@ -3239,26 +3239,55 @@ no_hidden_pred:
       hi = (hi & ~d->implmask_hi) | (d->implval_hi & d->implmask_hi);
     }
 
-  /* The cond field of a branch (bits 33:32).  The printed form of a BRA
-     names it: "BRA" is NOCOND (0), "BRA.U" is U (1), "BRA.DIV" is DIV
-     (2) and "BRA.CONV" is CONV (3), and the disassembler prints those
-     suffixes from that very field.  The source therefore fills it, and
-     the value is applied after the corpus facts: they describe the same
-     printed form and agree with it.
+  /* The cond field of a branch or of a jump (bits 33:32).  The printed
+     form names it: "BRA" is NOCOND (0), "BRA.U" is U (1), "BRA.DIV" is
+     DIV (2) and "BRA.CONV" is CONV (3), and the disassembler prints
+     those suffixes from that very field.  A jump has the same field
+     (the headers name it cond_LO) and the same spellings ("JMP.U"),
+     so the source fills it the same way.  The value is applied after
+     the corpus facts: they describe the same printed form and agree
+     with it.
 
      COND is the value the source names (-1 when it names none).  Only a
-     BRA row may take it: every other row holds an operand or an
-     immediate at bits 32..33, and writing a cond there would be a
+     BRA or a JMP row may take it: every other row holds an operand or
+     an immediate at bits 32..33, and writing a cond there would be a
      different instruction.  A row that is a plain BRA covers all four
      kinds of branch (they share the opcode and the fixed bits), so a
-     source that names no kind is a NOCOND branch.  */
+     source that names no kind is a NOCOND branch.  A JMP row leaves
+     bits 32..33 to the condition, and the corpus facts of its printed
+     form fill it when the source names none.  */
   if (cond >= 0)
     {
-      if (strncmp (insn->name, "BRA", 3) != 0)
+      bool is_branch = (strncmp (insn->name, "BRA", 3) == 0);
+      bool is_jump = (strncmp (insn->name, "JMP", 3) == 0);
+      unsigned int i;
+      bool cond_free = true;
+
+      if (!is_branch && !is_jump)
 	{
 	  snprintf (enc_err, sizeof (enc_err),
-		    "the kind of a branch is only modelled for BRA; `%s' is "
-		    "not a BRA row", req->mnemonic);
+		    "the kind of a branch is only modelled for BRA and "
+		    "JMP; `%s' is not a BRA or a JMP row", req->mnemonic);
+	  enc_err_fatal = true;
+	  return false;
+	}
+      /* A row that holds an operand or an immediate at the bits of the
+	 condition cannot take one: writing it there would be a different
+	 instruction.  */
+      for (i = 0; i < insn->nfields; i++)
+	{
+	  const struct cuda_enc_field *f = &fields[insn->first_field + i];
+
+	  if (f->lo < CUDA_BRANCH_COND_LO + CUDA_BRANCH_COND_WIDTH
+	      && f->hi >= CUDA_BRANCH_COND_LO)
+	    cond_free = false;
+	}
+      if (!cond_free)
+	{
+	  snprintf (enc_err, sizeof (enc_err),
+		    "the kind of a branch is not modelled for `%s': the row "
+		    "holds an operand at the bits of the condition",
+		    req->mnemonic);
 	  enc_err_fatal = true;
 	  return false;
 	}
@@ -3688,13 +3717,15 @@ cuda_encode_insn_1 (const struct cuda_insn_request *req,
       return false;
     }
 
-  /* The kind of a branch: the cond field of the encoding (bits 33:32)
-     says whether the branch is a uniform, a divergent or a convergent
-     one.  The disassembler prints it as the ".U", ".DIV" and ".CONV"
-     of a BRA, so the printed form names the value and the source fills
-     the field.  No other instruction has such a suffix.  */
+  /* The kind of a branch or of a jump: the cond field of the encoding
+     (bits 33:32) says whether the branch is a uniform, a divergent or a
+     convergent one.  The disassembler prints it as the ".U", ".DIV" and
+     ".CONV" of a BRA and of a JMP, so the printed form names the value
+     and the source fills the field.  No other instruction has such a
+     suffix.  */
   cond = -1;
-  if (ntok >= 2 && strcasecmp (tokens[0], "bra") == 0)
+  if (ntok >= 2 && (strcasecmp (tokens[0], "bra") == 0
+		   || strcasecmp (tokens[0], "jmp") == 0))
     {
       if (strcasecmp (tokens[1], "u") == 0)
 	cond = 1;
