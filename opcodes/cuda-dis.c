@@ -1112,7 +1112,18 @@ enum cuda_hidden_field
      assembler cannot build the word back from it.  Lossless prints
      them, in the place their token gives: "HFMA2 R4, -RZ, 0x0, RZ,
      0x0, 0x0, 1.9375, 0".  */
-  CUDA_HIDDEN_BW_HFMA2
+  CUDA_HIDDEN_BW_HFMA2,
+  /* The mode of a read of a barrier register (the header's rnd_HI of
+     gv10x and tu10x and its stride_HI of ga10x, the bits 79..78):
+     the bit 79 is the WARP mode (the keyword MODE_BAR_WARP_WARP is
+     2, the BAR mode is 0).  NVIDIA prints the mode in the NAME on the
+     architectures whose corpus confirms it ("R2B.WARP" on sm_70 and
+     sm_72, "__HIR0X1F0.WARP" on sm_80..sm_88), but on sm_75 and sm_90
+     it prints the plain "R2B" for both modes, so the corpus words of
+     one text hold two values in that bit and the text does not
+     determine the word.  Lossless spells the mode the way NVIDIA
+     spells it where the corpus confirms it: "R2B.WARP".  */
+  CUDA_HIDDEN_R2B_MODE
 };
 
 static bool
@@ -3227,6 +3238,30 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
 	}
     }
   }
+
+  /* The mode of a read of a barrier register (the bit 79 of the
+     header's rnd_HI / stride_HI, the bits 79..78): NVIDIA prints it
+     in the name where the corpus confirms that name ("R2B.WARP",
+     "__HIR0X1F0.WARP"), but on sm_75 and sm_90 the corpus confirms no
+     name and NVIDIA prints the plain "R2B" for both modes, so the
+     corpus words of one text hold two values in that bit (5 of 62 on
+     sm_75 and 4 of 55 on sm_90) and the text does not determine the
+     word.  Lossless spells the mode then, in the keywords the header
+     publishes (MODE_BAR_WARP_BAR is 0, MODE_BAR_WARP_WARP is 2):
+     "R2B.BAR" and "R2B.WARP".  The default text does not change.  */
+  if (!confirmed && opcode == 0x31e && insn->mnemonic != NULL
+      && strcmp (insn->mnemonic, "R2B") == 0
+      && cuda_print_hidden (info, CUDA_HIDDEN_R2B_MODE))
+    {
+      unsigned int mode = (unsigned int) ((hw >> 14) & 3);
+
+      if (mode == 2)
+	(*info->fprintf_func) (info->stream, ".WARP");
+      else if (mode == 0)
+	(*info->fprintf_func) (info->stream, ".BAR");
+      else
+	(*info->fprintf_func) (info->stream, ".INVALID%u", mode);
+    }
 
   /* MOV 0xc78 is the header's MOV_INDEXEDRF_RD, which the decoder
      prints as the MOV of a uniform register (0xc02) is printed: "MOV
