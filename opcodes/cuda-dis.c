@@ -3221,8 +3221,22 @@ print_insn_cuda (bfd_vma pc, disassemble_info *info)
   int printed = 0;
   int width;
 
-  if (info->mach >= 50 && info->mach <= 62)
-    return cuda_print_insn_gm10x (pc, info);
+  /* Pre-Volta architectures (sm_20..sm_62) have no decoder tables in this
+     tree.  Refuse to decode them with wrong tables; print the raw encoding
+     instead.  */
+  if (info->mach >= 20 && info->mach <= 62)
+    {
+      status = (*info->read_memory_func) (pc, buf, 8, info);
+      if (status != 0)
+	{
+	  (*info->memory_error_func) (status, pc, info);
+	  return -1;
+	}
+      lw = cuda_rd64 (buf);
+      (*info->fprintf_func) (info->stream, ".word 0x%08llx, 0x%08llx",
+			     lw & 0xffffffffULL, lw >> 32);
+      return 8;
+    }
 
   table = cuda_table_for_mach (info->mach);
   width = (info->mach >= 70 ? 16 : 8);
