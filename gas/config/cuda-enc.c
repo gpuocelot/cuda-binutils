@@ -3317,6 +3317,37 @@ encode_one (const struct cuda_insn_request *req, const char *family,
   if (uniform_file)
     put_bits (&lo, &hi, CUDA_UNIFORM_FILE_BIT, 1, 1);
 
+  /* The uniform-predicate file of a branch: the row BRA_UNIFORM_PRED
+     (the opcode 0x547 of the uniform-predicate file; the ordinary
+     branch is the opcode 0x947) carries the bit 91 that tells the two
+     files apart, and the negation of its uniform predicate at bit 27
+     (the header's UPq_not_LO).  The header's opcode is twelve bits
+     wide and does not carry the bit 91, so the corpus says what it
+     is: every word of the ga10x corpus with the opcode 0x547 has the
+     bit set (12 of 12), and the words of the ordinary branch have it
+     clear except for the ones that carry a uniform register ("BRA.DIV
+     UR4, 0xf00": 9 of 721).  Set it for the row.
+
+     The corpus has words of this row only with the uniform predicate
+     negated, so a source that spells the predicate without the "!"
+     names a word the corpus does not have, and the bit 91 is not known
+     for it either: refuse it rather than guess.  */
+  if (insn->opcode == 0x547 && insn->name != NULL
+      && strcmp (insn->name, "BRA_UNIFORM_PRED") == 0)
+    {
+      if (neg == 0)
+	{
+	  snprintf (enc_err, sizeof (enc_err),
+		    "the corpus has no word of the row `%s' whose uniform "
+		    "predicate is not negated; refusing to guess the bit 91 "
+		    "that tells the uniform-predicate file from the "
+		    "ordinary one", insn->name);
+	  enc_err_fatal = true;
+	  return false;
+	}
+      put_bits (&lo, &hi, 91, 1, 1);
+    }
+
   /* A predicate field the printed form does not spell out at all: the
      assembler has no source syntax for it, so the corpus says what it is
      worth.  A corpus whose instances disagree about it cannot be
@@ -3621,19 +3652,11 @@ cuda_sm90_fixup (const struct cuda_insn_request *req,
 			"the text", req);
 
   /* A uniform predicate of a branch: the ga10x row BRA_UNIFORM_PRED
-     carries the fields Pg_LO, UPq_LO, sImm_LO and Pp_HI, but no field for
-     bit 91, which is what tells the uniform predicate file of UPq_LO from
-     the ordinary one -- ga10x_sass.h publishes no field there, and the
-     printed form ("BRA.U 0x750") names no predicate at all, so the word
-     is not determined by the text or by the data.  The predicate operand
-     the source spelled is the evidence: refuse when the source names a
-     uniform predicate that the row cannot pin.  */
-  if (opc == 0x547 && req->nops > 0
-      && (req->ops[0].flags & CUDA_OPF_UNIFORM) != 0)
-    return sm90_refuse (res, err, "the row BRA_UNIFORM_PRED has no field "
-			"for the uniform predicate's bit (91), and the "
-			"printed form names no predicate; refusing to "
-			"guess", req);
+     carries the negation of its uniform predicate (the header's
+     UPq_not_LO, bit 27) and the bit 91 that tells the uniform
+     predicate file from the ordinary one; both are set by the encoder
+     itself (see the bit 91 in cuda_encode_insn_0), so the row is
+     encoded here and not refused.  */
 
   return true;
 }
